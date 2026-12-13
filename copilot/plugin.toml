@@ -1,0 +1,10 @@
+id = "copilot"
+name = "Co-Pilot"
+version = "3.0.0"
+author = "mariaoffner"
+description = "A co-pilot script automates combat by executing skill rotations and automatically triggering flasks based on state or cooldowns."
+icon = "crosshair"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+tick = "urgent"

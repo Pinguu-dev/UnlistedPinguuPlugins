@@ -1,0 +1,10 @@
+id = "bufftracker"
+name = "Buff Tracker"
+version = "1.0.0"
+author = "mariaoffner"
+description = "Shows the buffs and debuffs on you and on nearby enemies above their heads, with filters to find a buff fast."
+icon = "sparkles"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+tick_ms = 100

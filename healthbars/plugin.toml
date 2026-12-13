@@ -1,0 +1,11 @@
+id = "healthbars"
+name = "Health Bars"
+version = "1.0.0"
+author = "admin"
+description = "Glass health bars over monsters with energy shield, rarity, danger tags, buffs and a cast indicator."
+icon = "heart-pulse"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+screens = ["in_game"]
+tick_ms = 33
