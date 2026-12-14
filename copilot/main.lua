@@ -22,7 +22,8 @@ local GRID_TO_WORLD = 250 / 23
 local RANK = { normal = 1, magic = 2, rare = 3, unique = 4 }
 local MODES = { "Hold", "Toggle", "Always on", "Off" }
 local RARITY_NAMES = { "Normal", "Magic", "Rare", "Unique" }
-local TARGET_OPTIONS = { "Handler decides", "Myself", "Enemy position" }
+local TARGET_OPTIONS = { "Handler decides", "Myself", "Enemy position", "In front" }
+local FRONT_DISTANCE = 3
 local KEY_OPTIONS = { "No key", "Left mouse", "Middle mouse", "Right mouse", "Q", "W", "E", "R", "T", "F", "1", "2", "3", "4", "5" }
 local KEY_VK = { 0, 0x01, 0x04, 0x02, 0x51, 0x57, 0x45, 0x52, 0x54, 0x46, 0x31, 0x32, 0x33, 0x34, 0x35 }
 local MOUSE_BUTTONS = { [1] = "left", [2] = "right", [4] = "middle" }
@@ -703,8 +704,20 @@ local function release_all_held()
 end
 local key_only = {}
 
+local function front_point(target, location)
+    local me = Poe.getLocalPlayer()
+    if not me then return nil end
+    local pLoc = me:getLocation()
+    local aim = location
+    if not aim and is_actor(target) then aim = target:getLocation() end
+    if not aim then aim = Poe.getCursorLocation() end
+    if not aim or pLoc:getDistanceXY(aim) < 0.5 then return world_of(pLoc) end
+    return world_of(pLoc:towards(aim, FRONT_DISTANCE))
+end
+
 local function resolve_target(h, target, location)
     local mode = h.item.target or 1
+    if mode == 4 then return front_point(is_actor(target) and target or nil, location) end
     if target == "self" or mode == 2 then return "self" end
     if is_actor(target) then
         if mode == 3 or aim_at_ground[h.item.id] then
@@ -1904,7 +1917,7 @@ local function draw_item_options(prefix, item, with_count, in_rotation)
             item.target = index
             dirty = true
         end
-    end, { detail = "Handler decides: the handler picks enemy, position or self" })
+    end, { detail = "Handler decides: the handler picks enemy, position or self. In front: a spot just in front of you, towards the target (or the cursor)" })
     if with_count then
         kit.field(in_rotation and "Casts in a row" or "Times", function()
             local changed, v = kit.number(prefix .. "cnt", item.count or 1, { min = 1, max = 10 })

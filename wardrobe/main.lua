@@ -19,12 +19,25 @@ if type(store) ~= "table" then store = {} end
 store.look = type(store.look) == "table" and store.look or {}
 store.outfits = type(store.outfits) == "table" and store.outfits or {}
 if store.auto == nil then store.auto = true end
+for key, item in pairs(store.look) do
+    if item.mode == "skill" or item.slot_name == "Skill Gem Effect" then store.look[key] = nil end
+end
+for _, o in ipairs(store.outfits) do
+    for key, item in pairs(o.look or {}) do
+        if item.mode == "skill" or item.slot_name == "Skill Gem Effect" then o.look[key] = nil end
+    end
+end
 
 local function save()
     core.storage.set("wardrobe", store)
 end
 
+local MAX_REAPPLY = 3
+
 local state = {
+    failed = {},
+    reapplied = {},
+    halted = nil,
     queue = {},
     job = nil,
     last = nil,
@@ -123,7 +136,7 @@ local function queued(type_key)
 end
 
 local function enqueue(type_key, name, slot)
-    if queued(type_key) then return end
+    if queued(type_key) or state.halted then return end
     state.queue[#state.queue + 1] = { key = type_key, name = name, slot = slot }
 end
 
@@ -147,11 +160,19 @@ local function take_off_all()
 end
 
 local function run_job(now)
+    if state.halted then return end
     if now < state.wait_until then return end
     if not state.job then state.job = table.remove(state.queue, 1) end
     local job = state.job
     if not job then return end
     local r, why = core.mtx.preview(job.slot, job.key)
+    if r and r.mode == "skill" then
+        core.mtx.preview_clear(r.slot)
+        state.failed[job.key] = "skill effects are turned off"
+        state.error = tostring(r.name or job.name) .. ": skill gem effect previews are turned off (they crashed the client)"
+        state.job = nil
+        return
+    end
     if r then
         store.look[look_key(r.slot)] = { type_key = r.type_key, name = r.name or job.name, slot_name = r.slot_name, mode = r.mode }
         save()
@@ -166,7 +187,13 @@ local function run_job(now)
         return
     end
     state.error = tostring(job.name or job.key) .. ": " .. tostring(why)
+    state.failed[job.key] = tostring(why)
     state.job = nil
+    if tostring(why):find("disabled", 1, true) or tostring(why):find("fault", 1, true) then
+        state.halted = tostring(why)
+        state.queue = {}
+        core.log_warning("Wardrobe: previews stopped: " .. tostring(why))
+    end
 end
 
 local function reapply()
@@ -180,11 +207,14 @@ local function reapply()
         end
     end
     state.wearing = count
-    if not store.auto then return end
+    if not store.auto or state.halted then return end
     for key, item in pairs(store.look) do
-        if active[key] ~= item.type_key then
-            local slot = tonumber(key:sub(2))
-            enqueue(item.type_key, item.name, slot)
+        if active[key] ~= item.type_key and not state.failed[item.type_key] then
+            local n = state.reapplied[item.type_key] or 0
+            if n < MAX_REAPPLY then
+                state.reapplied[item.type_key] = n + 1
+                enqueue(item.type_key, item.name, tonumber(key:sub(2)))
+            end
         end
     end
 end
@@ -217,6 +247,7 @@ function on_tick(stage)
 end
 
 function on_area_change(area)
+    state.reapplied = {}
     state.next_check = 0
     state.wait_until = 0
 end
@@ -307,6 +338,10 @@ local function draw_selected()
             local c = check_of(e)
             if not c.ok then
                 kit.callout("warning", explain(c.reason), { title = "Cannot try this on" })
+                return
+            end
+            if c.mode == "skill" then
+                kit.callout("warning", "Skill gem effect previews crashed the game client once, so they are turned off.", { title = "Cannot try this on" })
                 return
             end
             if c.mode == "ui_only" then kit.text(explain(c.reason), { muted = true }) end

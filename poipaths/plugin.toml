@@ -1,0 +1,11 @@
+id = "poipaths"
+name = "PoI Paths"
+version = "1.0.0"
+author = "admin"
+description = "Coloured paths to the boss, exits, checkpoints, shrines, strongboxes and league content, on the map and on the ground."
+icon = "route"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+screens = ["in_game"]
+tick_ms = 100
