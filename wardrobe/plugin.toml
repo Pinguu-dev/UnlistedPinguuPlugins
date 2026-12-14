@@ -1,7 +1,7 @@
 id = "wardrobe"
 name = "Wardrobe"
 version = "1.0.0"
-author = "mariaoffner"
+author = "Pinguu"
 description = "Try on any cosmetic of the game on your own character. Client-side only: nobody else sees it. Save looks as outfits and keep them on across areas."
 icon = "shirt"
 entry = "main.lua"

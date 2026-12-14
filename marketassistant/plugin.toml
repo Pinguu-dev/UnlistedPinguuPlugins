@@ -1,0 +1,14 @@
+id = "marketassistant"
+name = "Market Assistant"
+version = "1.0.0"
+author = "Pinguu"
+description = "Bookmarks for market searches: save the current query, apply it with one click, import trade URLs."
+icon = "bookmark"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+screens = ["in_game"]
+tick_ms = 250
+
+[permissions]
+hosts = ["www.pathofexile.com"]

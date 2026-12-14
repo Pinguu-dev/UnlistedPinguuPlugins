@@ -1,0 +1,10 @@
+id = "atlasscout"
+name = "Atlas Scout"
+version = "1.1.0"
+author = "Pinguu"
+description = "Shows every Atlas node the client knows, including the ones you cannot reach yet, with their content (bosses, Breach, Essence, ...), filters, jump distance and a button that moves the Atlas camera there."
+icon = "map"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+tick_ms = 250

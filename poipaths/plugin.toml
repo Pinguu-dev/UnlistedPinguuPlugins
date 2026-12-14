@@ -1,7 +1,7 @@
 id = "poipaths"
 name = "PoI Paths"
 version = "1.0.0"
-author = "admin"
+author = "Pinguu"
 description = "Coloured paths to the boss, exits, checkpoints, shrines, strongboxes and league content, on the map and on the ground."
 icon = "route"
 entry = "main.lua"

@@ -1,7 +1,7 @@
 id = "bufftracker"
 name = "Buff Tracker"
 version = "1.0.0"
-author = "mariaoffner"
+author = "Pinguu"
 description = "Shows the buffs and debuffs on you and on nearby enemies above their heads, with filters to find a buff fast."
 icon = "sparkles"
 entry = "main.lua"

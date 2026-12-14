@@ -1,7 +1,7 @@
 id = "healthbars"
 name = "Health Bars"
 version = "1.0.0"
-author = "admin"
+author = "Pinguu"
 description = "Glass health bars over monsters with energy shield, rarity, danger tags, buffs and a cast indicator."
 icon = "heart-pulse"
 entry = "main.lua"

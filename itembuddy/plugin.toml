@@ -1,0 +1,11 @@
+id = "itembuddy"
+name = "Item Buddy"
+version = "1.0.0"
+author = "Pinguu"
+description = "Price tags on items and a Path of Building upgrade check, drawn over the game."
+icon = "coins"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+screens = ["in_game"]
+tick_ms = 250

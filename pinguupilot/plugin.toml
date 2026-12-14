@@ -1,0 +1,10 @@
+id = "copilot"
+name = "Pinguu-Pilot"
+version = "3.0.0"
+author = "Pinguu"
+description = "Every skill gets a handler that decides when and where to cast it, plus combos, travel skills to the cursor and auto flasks."
+icon = "crosshair"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+tick = "urgent"
