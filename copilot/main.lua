@@ -88,6 +88,14 @@ config.skills = nil
 config.active_rotation = config.active_rotation or config.rotations[1].uid
 local dirty = false
 
+local Share = require("copilot_share")
+
+local function publish_values()
+    local snapshot = {}
+    for k, el in pairs(s) do snapshot[k] = el:get() end
+    Share.set("values", snapshot)
+end
+
 local function migrate(item)
     if item.handler == 2 and item.handlerName == nil then
         item.handlerName = "SnipeSkillHandler2"
@@ -116,7 +124,11 @@ end
 local function save()
     dirty = false
     core.storage.set("config", config)
+    Share.set("config", config)
 end
+
+Share.set("config", config)
+publish_values()
 
 local AUTO_OPTIONS = { "Manual only", "Target is a boss", "Target is unique", "Target is rare or better" }
 local current_rotation = nil
@@ -1468,6 +1480,12 @@ function on_tick(stage)
     end
     state.rot_key_prev = rdown
     local now = core.get_update_time()
+    Share.set("alive_at", now)
+    Share.set("combat_on", combat_key.on)
+    if Share.get("want_values") then
+        Share.set("want_values", nil)
+        publish_values()
+    end
     if not in_game then
         reset_target()
         reset_run()
