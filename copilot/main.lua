@@ -66,6 +66,9 @@ local s = {
     use_es = ui.checkbox{ id = "use_es", label = "Check energy shield instead of life (Eternal Youth)", panel = P_FLASKS, default = false },
     mana_on = ui.checkbox{ id = "mana_on", label = "Use mana flask", panel = P_FLASKS, default = true },
     mana_pct = ui.slider_int{ id = "mana_pct", label = "Drink below % mana", panel = P_FLASKS, default = 50, min = 1, max = 99 },
+    life_spam = ui.checkbox{ id = "life_spam", label = "Spam life flask (ignore % threshold)", panel = P_FLASKS, default = false },
+    mana_spam = ui.checkbox{ id = "mana_spam", label = "Spam mana flask (ignore % threshold)", panel = P_FLASKS, default = false },
+    spam_ms = ui.slider_int{ id = "spam_ms", label = "Spam every (ms)", panel = P_FLASKS, default = 1000, min = 250, max = 10000, tooltip = "How often a spammed flask is used while it has charges" },
     check_buff = ui.checkbox{ id = "check_buff", label = "Wait until the flask effect has ended", panel = P_FLASKS, default = true },
 
     overlay = ui.checkbox{ id = "overlay", label = "Show rotation overlay", panel = P_OVERLAY, default = true },
@@ -273,9 +276,12 @@ local function is_instant(flask)
     return stats ~= nil and (stats.local_flask_recovers_instantly or 0) > 0
 end
 
-local function flask_wanted(flask, life, mana, life_running, mana_running)
+local function flask_wanted(flask, life, mana, life_running, mana_running, since)
     local check = s.check_buff:get()
     local instant = is_instant(flask)
+    local spam_due = since >= s.spam_ms:get()
+    if spam_due and (flask.type == "life" or flask.type == "hybrid") and s.life_spam:get() then return true end
+    if spam_due and (flask.type == "mana" or flask.type == "hybrid") and s.mana_spam:get() then return true end
     if flask.type == "life" or flask.type == "hybrid" then
         if s.life_on:get() and life <= s.life_pct:get() and (instant or not check or not life_running) then return true end
     end
@@ -301,9 +307,10 @@ local function do_flasks(me, now)
     local life_running = me:has_buff("flask_effect_life") == true
     local mana_running = me:has_buff("flask_effect_mana") == true
     for _, flask in ipairs(flasks) do
+        local since = now - (state.last_flask_use[flask.slot] or -math.huge)
         if has_charges(flask)
-            and now - (state.last_flask_use[flask.slot] or -math.huge) >= FLASK_COOLDOWN_MS
-            and flask_wanted(flask, life, mana, life_running, mana_running) then
+            and since >= FLASK_COOLDOWN_MS
+            and flask_wanted(flask, life, mana, life_running, mana_running, since) then
             local ok, reason = core.flasks.use(flask.slot)
             if ok then
                 state.last_flask_use[flask.slot] = now
