@@ -11,6 +11,9 @@ local cfg = {
     price_vendor = true,
     price_ground = true,
     show_total = true,
+    rename_labels = true,
+    rename_min = 0,
+    rename_format = 1,
     mid_div = 1.0,
     max_div = 5.0,
     compare_enabled = true,
@@ -339,27 +342,63 @@ local function draw_grid(p, grid)
     end
 end
 
+local ground = { by_id = {}, revision = nil }
+
+local function collect_ground()
+    if not (cfg.price_enabled and cfg.price_ground) then
+        ground.by_id = {}
+        return
+    end
+    local rev = core.economy.get_price_revision()
+    if rev ~= ground.revision then
+        ground.revision = rev
+        ground.by_id = {}
+    end
+    local area = core.object_manager.get_current_area()
+    local list = area and area:get_items()
+    if type(list) ~= "table" then return end
+    local seen = {}
+    for _, e in ipairs(list) do
+        local id = e:get_id()
+        if id then
+            seen[id] = true
+            if ground.by_id[id] == nil then
+                local entry = false
+                local item = e:get_item()
+                if item then
+                    budget = budget + 1
+                    local price = price_of(item)
+                    local w = e:get_world_position()
+                    if price and w then
+                        entry = { x = w.x, y = w.y, z = w.z, text = price.text, color = price.color }
+                    end
+                end
+                ground.by_id[id] = entry
+            end
+        end
+    end
+    for id in pairs(ground.by_id) do
+        if not seen[id] then ground.by_id[id] = nil end
+    end
+end
+
 local function draw_ground(p)
     if not (cfg.price_enabled and cfg.price_ground) then return end
-
-    local area = core.object_manager.get_current_area()
-    if not area then return end
-    local ground = area:get_items()
-    if type(ground) ~= "table" then return end
-
-    for _, entity in ipairs(ground) do
-        local label = entity:get_label()
-        if label and label.shown and label.x then
-            local item = entity:get_item()
-            if item then
-                local price = price_of(item)
-                if price then
-                    p:text(label.x + label.w + 6, label.y + (label.h - cfg.text_size) * 0.5, price.text, {
-                        size = cfg.text_size,
-                        color = price.color,
-                        outline = { 0, 0, 0, 220 },
-                    })
-                end
+    local size = cfg.text_size
+    for _, g in pairs(ground.by_id) do
+        if g then
+            local sx, sy, on_screen = core.render.world_to_screen(g.x, g.y, g.z)
+            if on_screen then
+                local tw, th = p:measure(g.text, { size = size, font = "semibold" })
+                local w, h = tw + 12, th + 4
+                local x, y = sx - w * 0.5, sy + 10
+                p:rect(x, y, w, h, {
+                    color = INK,
+                    rounding = h * 0.5,
+                    border = { g.color[1], g.color[2], g.color[3], 180 },
+                    border_width = 1,
+                })
+                p:text(sx, y + 2, g.text, { size = size, font = "semibold", color = g.color, align = "center" })
             end
         end
     end
@@ -392,8 +431,115 @@ function on_render()
     end
 end
 
+local LABEL_FORMATS = { "Name · price", "[price] Name" }
+local RENAME_PER_TICK = 8
+
+local LABEL_TRIES = 30
+
+local labels = { queue = {}, queued = {}, owned = {}, original = {}, tries = {}, revision = nil, scanned = false, note = nil }
+
+local function label_text(name, price)
+    if cfg.rename_format == 2 then return "[" .. price.text .. "] " .. name end
+    return name .. " · " .. price.text
+end
+
+local function restore_labels()
+    local area = core.object_manager.get_current_area()
+    local list = area and area:get_items()
+    if type(list) == "table" then
+        for _, e in ipairs(list) do
+            local id = e:get_id()
+            if id and labels.owned[id] then core.game_ui.set_ground_label_text(e, nil, { queued = true }) end
+        end
+    end
+    labels.owned, labels.original = {}, {}
+end
+
+local function queue_label(id)
+    if id and not labels.queued[id] then
+        labels.queued[id] = true
+        labels.queue[#labels.queue + 1] = id
+    end
+end
+
+local function rescan_labels()
+    labels.scanned = true
+    local area = core.object_manager.get_current_area()
+    local items = area and area:get_items()
+    if type(items) ~= "table" then return end
+    for _, e in ipairs(items) do queue_label(e:get_id()) end
+end
+
+local function rename_one(id, e)
+    local item = e and e:get_item()
+    if not item then return end
+    budget = budget + 1
+    local price = price_of(item)
+    if not price or price.chaos < cfg.rename_min then
+        if labels.owned[id] then
+            core.game_ui.set_ground_label_text(e, nil, { queued = true })
+            labels.owned[id] = nil
+        end
+        return
+    end
+    local name = labels.original[id]
+    if not name then
+        name = core.game_ui.get_ground_label_text(e)
+        if type(name) ~= "string" or name == "" then
+            name = item.unique_name or item.name
+        end
+        if type(name) ~= "string" or name == "" then return "retry" end
+        labels.original[id] = name
+    end
+    local text = label_text(name, price)
+    if labels.owned[id] == text then return end
+    local ok, why = core.game_ui.set_ground_label_text(e, text, { queued = true })
+    if ok then
+        labels.owned[id] = text
+    elseif type(why) == "string" and why:find("no ground label", 1, true) then
+        labels.original[id] = nil
+        return "retry"
+    elseif why ~= "owned_by_another_script" then
+        labels.note = tostring(why)
+    end
+end
+
+local function process_labels()
+    if not (cfg.price_enabled and cfg.rename_labels) then return end
+    local rev = core.economy.get_price_revision()
+    if rev ~= labels.revision then
+        labels.revision = rev
+        labels.scanned = false
+    end
+    if not labels.scanned then rescan_labels() end
+    if #labels.queue == 0 then return end
+    local area = core.object_manager.get_current_area()
+    local list = area and area:get_items()
+    if type(list) ~= "table" then return end
+    local by_id = {}
+    for _, e in ipairs(list) do
+        local id = e:get_id()
+        if id then by_id[id] = e end
+    end
+    local n = 0
+    local later = {}
+    while n < RENAME_PER_TICK and #labels.queue > 0 do
+        local id = table.remove(labels.queue, 1)
+        labels.queued[id] = nil
+        n = n + 1
+        if by_id[id] and rename_one(id, by_id[id]) == "retry" then
+            local t = (labels.tries[id] or 0) + 1
+            labels.tries[id] = t
+            if t < LABEL_TRIES then later[#later + 1] = id end
+        end
+    end
+    for _, id in ipairs(later) do queue_label(id) end
+end
+
 function on_tick(stage)
     if stage ~= core.stage.IN_GAME then return end
+    process_labels()
+    collect_ground()
 
     for key in pairs(eval_pending) do
         eval_pending[key] = nil
@@ -415,6 +561,14 @@ end
 function on_area_change()
     eval_cache = {}
     eval_pending = {}
+    ground = { by_id = {}, revision = ground.revision }
+    labels = { queue = {}, queued = {}, owned = {}, original = {}, tries = {}, revision = labels.revision, scanned = false, note = nil }
+end
+
+function on_entity_added(e)
+    if cfg.price_enabled and cfg.rename_labels and e and e:get_kind() == "item" then
+        queue_label(e:get_id())
+    end
 end
 
 function on_inventory_changed()
@@ -508,6 +662,36 @@ function on_workspace()
                             save()
                         end
                     end, { detail = "Beside the item's name label" })
+                    kit.field("Price in the ground label", function()
+                        local ch, v = kit.toggle("rename", cfg.rename_labels)
+                        if ch then
+                            cfg.rename_labels = v
+                            if not v then restore_labels() else labels.scanned = false end
+                            save()
+                        end
+                    end, { detail = "Writes the price into the item's own name on the ground" })
+                    kit.reveal("renameopts", cfg.rename_labels, function()
+                        kit.field("Format", function()
+                            local ch, i = kit.segmented("renamefmt", LABEL_FORMATS, cfg.rename_format)
+                            if ch then
+                                cfg.rename_format = i
+                                labels.owned = {}
+                                labels.scanned = false
+                                save()
+                            end
+                        end)
+                        kit.field("Only from", function()
+                            local ch, v = kit.number("renamemin", cfg.rename_min, { min = 0, max = 10000, unit = "c" })
+                            if ch then
+                                cfg.rename_min = v
+                                labels.scanned = false
+                                save()
+                            end
+                        end, { detail = "0 = every priced item", changed = cfg.rename_min ~= 0 })
+                        if labels.note then
+                            kit.text("Last refusal: " .. labels.note, { muted = true })
+                        end
+                    end)
                     kit.field("Grid total", function()
                         local ch, v = kit.toggle("ptotal", cfg.show_total)
                         if ch then
@@ -626,6 +810,7 @@ function on_workspace()
 end
 
 function on_unload()
+    restore_labels()
     save()
 end
 
