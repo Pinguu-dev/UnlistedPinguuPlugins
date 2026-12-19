@@ -1,6 +1,7 @@
 local ui = core.ui
 local kit = core.ui.kit
 local Poe = require("poe")
+local BuffBook = require("buffbook")
 local Travel = require("travel")
 local Registry = require("handlers.registry")
 local Bot = require("bot.init")
@@ -1691,6 +1692,18 @@ function on_tick(stage)
     update_hotkey(combat_key, focused)
     update_hotkey(travel_key, focused)
     update_hotkey(flask_key, focused)
+    if in_game then
+        local me0 = core.object_manager.get_local_player()
+        if me0 and me0:is_valid() then
+            local te = state.target_id and core.object_manager.get_entity(state.target_id)
+            if not te then
+                local okT, t = pcall(core.object_manager.get_target)
+                te = okT and t or nil
+            end
+            local okB, err = pcall(BuffBook.scan, me0, te, core.get_update_time())
+            if not okB then state.buffbook_err = tostring(err) end
+        end
+    end
     local rk = s.rotation_key:get()
     local rdown = focused and rk ~= 0 and core.input.is_key_down(rk)
     if rdown and not state.rot_key_prev and #config.rotations > 1 then
@@ -2057,7 +2070,7 @@ local function draw_conditions(prefix, list)
                     dirty = true
                 end
             elseif def.kind == "stacks" then
-                local c2, v = kit.input(prefix .. "v" .. i, tostring(cond.value or ""), { hint = "buff id", width = 150 })
+                local c2, v = BuffBook.picker(kit, prefix .. "v" .. i, def.enemy and "enemy" or "me", cond.value, 190)
                 if c2 then
                     cond.value = v
                     dirty = true
@@ -2075,7 +2088,7 @@ local function draw_conditions(prefix, list)
                     dirty = true
                 end
             else
-                local c2, v = kit.input(prefix .. "v" .. i, tostring(cond.value or ""), { hint = "buff id, e.g. stealth", width = 170 })
+                local c2, v = BuffBook.picker(kit, prefix .. "v" .. i, def.enemy and "enemy" or "me", cond.value, 260)
                 if c2 then
                     cond.value = v
                     dirty = true
@@ -2507,4 +2520,8 @@ function on_workspace()
         end
     end)
     if dirty then save() end
+end
+
+function on_unload(reason)
+    pcall(BuffBook.flush)
 end

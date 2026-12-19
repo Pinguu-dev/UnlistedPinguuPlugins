@@ -16,6 +16,8 @@ local SORTS = { "Nearest", "Highest score", "Best score per jump" }
 local TABS = { "Targets", "Route", "Filters", "Scores", "Progress" }
 
 local settings = {
+    fog = core.ui.checkbox{ id = "fog", label = "Remove the Atlas fog", panel = "Overlay", default = true, tooltip = "Hides the black fog of war on the Endgame Atlas. Pins that are not revealed yet stay hidden." },
+    show_hidden = core.ui.checkbox{ id = "show_hidden", label = "Show map nodes still hidden in the fog", panel = "Overlay", default = true, tooltip = "Marks the nodes the game knows but does not draw yet, with their map name and content." },
     overlay = core.ui.checkbox{ id = "overlay", label = "Show the target list over the Atlas", panel = "Overlay", default = true },
     overlay_x = core.ui.slider_int{ id = "overlay_x", label = "Position X (from the right edge)", panel = "Overlay", default = 40, min = 0, max = 2000 },
     overlay_y = core.ui.slider_int{ id = "overlay_y", label = "Position Y", panel = "Overlay", default = 160, min = 0, max = 2000 },
@@ -216,6 +218,8 @@ local function refresh(now)
     for id, count in pairs(counts) do list[#list + 1] = { id = id, count = count } end
     table.sort(list, function(a, b) return a.count > b.count end)
     data.nodes, data.by_id, data.index, data.adj, data.content_list = nodes, by_id, index, adj, list
+    data.by_xy = {}
+    for _, n in ipairs(nodes) do data.by_xy[n.x .. ":" .. n.y] = n end
     data.bounds = #nodes > 0 and { minx = minx, maxx = maxx, miny = miny, maxy = maxy } or nil
     local cur = core.endgame.get_current_node()
     data.current = cur and cur.id or data.current
@@ -359,9 +363,28 @@ local function apply_preset(i)
 end
 
 local keys = { next = false, preset = false }
+local fog = { applied = nil, at = -math.huge }
+
+local function update_fog(now)
+    local want = settings.fog:get() == true
+    if want == fog.applied or now - fog.at < 2000 then return end
+    fog.at = now
+    local ok, why = core.endgame.set_atlas_fog_removed(want)
+    if ok then
+        fog.applied = want
+    elseif fog.why ~= why then
+        fog.why = why
+        core.log_warning("Atlas Scout: fog removal refused: " .. tostring(why))
+    end
+end
+
+function on_unload(reason)
+    if fog.applied then pcall(core.endgame.set_atlas_fog_removed, false) end
+end
 
 function on_tick(stage)
     if stage ~= core.stage.IN_GAME then return end
+    update_fog(core.get_update_time())
     local now = core.get_update_time()
     local nk, pk = settings.next_key:get(), settings.preset_key:get()
     local ndown = nk ~= 0 and core.input.is_key_down(nk)
@@ -482,6 +505,18 @@ local function node_pins(sw, sh)
     return out
 end
 
+local function sdk_rects()
+    local ok, list = pcall(core.endgame.get_node_rects, { margin = 80 })
+    if not ok or type(list) ~= "table" or not data.by_xy then return nil end
+    local out = {}
+    for _, r in ipairs(list) do
+        local n = data.by_xy[r.x .. ":" .. r.y]
+        local i = n and data.index[n.id]
+        if i then out[i] = { x = r.left, y = r.top, w = r.w, h = r.h } end
+    end
+    return out
+end
+
 local function center_of(r)
     return r.x + r.w / 2, r.y + r.h / 2
 end
@@ -507,7 +542,7 @@ end
 
 local function draw_atlas(p, theme)
     local sw, sh = p:size()
-    local rects = node_pins(sw, sh)
+    local rects = sdk_rects() or node_pins(sw, sh)
     if not rects then return end
     if settings.show_route:get() and #route.stops > 0 then
         for k, leg in ipairs(route.legs) do
@@ -645,6 +680,32 @@ local function atlas_open()
     return open_cache.value
 end
 
+local function draw_hidden(p, theme)
+    local pts = core.endgame.get_node_points({ include_hidden = true })
+    if not pts or not data.by_xy then return end
+    local sw, sh = core.render.screen_size()
+    local names = settings.label_names:get()
+    for _, pt in ipairs(pts) do
+        if pt.hidden and pt.sx > -40 and pt.sx < sw + 40 and pt.sy > -40 and pt.sy < sh + 40 then
+            local n = data.by_xy[pt.x .. ":" .. pt.y]
+            local content = (n and n.content) or {}
+            local hit = n and matches(n)
+            local col = hit and theme.accent or { 190, 190, 200, 200 }
+            p:circle(pt.sx, pt.sy, hit and 7 or 5, { color = { col[1], col[2], col[3], 170 }, border = { 0, 0, 0, 220 }, border_width = 1.5 })
+            local y = pt.sy + 9
+            if n and names then
+                p:text(pt.sx, y, node_title(n), { size = 10, font = "semibold", color = { 220, 220, 230, hit and 255 or 170 }, align = "center", outline = { 0, 0, 0, 220 } })
+                y = y + 12
+            end
+            for _, c in ipairs(content) do
+                local cc = content_color(c)
+                p:text(pt.sx, y, short(c), { size = 9, font = "bold", color = { cc[1], cc[2], cc[3], hit and 255 or 150 }, align = "center", outline = { 0, 0, 0, 220 } })
+                y = y + 11
+            end
+        end
+    end
+end
+
 function on_render()
     if not atlas_open() or #data.nodes == 0 then return end
     local p = core.render.painter()
@@ -653,6 +714,13 @@ function on_render()
     if not ok and not ui.render_error then
         ui.render_error = tostring(err)
         core.log_warning("Atlas Scout: " .. ui.render_error)
+    end
+    if settings.show_hidden:get() then
+        local okH, errH = pcall(draw_hidden, p, theme)
+        if not okH and not ui.hidden_error then
+            ui.hidden_error = tostring(errH)
+            core.log_warning("Atlas Scout hidden: " .. ui.hidden_error)
+        end
     end
     local ok2, err2 = pcall(draw_overlay, p, theme)
     if not ok2 and not ui.overlay_error then
