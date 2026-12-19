@@ -1,6 +1,6 @@
 id = "copilot"
 name = "Pinguu-Pilot"
-version = "3.0.0"
+version = "3.1.0"
 author = "Pinguu"
 description = "Every skill gets a handler that decides when and where to cast it, plus combos, travel skills to the cursor and auto flasks."
 icon = "crosshair"

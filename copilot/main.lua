@@ -3,6 +3,8 @@ local kit = core.ui.kit
 local Poe = require("poe")
 local Travel = require("travel")
 local Registry = require("handlers.registry")
+local Bot = require("bot.init")
+local BotUI = require("bot.ui")
 
 for _, err in ipairs(Registry.Errors) do core.log_warning("Co-Pilot: handler failed to load: " .. err) end
 core.log("Co-Pilot: " .. #Registry.List .. " skill handlers loaded")
@@ -22,7 +24,8 @@ local GRID_TO_WORLD = 250 / 23
 local RANK = { normal = 1, magic = 2, rare = 3, unique = 4 }
 local MODES = { "Hold", "Toggle", "Always on", "Off" }
 local RARITY_NAMES = { "Normal", "Magic", "Rare", "Unique" }
-local TARGET_OPTIONS = { "Handler decides", "Myself", "Enemy position", "In front" }
+local TARGET_OPTIONS = { "Handler decides", "Myself", "Enemy position", "In front", "Away", "My cursor" }
+local AWAY_DISTANCE = 25
 local FRONT_DISTANCE = 3
 local KEY_OPTIONS = { "No key", "Left mouse", "Middle mouse", "Right mouse", "Q", "W", "E", "R", "T", "F", "1", "2", "3", "4", "5" }
 local KEY_VK = { 0, 0x01, 0x04, 0x02, 0x51, 0x57, 0x45, 0x52, 0x54, 0x46, 0x31, 0x32, 0x33, 0x34, 0x35 }
@@ -30,6 +33,8 @@ local MOUSE_BUTTONS = { [1] = "left", [2] = "right", [4] = "middle" }
 
 local s = {
     hideout = ui.checkbox{ id = "hideout", label = "Also active in hideout", panel = P_GENERAL, default = true },
+    background = ui.checkbox{ id = "background", label = "Keep fighting while the game is in the background or the overlay is open", panel = P_GENERAL, default = true,
+        tooltip = "Direct casting works without focus. Fallback keys still need the game in front" },
     key_fallback = ui.checkbox{ id = "key_fallback", label = "Press the skill's key when direct casting is blocked", panel = P_GENERAL, default = true,
         tooltip = "Direct casting (core.combat.use_skill) needs the game's context. While it is refused, a skill or step with a key set is pressed with the mouse on the enemy" },
     hud = ui.checkbox{ id = "hud", label = "Show HUD panel", panel = P_GENERAL, default = true },
@@ -68,6 +73,9 @@ local s = {
     mana_pct = ui.slider_int{ id = "mana_pct", label = "Drink below % mana", panel = P_FLASKS, default = 50, min = 1, max = 99 },
     life_spam = ui.checkbox{ id = "life_spam", label = "Spam life flask (ignore % threshold)", panel = P_FLASKS, default = false },
     mana_spam = ui.checkbox{ id = "mana_spam", label = "Spam mana flask (ignore % threshold)", panel = P_FLASKS, default = false },
+    spam_when = ui.dropdown{ id = "spam_when", label = "Spam only when", panel = P_FLASKS,
+        options = { "Always", "Any enemy nearby", "Magic or better nearby", "Rare or better nearby", "Unique or boss nearby" }, default = 0 },
+    spam_range = ui.slider_int{ id = "spam_range", label = "Spam: enemy within (cells)", panel = P_FLASKS, default = 60, min = 10, max = 150 },
     spam_ms = ui.slider_int{ id = "spam_ms", label = "Spam every (ms)", panel = P_FLASKS, default = 1000, min = 250, max = 10000, tooltip = "How often a spammed flask is used while it has charges" },
     check_buff = ui.checkbox{ id = "check_buff", label = "Wait until the flask effect has ended", panel = P_FLASKS, default = true },
 
@@ -108,6 +116,101 @@ local function migrate(item)
     item.handler = nil
     item.lead = nil
     if item.target == nil then item.target = 1 end
+end
+
+local PRESETS = {
+    {
+        id = "shadow_impale_v1",
+        rotations = {
+            { name = "Map Clear", auto = 0, active = true, skills = {
+                { id = "shroud", name = "Shroud", conditions = { { label = "I don't have buff", value = "shroud_stealth" } } },
+                { id = "whirling_blades", name = "Whirling Blades", conditions = { { label = "Enemy doesn't have buff", value = "impaled_debuff" } } },
+                { id = "viper_strike", name = "Viper Strike", conditions = { { label = "Enemy rarity >=", value = 3 }, { label = "Enemy has buff", value = "impaled_debuff" } } },
+                { id = "blade_vortex", name = "Blade Vortex", conditions = { { label = "Enemy has buff", value = "impaled_debuff" } } },
+            } },
+            { name = "Boss", auto = 1, skills = {
+                { id = "whirling_blades", name = "Whirling Blades", count = 3, conditions = {} },
+                { id = "eclipse", name = "Eclipse", conditions = { { label = "I don't have buff", value = "eclipse" } } },
+                { id = "shroud", name = "Shroud", conditions = {} },
+                { id = "viper_strike", name = "Viper Strike", conditions = {} },
+            } },
+        },
+    },
+}
+
+PRESETS[#PRESETS + 1] = {
+    id = "soul_eater_boss_v1",
+    apply = function(cfg)
+        local function step(id, name, target, conds)
+            local uid = cfg.next_uid
+            cfg.next_uid = uid + 1
+            return { enabled = true, uid = uid, id = id, name = name, count = 1, target = target or 1, key = 1, settings = {}, conditions = conds or {} }
+        end
+        local boss = nil
+        for _, r in ipairs(cfg.rotations) do
+            if r.name == "Boss" then boss = r end
+        end
+        if not boss then
+            boss = { uid = cfg.next_uid, name = "Boss", auto = 1, skills = {} }
+            cfg.next_uid = cfg.next_uid + 1
+            cfg.rotations[#cfg.rotations + 1] = boss
+        end
+        boss.skills = {
+            step("whirling_blades", "Whirling Blades", 1, { { label = "I have buff with stacks <=", value = "soul_eater", count = 49 } }),
+        }
+        if type(cfg.combos) ~= "table" or cfg.combos[1] == nil then cfg.combos = {} end
+        local combo = { uid = cfg.next_uid, name = "Soul Eater burst", enabled = true, steps = {} }
+        cfg.next_uid = cfg.next_uid + 1
+        combo.steps = {
+            step("eclipse", "Eclipse", 1, {
+                { label = "I have buff with stacks >=", value = "soul_eater", count = 50 },
+                { label = "Enemy rarity >=", value = 4 },
+            }),
+            step("shroud", "Shroud", 5, {}),
+            step("viper_strike", "Viper Strike", 1, {}),
+        }
+        cfg.combos[#cfg.combos + 1] = combo
+    end,
+}
+
+PRESETS[#PRESETS + 1] = {
+    id = "eclipse_self_v1",
+    apply = function(cfg)
+        local function fix(list)
+            for _, it in ipairs(list or {}) do
+                if it.id == "eclipse" then it.target = 2 end
+            end
+        end
+        for _, r in ipairs(cfg.rotations or {}) do fix(r.skills) end
+        for _, c in ipairs(cfg.combos or {}) do fix(c.steps) end
+    end,
+}
+
+config.presets = config.presets or {}
+for _, preset in ipairs(PRESETS) do
+    if not config.presets[preset.id] and preset.apply then
+        config.presets[preset.id] = true
+        preset.apply(config)
+        core.storage.set("config", config)
+        core.log("Co-Pilot: applied preset " .. preset.id)
+    elseif not config.presets[preset.id] then
+        config.presets[preset.id] = true
+        for _, r in ipairs(preset.rotations) do
+            local rot = { uid = config.next_uid, name = r.name, auto = r.auto, skills = {} }
+            config.next_uid = config.next_uid + 1
+            for _, sk in ipairs(r.skills) do
+                rot.skills[#rot.skills + 1] = {
+                    enabled = true, id = sk.id, name = sk.name, uid = config.next_uid, settings = {}, target = 1,
+                    key = 1, count = sk.count, conditions = sk.conditions,
+                }
+                config.next_uid = config.next_uid + 1
+            end
+            config.rotations[#config.rotations + 1] = rot
+            if r.active then config.active_rotation = rot.uid end
+        end
+        core.storage.set("config", config)
+        core.log("Co-Pilot: added preset rotations " .. preset.id)
+    end
 end
 
 for _, rot in ipairs(config.rotations) do
@@ -220,21 +323,20 @@ local flask_key = new_hotkey(s.flask_key, s.flask_mode)
 local function update_hotkey(h, focused)
     local mode = h.mode:get()
     if mode == 2 then
-        h.on = true
-        return
-    end
-    if mode == 3 then
-        h.on = false
-        return
-    end
-    local vk = h.key:get()
-    local down = focused and vk ~= 0 and core.input.is_key_down(vk)
-    if mode == 0 then
-        h.on = down
+        h.user = true
+    elseif mode == 3 then
+        h.user = false
     else
-        if down and not h.prev then h.on = not h.on end
-        h.prev = down
+        local vk = h.key:get()
+        local down = focused and vk ~= 0 and core.input.is_key_down(vk)
+        if mode == 0 then
+            h.user = down
+        else
+            if down and not h.prev then h.user = not h.user end
+            h.prev = down
+        end
     end
+    h.on = h.user == true or h.forced == true
 end
 
 local function check_area(area)
@@ -249,8 +351,9 @@ local function check_area(area)
 end
 
 local function blocked(input)
-    if not input.game_focused then return "Game not in focus" end
-    if input.ui_open then return "Overlay open" end
+    local bg = s.background:get() and not s.key_fallback_only
+    if not input.game_focused and not bg then return "Game not in focus" end
+    if input.ui_open and not bg then return "Overlay open" end
     if input.paused then return "Paused (panic key)" end
     if input.game_paused then return "Game paused" end
     if core.game_ui.is_open("chat") == true then return "Chat open" end
@@ -276,10 +379,31 @@ local function is_instant(flask)
     return stats ~= nil and (stats.local_flask_recovers_instantly or 0) > 0
 end
 
+local SPAM_MIN = { nil, "normal", "magic", "rare", "unique" }
+local spam_gate = { at = -math.huge, ok = true }
+
+local function spam_allowed()
+    local mode = s.spam_when:get()
+    if mode == 0 then return true end
+    local now = core.get_update_time()
+    if now - spam_gate.at < 250 then return spam_gate.ok end
+    spam_gate.at = now
+    local rows = core.combat.get_threats({ range = s.spam_range:get(), min_rarity = SPAM_MIN[mode + 1], limit = 10 }) or {}
+    local ok = false
+    for _, r in ipairs(rows) do
+        if (r.health_percent == nil or r.health_percent > 0) and (mode ~= 4 or r.rarity == "unique" or r.boss) then
+            ok = true
+            break
+        end
+    end
+    spam_gate.ok = ok
+    return ok
+end
+
 local function flask_wanted(flask, life, mana, life_running, mana_running, since)
     local check = s.check_buff:get()
     local instant = is_instant(flask)
-    local spam_due = since >= s.spam_ms:get()
+    local spam_due = since >= s.spam_ms:get() and spam_allowed()
     if spam_due and (flask.type == "life" or flask.type == "hybrid") and s.life_spam:get() then return true end
     if spam_due and (flask.type == "mana" or flask.type == "hybrid") and s.mana_spam:get() then return true end
     if flask.type == "life" or flask.type == "hybrid" then
@@ -384,8 +508,13 @@ local function pick_target(from, range, keep)
         end
     end
     local candidates = {}
+    local why = { untargetable = 0, dead = 0, bot = 0, cannot_hit = 0, no_sight = 0 }
     for _, row in ipairs(rows) do
-        if row.targetable ~= false and (row.health_percent == nil or row.health_percent > 0) then
+        if row.targetable == false then why.untargetable += 1
+        elseif row.health_percent ~= nil and row.health_percent <= 0 then why.dead += 1
+        elseif not Bot.filter(row) then why.bot += 1
+        elseif not attackable(row) then why.cannot_hit += 1 end
+        if row.targetable ~= false and (row.health_percent == nil or row.health_percent > 0) and Bot.filter(row) and attackable(row) then
             local value = score(row)
             if pack_bonus then value = value + pack_bonus(row) end
             if keep and row.id == keep then value = value + 500 end
@@ -398,7 +527,23 @@ local function pick_target(from, range, keep)
         if checked >= LOS_CHECKS then break end
         checked += 1
         local row = candidates[i].row
-        if attackable(row) and has_sight(from, row) then return row end
+        if not has_sight(from, row) then
+            why.no_sight += 1
+        else
+            state.no_target_why = nil
+            return row
+        end
+    end
+    if #rows > 0 then
+        local parts = {}
+        for k, n in pairs(why) do
+            if n > 0 then parts[#parts + 1] = k .. " " .. n end
+        end
+        table.sort(parts)
+        state.no_target_why = #rows .. " in range: " .. table.concat(parts, ", ")
+        trace("no target: " .. state.no_target_why)
+    else
+        state.no_target_why = nil
     end
     return nil
 end
@@ -588,6 +733,18 @@ local function seconds_since_use(c)
     return (core.get_update_time() - t) / 1000
 end
 
+local function buff_stacks(e, name)
+    if not e or not name or name == "" then return 0 end
+    local entries, charges = 0, 0
+    for _, b in ipairs(e:get_buffs() or {}) do
+        if b.name == name then
+            entries = entries + 1
+            charges = math.max(charges, tonumber(b.charges) or 0)
+        end
+    end
+    return math.max(entries, charges)
+end
+
 local CONDITIONS = {
     { label = "My life <= %", kind = "num", default = 50, eval = function(v, c) return c.life <= v end },
     { label = "My life >= %", kind = "num", default = 50, eval = function(v, c) return c.life >= v end },
@@ -603,6 +760,10 @@ local CONDITIONS = {
     { label = "Enemy life <= %", enemy = true, kind = "num", default = 50, eval = function(v, c) return (c.target.health_percent or 100) <= v end },
     { label = "Enemies around enemy >=", enemy = true, kind = "num", default = 3, eval = function(v, c) return c.enemies_around_target() >= v end },
     { label = "Enemies around me >=", kind = "num", default = 3, eval = function(v, c) return c.enemies_around_me() >= v end },
+    { label = "I have buff with stacks >=", kind = "stacks", default = "", eval = function(v, c, cond) return buff_stacks(c.me, v) >= (tonumber(cond.count) or 1) end },
+    { label = "I have buff with stacks <=", kind = "stacks", default = "", eval = function(v, c, cond) return buff_stacks(c.me, v) <= (tonumber(cond.count) or 1) end },
+    { label = "Enemy has buff with stacks >=", enemy = true, kind = "stacks", default = "", eval = function(v, c, cond) return buff_stacks(c.target.entity, v) >= (tonumber(cond.count) or 1) end },
+    { label = "Enemy has buff with stacks <=", enemy = true, kind = "stacks", default = "", eval = function(v, c, cond) return buff_stacks(c.target.entity, v) <= (tonumber(cond.count) or 1) end },
     { label = "Time since last use >= s", kind = "sec", default = 2, eval = function(v, c) return seconds_since_use(c) >= v end },
     { label = "Time since last use <= s", kind = "sec", default = 2, eval = function(v, c) return seconds_since_use(c) <= v end },
 }
@@ -641,12 +802,14 @@ local function conditions_met(list, c)
         local def = CONDITION_BY_LABEL[cond.label]
         if def then
             local value = cond.value
-            if def.kind == "text" then
+            if def.kind == "text" or def.kind == "stacks" then
                 value = clean(value)
                 if value == "" then value = nil end
             end
             if value ~= nil and def.enemy and c.target == NO_TARGET then return false, "no target" end
-            if value ~= nil and not def.eval(value, c) then return false, cond.label .. " " .. tostring(cond.value) end
+            if value ~= nil and not def.eval(value, c, cond) then
+                return false, cond.label .. " " .. tostring(cond.value) .. (def.kind == "stacks" and (" " .. tostring(cond.count or 1)) or "")
+            end
         end
     end
     return true, nil
@@ -680,6 +843,7 @@ local function press_key_on(vk, target, self_cast)
 end
 
 local cast = { waiting = nil, blocked = nil }
+local direct_disabled = nil
 
 local function current_action(me)
     local action = me:get_action_state()
@@ -734,9 +898,31 @@ local function front_point(target, location)
     return world_of(pLoc:towards(aim, FRONT_DISTANCE))
 end
 
+local function away_point(target, location)
+    local me = Poe.getLocalPlayer()
+    if not me then return nil end
+    local p = me:getLocation()
+    local from = location
+    if not from and is_actor(target) then from = target:getLocation() end
+    if not from then return world_of(p) end
+    local dx, dy = p.X - from.X, p.Y - from.Y
+    local d = math.sqrt(dx * dx + dy * dy)
+    if d < 0.5 then dx, dy, d = 1, 0, 1 end
+    local x, y = p.X + dx / d * AWAY_DISTANCE, p.Y + dy / d * AWAY_DISTANCE
+    local cell = core.nav.find_walkable_cell(x, y, 12, { reachable = true })
+    if cell then x, y = cell.x, cell.y end
+    return core.nav.grid_to_world(x, y)
+end
+
 local function resolve_target(h, target, location)
     local mode = h.item.target or 1
     if mode == 4 then return front_point(is_actor(target) and target or nil, location) end
+    if mode == 5 then return away_point(is_actor(target) and target or nil, location) end
+    if mode == 6 then
+        local c = core.input.get_cursor_world()
+        if c then return { x = c.x, y = c.y, z = c.z } end
+        return nil
+    end
     if target == "self" or mode == 2 then return "self" end
     if is_actor(target) then
         if mode == 3 or aim_at_ground[h.item.id] then
@@ -846,6 +1032,7 @@ function runner.cast(h, target, location, opts)
     if key_only[item.id] and (item.key or 1) > 1 then
         ctx, why = nil, "the server ignored direct casts of this skill"
     end
+    if direct_disabled then ctx, why = nil, direct_disabled end
     if ctx and key and key ~= 0 then
         local o = {}
         if opts and opts.instant then o.path = "instant" end
@@ -1130,6 +1317,10 @@ local function update_waiting(seq, action_name)
         return "started", w.id, w.item
     end
     if w.failed then
+        if w.failed:find("^disabled") or w.failed:find("^inproc_disabled") then
+            if not direct_disabled then core.log_warning("Co-Pilot: direct actions are off until PoE restarts (" .. w.failed .. "), using the fallback keys") end
+            direct_disabled = w.failed
+        end
         trace("receipt " .. tostring(w.id) .. " failed: " .. w.failed)
         state.cast_note = "refused: " .. w.failed
         cast.waiting = nil
@@ -1185,6 +1376,12 @@ local function try_start_combo(tw, target)
             local ok, why = false, nil
             if inst then ok, why = safe(inst, "canUse", tw) end
             if inst then inst.lastReason = ok and "ready" or tostring(why) end
+            if not ok then
+                local me = core.object_manager.get_local_player()
+                local soul = me and buff_stacks(me, "soul_eater") or 0
+                local g = inst and core.skill_book.get_glory(inst.skillId)
+                trace("combo " .. tostring(combo.name) .. " waits: " .. tostring(why) .. " (soul_eater " .. soul .. ", glory " .. tostring(g and g.amount) .. ")")
+            end
             if ok then
                 run.combo = combo.uid
                 run.step = 1
@@ -1316,7 +1513,7 @@ local function rotation_tick(tw)
     end
     if next(rejected) ~= nil then rejected = {} end
     swap.stay = false
-    state.status = tw and "No skill can be used" or "No target"
+    state.status = tw and "No skill can be used" or ("No target" .. (state.no_target_why and (" (" .. state.no_target_why .. ")") or ""))
 end
 
 local function on_started(id)
@@ -1388,6 +1585,7 @@ local function do_skills(me, now)
         end)
         local range = s.range:get()
         if reach > 0 then range = math.min(range, reach) end
+        state.reach = range
         target = pick_target(from, range, keep)
     end
     if target then
@@ -1466,10 +1664,30 @@ local function do_skills(me, now)
     if combat_key.on then rotation_tick(tw) end
 end
 
+Bot.pilot.casting = function()
+    if state.area_block or Bot.phase ~= "map" or not combat_key.on then return false end
+    if cast.waiting then return true end
+    return tick.busy == true and tick.action_name ~= nil and not tostring(tick.action_name):lower():find("move", 1, true)
+end
+Bot.pilot.target_id = function() return state.target_id end
+Bot.pilot.reach = function() return state.reach or s.range:get() end
+
+local bot_errors = {}
+local function bot_call(name, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok and bot_errors[name] ~= err then
+        bot_errors[name] = err
+        core.log_warning("Co-Pilot bot " .. name .. ": " .. tostring(err))
+    end
+end
+
 function on_tick(stage)
     local in_game = stage == core.stage.IN_GAME
     local input = core.input.get_state()
     local focused = in_game and input.game_focused
+    local bot_fight = Bot.combat_wanted()
+    combat_key.forced = bot_fight
+    flask_key.forced = bot_fight
     update_hotkey(combat_key, focused)
     update_hotkey(travel_key, focused)
     update_hotkey(flask_key, focused)
@@ -1487,6 +1705,8 @@ function on_tick(stage)
     end
     state.rot_key_prev = rdown
     local now = core.get_update_time()
+    bot_call("hotkey", Bot.poll_hotkey, focused)
+    bot_call("tick", Bot.tick, now)
     Share.set("alive_at", now)
     Share.set("combat_on", combat_key.on)
     if Share.get("want_values") then
@@ -1524,6 +1744,25 @@ function on_tick(stage)
         state.status = "No character"
         return
     end
+    if s.debug_log:get() then
+        local function names(e)
+            local out = {}
+            for _, b in ipairs((e and e:get_buffs()) or {}) do out[#out + 1] = tostring(b.name) end
+            table.sort(out)
+            return table.concat(out, ", ")
+        end
+        local mine = names(me)
+        if mine ~= state.buff_log_me then
+            state.buff_log_me = mine
+            core.log("Co-Pilot: my buffs: " .. mine)
+        end
+        local te = state.target_id and core.object_manager.get_entity(state.target_id)
+        local theirs = te and names(te) or ""
+        if theirs ~= state.buff_log_target then
+            state.buff_log_target = theirs
+            if theirs ~= "" then core.log("Co-Pilot: target buffs: " .. theirs) end
+        end
+    end
     if flask_key.on then do_flasks(me, now) end
     if was.combat and not combat_key.on then
         Poe.begin_tick(me, now)
@@ -1546,6 +1785,8 @@ function on_tick(stage)
 end
 
 function on_area_change(area)
+    tick.busy, tick.action_name = nil, nil
+    bot_call("area", Bot.area_change, area)
     check_area(area)
     reset_target()
     reset_run()
@@ -1560,6 +1801,22 @@ function on_area_change(area)
     info_cache = {}
     path.locs = nil
     state.last_flask_use = {}
+end
+
+function on_death()
+    bot_call("death", Bot.on_death)
+end
+
+function on_entity_died(e, killer)
+    bot_call("died", Bot.on_entity_died, e)
+end
+
+function on_teleport(at)
+    bot_call("teleport", Bot.on_teleport, at)
+end
+
+function on_entity_added(e)
+    bot_call("added", Bot.on_entity_added, e)
 end
 
 local panel = core.hud.panel{ id = "copilot", title = "Co-Pilot", x = 24, y = 220, width = 260 }
@@ -1755,6 +2012,7 @@ function on_render()
         end
     end
     draw_overlay(theme)
+    bot_call("render", BotUI.render, theme)
     if not s.hud:get() then return end
     panel:value("Combat", combat_key.on and "ON" or "OFF", { color = combat_key.on and theme.success or theme.error })
     if s.travel_key:get() ~= 0 or s.travel_mode:get() == 2 then
@@ -1796,6 +2054,18 @@ local function draw_conditions(prefix, list)
                 local c2, v = kit.number(prefix .. "v" .. i, tonumber(cond.value) or def.default, { min = 0, max = 600, step = 0.1, decimals = 1, unit = "s", width = 120 })
                 if c2 then
                     cond.value = v
+                    dirty = true
+                end
+            elseif def.kind == "stacks" then
+                local c2, v = kit.input(prefix .. "v" .. i, tostring(cond.value or ""), { hint = "buff id", width = 150 })
+                if c2 then
+                    cond.value = v
+                    dirty = true
+                end
+                kit.same_line()
+                local c3, n = kit.number(prefix .. "n" .. i, tonumber(cond.count) or 1, { min = 0, max = 100, width = 100 })
+                if c3 then
+                    cond.count = n
                     dirty = true
                 end
             elseif def.kind == "rarity" then
@@ -1937,12 +2207,12 @@ local function draw_item_options(prefix, item, with_count, in_rotation)
     end, { detail = "Auto fires on any weapon set. I / II fire only while that set is active and swap to it when 'Swap weapon set' is on" })
     draw_handler(prefix, item)
     kit.field("Cast on", function()
-        local changed, index = kit.segmented(prefix .. "tg", TARGET_OPTIONS, item.target or 1)
+        local changed, index = kit.dropdown(prefix .. "tg", TARGET_OPTIONS, item.target or 1, { width = 220 })
         if changed then
             item.target = index
             dirty = true
         end
-    end, { detail = "Handler decides: the handler picks enemy, position or self. In front: a spot just in front of you, towards the target (or the cursor)" })
+    end, { detail = "Handler decides: the handler picks enemy, position or self. In front: a spot just in front of you, towards the target. Away: a spot " .. AWAY_DISTANCE .. " cells away from the target (dash out). My cursor: the ground point under your mouse" })
     if with_count then
         kit.field(in_rotation and "Casts in a row" or "Times", function()
             local changed, v = kit.number(prefix .. "cnt", item.count or 1, { min = 1, max = 10 })
@@ -2182,8 +2452,24 @@ local function draw_handlers_tab()
 end
 
 local tab = 1
+local page = 1
+local settings_shown = nil
+
+local function show_settings(v)
+    if settings_shown == v then return end
+    settings_shown = v
+    for _, el in pairs(s) do pcall(el.set_visible, el, v) end
+end
 
 function on_workspace()
+    local pch, pi = kit.segmented("copilot_page", { "Combat", "Map Bot" }, page)
+    if pch then page = pi end
+    kit.space(6)
+    show_settings(page == 1 and tab == 4)
+    if page == 2 then
+        bot_call("page", BotUI.workspace)
+        return
+    end
     kit.grid(4, function(i)
         if i == 1 then
             kit.stat("Combat", combat_key.on and "ON" or "OFF", { icon = "swords" })
@@ -2198,8 +2484,14 @@ function on_workspace()
     if cast.blocked then
         kit.callout("warning", "Direct casting is refused right now: " .. tostring(cast.blocked) .. ". Skills and steps with a fallback key are pressed instead.", { title = "Direct casting blocked" })
     end
-    local _, t = kit.tabs("tabs", { "Rotation", "Combos", "Handlers" }, tab)
+    local _, t = kit.tabs("tabs", { "Rotation", "Combos", "Handlers", "Settings" }, tab)
     tab = t
+    show_settings(tab == 4)
+    if tab == 4 then
+        kit.text("General, Hotkeys, Targeting, Flasks and Overlay settings are below.", { muted = true })
+        if dirty then save() end
+        return
+    end
     local titles = {
         "Rotations: used while no combo runs",
         "Combos: checked before the rotation, steps run strictly in order",

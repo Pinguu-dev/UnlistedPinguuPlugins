@@ -305,6 +305,14 @@ function SkillHandler:baseCanUse(target, checks)
         local required = self:getStat("virtual_skill_required_number_of_combo_stacks")
         if required > 0 and self:getComboCount() < required then return false, "not enough combo count" end
     end
+    if checks.glory ~= false then
+        local need = self:getStat("active_skill_requires_X_glory")
+        if need <= 0 then need = self:getStat("virtual_amount_of_glory_required") end
+        if need > 0 then
+            local g = core.skill_book.get_glory(self.skillId)
+            if g and (g.amount or 0) < need then return false, "not enough glory (" .. (g.amount or 0) .. "/" .. need .. ")" end
+        end
+    end
     return true, nil
 end
 

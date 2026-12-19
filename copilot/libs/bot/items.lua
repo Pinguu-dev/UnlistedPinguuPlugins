@@ -1,0 +1,151 @@
+local Items = {}
+
+local base_names = {}
+local prices = {}
+local class_list = nil
+
+function Items.base_name(row)
+    local id = row and row.id
+    if not id then return nil end
+    local cached = base_names[id]
+    if cached ~= nil then return cached or nil end
+    local ok, r = pcall(core.data.get, "BaseItemTypes:" .. id)
+    local name = ok and type(r) == "table" and r.Name or nil
+    base_names[id] = name or false
+    return name
+end
+
+function Items.value(row)
+    if not row then return nil end
+    local key = row.id or row.name
+    if not key then return nil end
+    local key2 = tostring(key) .. "|" .. tostring(row.unique_name or "")
+    local c = prices[key2]
+    if c and core.get_update_time() - c.at < 60000 then return c.value end
+    local ok, p = pcall(core.economy.get_price, row)
+    local value = nil
+    if ok and type(p) == "table" then
+        if p.divine then value = p.divine elseif p.chaos then value = p.chaos / 100 end
+        if value and (row.stack or 1) > 1 and p.total == nil then value = value * row.stack end
+        if p.total and p.divine and p.chaos and p.chaos > 0 then value = p.total * p.divine / p.chaos end
+    end
+    prices[key2] = { value = value, at = core.get_update_time() }
+    return value
+end
+
+function Items.tier(row)
+    if row and tostring(row.class or "") == "Map" then
+        local ok, info = pcall(core.endgame.get_waystone_info, row)
+        if ok and type(info) == "table" then return info.tier end
+    end
+    return nil
+end
+
+local function mods_text(row)
+    local parts = {}
+    for _, m in ipairs(row.mods or {}) do
+        if type(m) == "table" then
+            if type(m.text) == "table" then
+                for _, t in ipairs(m.text) do parts[#parts + 1] = tostring(t) end
+            elseif m.text then
+                parts[#parts + 1] = tostring(m.text)
+            elseif m.name then
+                parts[#parts + 1] = tostring(m.name)
+            end
+        elseif type(m) == "string" then
+            parts[#parts + 1] = m
+        end
+    end
+    return table.concat(parts, " | ")
+end
+Items.mods_text = mods_text
+
+function Items.normalize(row, with_value)
+    if not row then return nil end
+    return {
+        row = row,
+        class = row.class,
+        base = Items.base_name(row) or row.name,
+        name = row.unique_name or row.name,
+        rarity = row.rarity or "normal",
+        ilvl = row.ilvl,
+        stack = row.stack or 1,
+        identified = row.identified ~= false,
+        corrupted = row.corrupted == true,
+        width = row.w or 1,
+        height = row.h or 1,
+        tier = Items.tier(row),
+        mods = mods_text(row),
+        value = with_value and Items.value(row) or nil,
+    }
+end
+
+function Items.classes()
+    if class_list then return class_list end
+    local out, seen = {}, {}
+    local ok, rows = pcall(core.data.sql, "SELECT Id FROM gd_ItemClasses")
+    if ok and type(rows) == "table" then
+        for _, r in ipairs(rows) do
+            local id = r.Id or r.id
+            if id and not seen[id] then
+                seen[id] = true
+                out[#out + 1] = id
+            end
+        end
+    end
+    if #out == 0 then
+        local ok2, list = pcall(core.data.find, "ItemClasses", "", 400)
+        if ok2 and type(list) == "table" then
+            for _, r in ipairs(list) do
+                local id = r.Id or r.id
+                if id and not seen[id] then
+                    seen[id] = true
+                    out[#out + 1] = id
+                end
+            end
+        end
+    end
+    table.sort(out)
+    class_list = out
+    return out
+end
+
+function Items.find_bases(text, limit)
+    local out = {}
+    if not text or #text < 2 then return out end
+    local ok, list = pcall(core.data.find, "BaseItemTypes", text, limit or 40)
+    if ok and type(list) == "table" then
+        local seen = {}
+        for _, r in ipairs(list) do
+            local n = r.Name or r.name
+            if n and n ~= "" and not seen[n] then
+                seen[n] = true
+                out[#out + 1] = n
+            end
+        end
+    end
+    return out
+end
+
+function Items.main()
+    return core.inventory.get_items("main") or {}
+end
+
+function Items.count(base)
+    local n = 0
+    for _, it in ipairs(Items.main()) do
+        local b = Items.base_name(it) or it.name
+        if b == base then n = n + (it.stack or 1) end
+    end
+    return n
+end
+
+function Items.find(base)
+    for _, it in ipairs(Items.main()) do
+        local b = Items.base_name(it) or it.name
+        if b == base then return it end
+    end
+    return nil
+end
+
+return Items

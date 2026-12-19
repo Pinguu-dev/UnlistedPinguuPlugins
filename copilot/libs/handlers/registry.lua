@@ -111,7 +111,7 @@ function Registry.GetDefault(info)
     for i = #Registry.List, 1, -1 do
         local h = Registry.List[i]
         local ok, yes = pcall(h.canHandle, info)
-        if ok and yes then return Registry.NamesByHandler[h] end
+        if ok and yes and not h.manualOnly then return Registry.NamesByHandler[h] end
     end
     return "OffensiveSkillHandler"
 end
