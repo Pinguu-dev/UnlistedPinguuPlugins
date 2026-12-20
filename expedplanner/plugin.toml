@@ -1,0 +1,10 @@
+id = "expedplanner"
+name = "Expedition Planner"
+version = "1.0.0"
+author = "mariaoffner"
+description = "Ranks every Expedition target (rune remnants, remnants, chests, rare monsters) by value and draws where to place your explosives from the detonator."
+icon = "bomb"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+tick_ms = 250
