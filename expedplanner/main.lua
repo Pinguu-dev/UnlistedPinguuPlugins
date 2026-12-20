@@ -2,18 +2,26 @@ local PANEL = "Expedition Planner"
 
 local s = {
     show = core.ui.checkbox({ id = "show", label = "Draw the plan in the world", panel = PANEL, default = true }),
+    bombs = core.ui.slider_int({ id = "bombs_manual", label = "Explosives you have (0 = read from the game)", panel = PANEL, default = 0, min = 0, max = 40,
+        tooltip = "Set the number your explosive counter shows; bombs already placed are taken off" }),
+    only_valuable = core.ui.checkbox({ id = "only_valuable", label = "Only plan for runes and currency", panel = PANEL, default = true,
+        tooltip = "Ignores monster flags, strongboxes and other chests when planning and drawing" }),
     show_targets = core.ui.checkbox({ id = "show_targets", label = "Mark every target with a circle", panel = PANEL, default = true }),
     show_labels = core.ui.checkbox({ id = "show_labels", label = "Show the rank labels over the top targets", panel = PANEL, default = true }),
     chain = core.ui.slider_int({ id = "chain_override", label = "Placement range override (cells, 0 = from the map)", panel = PANEL, default = 0, min = 0, max = 200,
         tooltip = "0 reads the range from the map: 90 cells (108 in special areas) scaled by the map's placement distance modifier" }),
     spacing = core.ui.slider_int({ id = "spacing", label = "Min spacing between explosives (cells)", panel = PANEL, default = 21, min = 10, max = 60 }),
-    w_currency = core.ui.slider_int({ id = "w_currency", label = "Value of a currency chest/flag (chaos)", panel = PANEL, default = 40, min = 0, max = 500 }),
+    w_currency = core.ui.slider_int({ id = "w_currency_v2", label = "Value of a currency chest/flag (chaos)", panel = PANEL, default = 1, min = 0, max = 500 }),
     detour = core.ui.slider_int({ id = "detour", label = "Pick up small value on the way (percent bonus)", panel = PANEL, default = 30, min = 0, max = 100,
         tooltip = "Extra weight for targets the blast covers right next to the bomb chain, so cheap currency on the way is taken along" }),
-    w_chest = core.ui.slider_int({ id = "w_chest", label = "Value of a marked chest (chaos)", panel = PANEL, default = 20, min = 0, max = 500 }),
-    w_rare = core.ui.slider_int({ id = "w_rare", label = "Value of a rare monster (chaos)", panel = PANEL, default = 15, min = 0, max = 500 }),
-    w_remnant = core.ui.slider_int({ id = "w_remnant", label = "Value of a remnant per mod (chaos)", panel = PANEL, default = 8, min = 0, max = 500 }),
+    w_chest = core.ui.slider_int({ id = "w_chest_v2", label = "Value of a marked chest (chaos)", panel = PANEL, default = 1, min = 0, max = 500 }),
+    w_rare = core.ui.slider_int({ id = "w_rare_v2", label = "Value of a rare monster (chaos)", panel = PANEL, default = 1, min = 0, max = 500 }),
+    w_remnant = core.ui.slider_int({ id = "w_remnant_v2", label = "Value of a remnant per mod (chaos)", panel = PANEL, default = 1, min = 0, max = 500 }),
     w_rune = core.ui.slider_int({ id = "w_rune", label = "Rune remnant without a known price (chaos)", panel = PANEL, default = 30, min = 0, max = 500 }),
+    w_unique = core.ui.slider_int({ id = "w_unique_v2", label = "Value of a unique chest (chaos)", panel = PANEL, default = 1, min = 0, max = 500 }),
+    w_strongbox = core.ui.slider_int({ id = "w_strongbox_v2", label = "Value of a buried strongbox (chaos)", panel = PANEL, default = 1, min = 0, max = 500 }),
+    w_monster = core.ui.slider_int({ id = "w_monster", label = "Value of a normal monster marker (chaos)", panel = PANEL, default = 1, min = 0, max = 100 }),
+    fallback_bombs = core.ui.slider_int({ id = "fallback_bombs", label = "Explosives to plan before the count is known", panel = PANEL, default = 5, min = 1, max = 30 }),
 }
 
 local state = { targets = {}, plan = {}, recipes = {}, at = -math.huge, info = nil, radius = 30, start = nil, total = 0, covered = 0 }
@@ -32,10 +40,17 @@ local function dist(a, b)
 end
 
 local function price_of(id)
-    if price_cache[id] ~= nil then return price_cache[id] end
+    local now = core.get_update_time()
+    local c = price_cache[id]
+    if c and (c.v > 0 or now - c.at < 10000) then return c.v end
     local ok, p = pcall(core.economy.get_price, id)
-    local v = ok and type(p) == "table" and (p.chaos or 0) or 0
-    price_cache[id] = v
+    local v = ok and type(p) == "table" and tonumber(p.chaos) or 0
+    price_cache[id] = { v = v, at = now }
+    if v > 0 then
+        for k, r in pairs(recipe_cache) do
+            if r.value <= 0 then recipe_cache[k] = nil end
+        end
+    end
     return v
 end
 
@@ -50,16 +65,33 @@ local function collect_items(t, out, depth)
     end
 end
 
+local POSSESSIVE = { Blacksmiths = "Blacksmith's", Glassblowers = "Glassblower's", Artificers = "Artificer's", Gemcutters = "Gemcutter's", Armourers = "Armourer's" }
+
+local function recipe_name(recipe)
+    local base = tostring(recipe or ""):gsub("^%d+Slot", ""):gsub("%d+$", "")
+    local words = base:gsub("(%l)(%u)", "%1 %2"):gsub("(%a)(%d)", "%1 %2"):gsub("(%d)(%a)", "%1 %2")
+    words = words:gsub("(%l)of(%u)", "%1 of %2"):gsub("(%l)of$", "%1 of")
+    words = (" " .. words .. " "):gsub(" Runeofthe ", " Rune of the "):gsub(" Runeof ", " Rune of "):gsub(" Orbof ", " Orb of ")
+    for k, v in pairs(POSSESSIVE) do words = words:gsub(" " .. k .. " ", " " .. v .. " ") end
+    return (words:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
 local function recipe_value(recipe)
-    if not recipe then return 0, {} end
-    if recipe_cache[recipe] then return recipe_cache[recipe].value, recipe_cache[recipe].items end
+    if not recipe then return 0, {}, nil end
+    local c = recipe_cache[recipe]
+    if c and (c.value > 0 or core.get_update_time() - c.at < 10000) then return c.value, c.items, c.name end
     local ok, row = pcall(core.data.get, "Expedition2Recipes:" .. recipe)
     local items = {}
     if ok and type(row) == "table" then collect_items(row, items, 0) end
     local v = 0
     for _, id in ipairs(items) do v = v + price_of(id) end
-    recipe_cache[recipe] = { value = v, items = items }
-    return v, items
+    local name = recipe_name(recipe)
+    local qty = tonumber(tostring(recipe):match("(%d+)$")) or 1
+    local slots = tonumber(tostring(recipe):match("^(%d+)Slot"))
+    if v <= 0 and name ~= "" then v = price_of(name) * qty end
+    local label = (qty > 1 and (qty .. "x ") or "") .. name
+    recipe_cache[recipe] = { value = v, items = items, name = label, slots = slots, at = core.get_update_time() }
+    return v, items, label
 end
 
 local function pos_of(e)
@@ -79,18 +111,20 @@ local function gather(phase)
     for _, r in ipairs(phase == 1 and core.league.expedition.get_rune_remnants() or {}) do
         local p = r.entity and pos_of(r.entity)
         if p then
-            local best, bv = nil, -1
+            local best, bv, bname = nil, -1, nil
             for _, t in ipairs(r.takeable or {}) do
-                local v = recipe_value(t.recipe)
-                recipes[#recipes + 1] = { recipe = t.recipe, value = v, unlocked = t.unlocked, discovered = t.discovered, sockets = r.sockets }
-                if t.unlocked ~= false and v > bv then best, bv = t, v end
+                local v, _, name = recipe_value(t.recipe)
+                recipes[#recipes + 1] = { recipe = t.recipe, name = name, value = v, unlocked = t.unlocked, discovered = t.discovered, sockets = r.sockets }
+                local slots = tonumber(tostring(t.recipe):match("^(%d+)Slot"))
+                local fits = not slots or not r.sockets or slots <= r.sockets
+                if t.unlocked ~= false and fits and v > bv then best, bv, bname = t, v, name end
             end
             local value = (bv > 0 and bv) or s.w_rune:get()
             local id = r.entity:get_id()
             seen[id] = true
             out[#out + 1] = {
-                id = id, x = p.x, y = p.y, value = value, kind = "rune", size = size_of(r.entity),
-                label = "Rune remnant" .. (best and (": " .. tostring(best.recipe)) or "") .. string.format(" (%d sockets)", r.sockets or 0),
+                id = id, x = p.x, y = p.y, value = value, est = bv <= 0, kind = "rune", size = size_of(r.entity), short = bname,
+                label = "Rune remnant" .. (bname and (": " .. bname) or "") .. string.format(" (%d sockets)", r.sockets or 0),
             }
         end
     end
@@ -104,7 +138,7 @@ local function gather(phase)
             local names = {}
             for _, m in ipairs(r.mods or {}) do names[#names + 1] = tostring(m.name or m.id) end
             out[#out + 1] = {
-                id = id, x = p.x, y = p.y, value = math.max(1, n) * s.w_remnant:get(), kind = "remnant", size = size_of(r.entity),
+                id = id, x = p.x, y = p.y, value = math.max(1, n) * s.w_remnant:get(), est = true, kind = "remnant", size = size_of(r.entity),
                 label = "Remnant " .. tostring(r.relic and r.relic.name or "") .. (n > 0 and (" [" .. table.concat(names, ", ") .. "]") or ""),
             }
         end
@@ -118,17 +152,26 @@ local function gather(phase)
         if id and p and not seen[id] then
             seen[id] = true
             local kind = tostring(m.kind or ""):lower()
-            local ao = tostring(m.ao_path or ""):lower()
-            local mid = tostring(m.marker and m.marker.id or ""):lower()
-            local hay = kind .. " " .. ao .. " " .. mid
-            local currency = hay:find("currency", 1, true) or hay:find("orb", 1, true)
-            local rare = not currency and (hay:find("rare", 1, true) or kind:find("monster", 1, true))
-            local chest = not currency and hay:find("chest", 1, true)
-            local value = (currency and s.w_currency:get()) or (chest and s.w_chest:get()) or (rare and s.w_rare:get()) or s.w_remnant:get()
-            out[#out + 1] = {
-                id = id, x = p.x, y = p.y, value = value, size = size_of(m.entity), kind = currency and "currency" or (chest and "chest" or (rare and "rare" or kind)),
-                label = (currency and "Currency" or (chest and "Chest" or (rare and "Rare monster" or ("Marker " .. kind)))) .. (mid ~= "" and (" [" .. tostring(m.marker.id) .. "]") or ""),
-            }
+            local mid = tostring(m.marker and m.marker.id or "")
+            local cls, value, label = nil, 0, nil
+            if kind == "expeditiondetonator" then
+                memory.detonator = { x = p.x, y = p.y }
+            elseif mid == "RegularMonster" then
+                cls, value, label = "monster", s.w_monster:get(), "Monster"
+            elseif mid == "EliteMonster" then
+                cls, value, label = "rare", s.w_rare:get(), "Elite monster"
+            elseif mid == "CurrencyChest" then
+                cls, value, label = "currency", s.w_currency:get(), "Currency chest"
+            elseif mid == "UniqueChest" then
+                cls, value, label = "unique", s.w_unique:get(), "Unique chest"
+            elseif mid:find("Chest", 1, true) then
+                cls, value, label = "chest", s.w_chest:get(), (mid:gsub("(%l)(%u)", "%1 %2"))
+            elseif kind:find("strongboxexpedition", 1, true) then
+                cls, value, label = "strongbox", s.w_strongbox:get(), "Buried strongbox (" .. (kind:gsub("strongboxexpedition", "")) .. ")"
+            end
+            if cls and value > 0 then
+                out[#out + 1] = { id = id, x = p.x, y = p.y, value = value, est = true, size = size_of(m.entity), kind = cls, label = label }
+            end
         end
     end
     if phase == 3 then
@@ -136,10 +179,10 @@ local function gather(phase)
         for _, i in ipairs(okI and icons or {}) do
             local name = tostring(i.icon or "")
             local low = name:lower()
-            if i.entity_id and not seen[i.entity_id] and not memory.targets[i.entity_id]
-                and (low:find("expedition", 1, true) or low:find("remnant", 1, true) or low:find("rune", 1, true)) then
+            if name == "ExpeditionDetonator" and not memory.detonator then memory.detonator = { x = i.x, y = i.y } end
+            if i.entity_id and not seen[i.entity_id] and not memory.targets[i.entity_id] and low:find("rewardchest", 1, true) then
                 out[#out + 1] = {
-                    id = "icon:" .. i.entity_id, entity_id = i.entity_id, x = i.x, y = i.y, kind = "icon",
+                    id = "icon:" .. i.entity_id, entity_id = i.entity_id, x = i.x, y = i.y, kind = "icon", est = true,
                     value = (low:find("currency", 1, true) and s.w_currency:get()) or (low:find("chest", 1, true) and s.w_chest:get()) or s.w_remnant:get(),
                     label = "Map icon " .. name .. " (not loaded yet)",
                 }
@@ -168,6 +211,12 @@ local function dump_once()
         return "{" .. table.concat(parts, ", ") .. "}"
     end
     L[#L + 1] = "== state " .. ser(core.league.expedition.get_state() or {}, 0)
+    local area0 = core.object_manager.get_current_area()
+    local okS, stats = false, nil
+    if area0 then okS, stats = pcall(area0.get_stats, area0) end
+    for k, v in pairs(okS and type(stats) == "table" and stats or {}) do
+        if tostring(k):lower():find("expedition", 1, true) or tostring(k):lower():find("explosive", 1, true) then L[#L + 1] = "stat " .. tostring(k) .. " = " .. tostring(v) end
+    end
     for _, e in ipairs(core.league.expedition.get_excavations() or {}) do L[#L + 1] = "== excavation " .. ser(e, 0) end
     for _, m in ipairs(core.league.expedition.get_markers() or {}) do
         local p = m.entity and pos_of(m.entity)
@@ -235,6 +284,7 @@ local function candidates(cur, targets, covered, step, mids)
                 out[#out + 1] = { x = t.x, y = t.y }
             elseif d > 0 then
                 out[#out + 1] = { x = cur.x + (t.x - cur.x) / d * step, y = cur.y + (t.y - cur.y) / d * step }
+                out[#out + 1] = { x = cur.x + (t.x - cur.x) / d * step * 0.6, y = cur.y + (t.y - cur.y) / d * step * 0.6 }
             end
         end
     end
@@ -256,6 +306,23 @@ local function valid(c, cur, placed, step, spacing)
     return true
 end
 
+local function walk_filter(from, list, step)
+    if #list == 0 then return list end
+    local cells = {}
+    for i, c in ipairs(list) do cells[i] = { x = math.floor(c.x), y = math.floor(c.y) } end
+    local ok, res = pcall(core.nav.get_path_costs, cells, { from = { x = math.floor(from.x), y = math.floor(from.y) }, max_cost = step })
+    if not ok or type(res) ~= "table" then return list end
+    local out = {}
+    for i, c in ipairs(list) do
+        local r = res[i]
+        if type(r) == "table" and r.cost and r.cost <= step then
+            c.walk = r.cost
+            out[#out + 1] = c
+        end
+    end
+    return out
+end
+
 local function plan(targets, start, count, radius, step, spacing, existing)
     local placed, covered = {}, {}
     for _, p in ipairs(existing or {}) do placed[#placed + 1] = { x = p.x, y = p.y, old = true } end
@@ -266,31 +333,73 @@ local function plan(targets, start, count, radius, step, spacing, existing)
     end
     local out = {}
     local cur = start
-    for _ = 1, count do
-        local first = {}
-        for _, raw in ipairs(candidates(cur, targets, covered, step, true)) do
-            local c = snap(raw)
-            if c and valid(c, cur, placed, step, spacing) then
-                first[#first + 1] = { c = c, g = gain(c, targets, covered, radius) }
+    for k = 1, count do
+        local reach = step * math.max(1, count - k)
+        local goal, gs = nil, 0
+        for j, t in ipairs(targets) do
+            if not covered[j] then
+                local d = dist(cur, t)
+                if d <= reach + radius then
+                    local sc0 = t.value / (1 + d / step)
+                    if sc0 > gs then goal, gs = t, sc0 end
+                end
             end
         end
-        table.sort(first, function(a, b) return a.g > b.g end)
+        local goal_d = goal and dist(cur, goal) or 0
+        local pool = {}
+        for _, raw in ipairs(candidates(cur, targets, covered, step, true)) do
+            local c = snap(raw)
+            if c and valid(c, cur, placed, step, spacing) then pool[#pool + 1] = { x = c.x, y = c.y } end
+        end
+        if goal then
+            local okF, cells = pcall(core.nav.find_path, { x = math.floor(cur.x), y = math.floor(cur.y) }, { x = math.floor(goal.x), y = math.floor(goal.y) }, { max_expanded = 40000 })
+            if okF and type(cells) == "table" and #cells > 1 then
+                local cum, far, near = 0, nil, nil
+                for i = 2, #cells do
+                    cum = cum + dist(cells[i - 1], cells[i])
+                    if cum > step * 0.97 then break end
+                    far = cells[i]
+                    if not near and dist(cells[i], goal) <= radius * 0.9 + (goal.size or 0) then near = cells[i] end
+                end
+                for _, c in ipairs({ near, far }) do
+                    if c and valid(c, cur, placed, step, spacing) then pool[#pool + 1] = { x = c.x, y = c.y } end
+                end
+            end
+        end
+        pool = walk_filter(cur, pool, step)
+        local first = {}
+        for _, c in ipairs(pool) do
+            first[#first + 1] = { c = c, g = gain(c, targets, covered, radius) }
+        end
+        for _, f in ipairs(first) do
+            f.progress = goal and (goal_d - dist(f.c, goal)) or 0
+            f.rank = f.g + (goal and goal.value * math.max(0, f.progress) / step * 0.5 or 0)
+        end
+        table.sort(first, function(a, b) return a.rank > b.rank end)
         local best, bs, bg = nil, -1, 0
-        for i = 1, math.min(#first, 12) do
+        for i = 1, math.min(#first, 6) do
             local c, g = first[i].c, first[i].g
             local cov2 = {}
             for j, t in ipairs(targets) do cov2[j] = covered[j] or dist(c, t) <= radius + (t.size or 0) end
             local nxt = 0
+            local pool2 = {}
             for _, raw2 in ipairs(candidates(c, targets, cov2, step, false)) do
                 if dist(raw2, c) >= spacing then
-                    local g2 = gain(raw2, targets, cov2, radius)
-                    if g2 > nxt then nxt = g2 end
+                    local c2 = snap(raw2)
+                    if c2 then pool2[#pool2 + 1] = { x = c2.x, y = c2.y } end
                 end
             end
-            local sc = g + nxt * 0.6
+            for _, c2 in ipairs(pool2) do
+                local g2 = gain(c2, targets, cov2, radius)
+                if g2 > nxt then nxt = g2 end
+            end
+            local progress = first[i].progress or 0
+            local sc = g + nxt * 0.6 + (goal and goal.value * math.max(0, progress) / step * 0.5 or 0)
+            if g <= 0 and progress < step * 0.3 then sc = -1 end
             if sc > bs then best, bs, bg = c, sc, g end
         end
         if not best or bs <= 0 then break end
+        if coroutine.isyieldable() then coroutine.yield() end
         local hits = {}
         for i, t in ipairs(targets) do
             if not covered[i] and dist(best, t) <= radius + (t.size or 0) then
@@ -340,6 +449,17 @@ end
 
 function on_tick(stage)
     if stage ~= core.stage.IN_GAME then return end
+    if state.job then
+        local ok, result, total, route, sw = coroutine.resume(state.job)
+        if not ok then
+            core.log_warning("Expedition Planner: " .. tostring(result))
+            state.job = nil
+        elseif coroutine.status(state.job) == "dead" then
+            state.plan, state.covered, state.route, state.start_w = result or {}, total or 0, route, sw
+            state.job = nil
+        end
+        return
+    end
     local now = core.get_update_time()
     if now - state.at < 700 then return end
     state.at = now
@@ -357,8 +477,11 @@ function on_tick(stage)
     state.mods = { place = place_pct, radius = radius_pct, area = area_pct }
     local site = current_site()
     local me = core.object_manager.get_local_player()
-    local start = (site and site.detonator) or (st.detonator and pos_of(st.detonator)) or (me and me:get_position())
+    local det = site and site.detonator
+    if det and det.x == 0 and det.y == 0 then det = nil end
+    local start = det or (st.detonator and pos_of(st.detonator)) or memory.detonator or (me and me:get_position())
     if site and site.last_placed then start = site.last_placed end
+    if start then start = snap(start) or start end
     state.start = start
     local area = core.object_manager.get_current_area()
     local area_id = area and area:get_id()
@@ -392,7 +515,34 @@ function on_tick(stage)
     local sum = 0
     for _, t in ipairs(targets) do sum = sum + t.value end
     state.total = sum
-    local count = (site and site.left) or st.left or st.max or 0
+    local function n(v) return tonumber(v) or 0 end
+    local budget = math.max(n(site and site.max), n(st.max), n(site and site.count))
+    local used = math.max(n(site and site.count and #(site.deployed or {})), n(st.placed), #((site and site.deployed) or st.placed_at or {}))
+    local count = math.max(n(site and site.left), n(st.left))
+    if budget > 0 then count = math.max(count, budget - used) end
+    state.budget_src = budget > 0 and "encounter" or nil
+    if count <= 0 then
+        local area0 = core.object_manager.get_current_area()
+        local okS, stats = false, nil
+        if area0 then okS, stats = pcall(area0.get_stats, area0) end
+        local best = 0
+        for k, v in pairs(okS and type(stats) == "table" and stats or {}) do
+            local key = tostring(k):lower()
+            if key:find("explosive", 1, true) and not key:find("radius", 1, true) and not key:find("distance", 1, true) and not key:find("area", 1, true) and tonumber(v) and tonumber(v) > best and tonumber(v) < 100 then best = tonumber(v) end
+        end
+        if best > 0 then
+            count = math.max(1, best - used)
+            state.budget_src = "map stats"
+        else
+            count = s.fallback_bombs:get()
+            state.budget_src = "fallback setting"
+        end
+    end
+    if s.bombs:get() > 0 then
+        count = math.max(0, s.bombs:get() - used)
+        state.budget_src = "your setting"
+    end
+    state.bombs = count
     if not start or count <= 0 then
         state.plan, state.covered = {}, 0
         return
@@ -404,15 +554,30 @@ function on_tick(stage)
     if sig == memory.sig then return end
     memory.sig = sig
     local top = {}
-    for i = 1, math.min(#targets, 30) do top[i] = targets[i] end
-    local okP, result, total = pcall(plan, top, start, count, state.radius, state.place_range, s.spacing:get(), existing)
-    if okP then
-        for _, p in ipairs(result) do p.w = core.nav.grid_to_world(p.x, p.y) end
-        state.start_w = core.nav.grid_to_world(start.x, start.y)
-        state.plan, state.covered = result, total
-    else
-        core.log_warning("Expedition Planner: " .. tostring(result))
+    for _, t in ipairs(targets) do
+        if #top >= 30 then break end
+        if not s.only_valuable:get() or t.kind == "rune" or t.kind == "currency" then top[#top + 1] = t end
     end
+    local pr, sp, rad = state.place_range, s.spacing:get(), state.radius
+    state.job = coroutine.create(function()
+        local result, total = plan(top, start, count, rad, pr, sp, existing)
+        for _, p in ipairs(result) do p.w = core.nav.grid_to_world(p.x, p.y) end
+        local route, prev = {}, start
+        for _, p in ipairs(result) do
+            local okF, cells = pcall(core.nav.find_path, { x = math.floor(prev.x), y = math.floor(prev.y) }, { x = math.floor(p.x), y = math.floor(p.y) }, { max_expanded = 40000 })
+            if okF and type(cells) == "table" and #cells > 1 then
+                local stride = math.max(1, math.floor(#cells / 40))
+                for i = 1, #cells, stride do
+                    local w = core.nav.grid_to_world(cells[i].x, cells[i].y)
+                    if w then route[#route + 1] = w end
+                end
+            end
+            if p.w then route[#route + 1] = p.w end
+            prev = p
+            coroutine.yield()
+        end
+        return result, total, route, core.nav.grid_to_world(start.x, start.y)
+    end)
 end
 
 local function world(c)
@@ -438,13 +603,14 @@ function on_render()
     local k = cell_scale()
     local top = state.targets[1] and state.targets[1].value or 1
     for i, t in ipairs(state.targets) do
-        if i > 60 then break end
-        local w = t.w
+        if i > 30 then break end
+        local keep = t.kind ~= "monster" and (not s.only_valuable:get() or t.kind == "rune" or t.kind == "currency")
+        local w = keep and t.w or nil
         if w then
             local col = value_color(t.value, top)
-            if s.show_targets:get() then wp:ring(w.x, w.y, 4 * k, { width = 3, glow = 6, color = col }) end
+            if s.show_targets:get() then wp:ring(w.x, w.y, 4 * k, { width = 3, color = col }) end
             if i <= 12 and s.show_labels:get() then
-                wp:text(w.x, w.y, string.format("#%d  %s  %.0fc", i, t.kind, t.value), { size = 14, font = "bold", color = col, outline = { 0, 0, 0, 230 }, lift = 80 })
+                wp:text(w.x, w.y, string.format("#%d  %s  %s%.0fc", i, t.short or t.kind, t.est and "~" or "", t.value), { size = 14, font = "bold", color = col, outline = { 0, 0, 0, 230 }, lift = 80 })
             end
         end
     end
@@ -458,13 +624,14 @@ function on_render()
     for _, p in ipairs(state.plan) do
         if p.w then pts[#pts + 1] = p.w end
     end
-    if #pts >= 2 then wp:path(pts, { width = 6, glow = 10, color = { 255, 190, 60, 220 }, flow = 1 }) end
+    local line = (state.route and #state.route >= 2) and state.route or pts
+    if #line >= 2 then wp:path(line, { width = 6, color = { 255, 190, 60, 220 }, flow = 1 }) end
     for i, p in ipairs(state.plan) do
         local w = p.w
         if w then
             wp:disc(w.x, w.y, state.radius * k, { color = { 255, 140, 40, 45 }, edge = { 255, 140, 40, 15 } })
-            wp:ring(w.x, w.y, state.radius * k, { width = 3, glow = 8, color = { 255, 160, 60, 220 } })
-            wp:ring(w.x, w.y, 3 * k, { width = 6, glow = 10, color = { 255, 230, 120, 255 } })
+            wp:ring(w.x, w.y, state.radius * k, { width = 3, color = { 255, 160, 60, 220 } })
+            wp:ring(w.x, w.y, 3 * k, { width = 6, color = { 255, 230, 120, 255 } })
             wp:text(w.x, w.y, string.format("BOMB %d  (+%.0fc)", i, p.gain or 0), { size = 18, font = "bold", color = { 255, 230, 120, 255 }, outline = { 0, 0, 0, 240 }, lift = 40 })
         end
     end
@@ -479,7 +646,7 @@ function on_workspace()
         return
     end
     kit.grid(4, function(i)
-        if i == 1 then kit.stat("Explosives left", tostring(st.left or "?") .. " / " .. tostring(st.max or "?"))
+        if i == 1 then kit.stat("Explosives planned", tostring(state.bombs or "?") .. "  (" .. tostring(state.budget_src or "?") .. ")")
         elseif i == 2 then kit.stat("Blast radius / range", string.format("%d / %d cells", state.radius, state.place_range or 0))
         elseif i == 3 then kit.stat("Planned bombs", tostring(#state.plan))
         else kit.stat("Value covered", string.format("%.0fc / %.0fc", state.covered, state.total)) end
@@ -489,7 +656,7 @@ function on_workspace()
             kit.card("Targets by value", function()
                 for i, t in ipairs(state.targets) do
                     if i > 25 then break end
-                    kit.text(string.format("#%d  %.0fc   %s", i, t.value, t.label))
+                    kit.text(string.format("#%d  %s%.0fc   %s", i, t.est and "~" or "", t.value, t.label))
                 end
                 if #state.targets == 0 then kit.text("No targets found yet") end
             end)
@@ -497,7 +664,7 @@ function on_workspace()
             kit.card("Rune recipes by value", function()
                 for i, r in ipairs(state.recipes) do
                     if i > 20 then break end
-                    kit.text(string.format("%.1f c   %s%s", r.value, tostring(r.recipe), r.unlocked == false and "  (locked)" or ""))
+                    kit.text(string.format("%.1f c   %s%s", r.value, tostring(r.name or r.recipe), r.unlocked == false and "  (locked)" or ""))
                 end
                 if #state.recipes == 0 then kit.text("No rune remnants in range") end
             end)

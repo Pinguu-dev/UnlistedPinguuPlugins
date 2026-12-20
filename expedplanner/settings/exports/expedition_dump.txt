@@ -1,0 +1,199 @@
+== state {placing=false, placed_at={}, active=true, max=0, left=0, placed=0, site=true, can_place=false, cursor={y=0, x=0}, markers=117, possible=false}
+stat map_expedition_remnants_pass_2_runic_modifiers_chance_% = 25
+stat map_expedition2_additional_remnants_chance_% = 10
+stat map_expedition_black_knight_boss_enabled = 1
+stat map_expedition_logbook_level_+ = 1
+stat dummy_expedition_logbooks_have_up_to_3_modifiers = 1
+stat map_expedition_oceans_count_as_grass = 1
+stat map_logbook_expedition_remnants_+ = 1
+stat map_expedition2_remnant_number_of_magic_and_rare_packs_+%_and_rare_monster_modifiers_chance_%_per_remnant_completed = 50
+stat expedition_monsters_logbook_chance_+% = 60
+stat dummy_expedition_farrow_sells_reroll_remnant_currency = 1
+stat map_expedition_is_logbook_area = 1
+stat map_expedition_sentinels_enabled = 1
+stat map_expedition_runic_monsters_logbook_chance_+%_per_runic_modifier = 50
+stat map_expedition_runic_monster_explosive_required_kills_to_progress_%_override = 50
+stat map_expedition_chest_double_drops_chance_% = 22
+stat map_expedition_remnants_+ = 1
+== excavation {state=not_discovered, current=true, index=0, detonator={y=0, x=0}, max=0, deployed={}, left=0, count=0}
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=136
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=167
+marker kind=explodingfill_boxxesofgold ao=Metadata/Terrain/Doodads/Leagues/Expedition/MiscExplodables/raft.ao marker={} dist=494
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=210
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=81
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=58
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=172
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=174
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=45
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/elitemarker_03.ao marker={row=1, id=EliteMonster} dist=40
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/chestmarker2.ao marker={row=10, id=GenericChest2} dist=454
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=38
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=20
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=42
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=85
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=31
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=180
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=25
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestMaps.ao marker={row=6, id=MapChest} dist=511
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=34
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=17
+marker kind=armourerstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedArmourerStrongbox/BuriedArmourerStrongbox01.ao marker={} dist=444
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedArmourerStrongbox/BuriedArmourerStrongbox01.ao marker={} dist=444
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=24
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=46
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=45
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=144
+marker kind=explodingfill_boombarrel ao=Metadata/Terrain/Doodads/Islands/JourneysEnd/ExplodingBarrel02.ao marker={} dist=315
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=60
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=53
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=93
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=131
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=150
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=84
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=99
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=149
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=113
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestMaps.ao marker={row=6, id=MapChest} dist=481
+marker kind=explodingfill_boombarrel ao=Metadata/Terrain/Doodads/Islands/JourneysEnd/ExplodingBarrel04.ao marker={} dist=309
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=135
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=70
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=157
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=192
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=212
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=211
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/elitemarker.ao marker={row=1, id=EliteMonster} dist=128
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestMaps.ao marker={row=6, id=MapChest} dist=555
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=198
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=185
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=203
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestCurrency.ao marker={row=3, id=CurrencyChest} dist=450
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=202
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=209
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=195
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=174
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=205
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=211
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=235
+marker kind=researchstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedBasicStrongbox/BuriedBasicStrongbox_01.ao marker={} dist=581
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=581
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_03.ao marker={row=0, id=RegularMonster} dist=277
+marker kind=ornatestrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=482
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=482
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=422
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=649
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=74
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=608
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=303
+marker kind=explodingfill_boombarrel ao=Metadata/Terrain/Doodads/Islands/JourneysEnd/ExplodingBarrel02.ao marker={} dist=641
+marker kind=explodingfill_boombarrel ao=Metadata/Terrain/Doodads/Islands/JourneysEnd/ExplodingBarrel04.ao marker={} dist=636
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=677
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=577
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedArmourerStrongbox/BuriedArmourerStrongbox01.ao marker={} dist=739
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedArmourerStrongbox/BuriedArmourerStrongbox01.ao marker={} dist=629
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedLargeStrongbox/BuriedLargeStrongbox.ao marker={} dist=755
+marker kind=explodingfill_strongbox ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedArmourerStrongbox/BuriedArmourerStrongbox01.ao marker={} dist=680
+marker kind=explodingfill_boxxesofgold ao=Metadata/Terrain/Doodads/Leagues/Expedition/MiscExplodables/raft.ao marker={} dist=793
+marker kind=explodingfill_boxxesofgold ao=Metadata/Terrain/Doodads/Leagues/Expedition/MiscExplodables/raft.ao marker={} dist=741
+marker kind=researchstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedBasicStrongbox/BuriedBasicStrongbox_01.ao marker={} dist=649
+marker kind=researchstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedBasicStrongbox/BuriedBasicStrongbox_01.ao marker={} dist=74
+marker kind=martialstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedArmourerStrongbox/BuriedArmourerStrongbox01.ao marker={} dist=608
+marker kind=largestrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedBlacksmithStrongbox/BuriedBlacksmithStrongbox01.ao marker={} dist=303
+marker kind=researchstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedBasicStrongbox/BuriedBasicStrongbox_01.ao marker={} dist=677
+marker kind=researchstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedBasicStrongbox/BuriedBasicStrongbox_01.ao marker={} dist=577
+marker kind=researchstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedBasicStrongbox/BuriedBasicStrongbox_01.ao marker={} dist=739
+marker kind=armourerstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedArmourerStrongbox/BuriedArmourerStrongbox01.ao marker={} dist=629
+marker kind=researchstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedBasicStrongbox/BuriedBasicStrongbox_01.ao marker={} dist=755
+marker kind=researchstrongboxexpedition ao=Metadata/Terrain/Leagues/Expedition/Strongboxes/BuriedBasicStrongbox/BuriedBasicStrongbox_01.ao marker={} dist=680
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestCurrency.ao marker={row=3, id=CurrencyChest} dist=171
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestCurrency.ao marker={row=3, id=CurrencyChest} dist=245
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestUniques.ao marker={row=8, id=UniqueChest} dist=121
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestCurrency.ao marker={row=3, id=CurrencyChest} dist=541
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestUniques.ao marker={row=8, id=UniqueChest} dist=517
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestMaps.ao marker={row=6, id=MapChest} dist=676
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/chestmarker2.ao marker={row=10, id=GenericChest2} dist=652
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestUniques.ao marker={row=8, id=UniqueChest} dist=522
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestUniques.ao marker={row=8, id=UniqueChest} dist=734
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestUniques.ao marker={row=8, id=UniqueChest} dist=619
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestMaps.ao marker={row=6, id=MapChest} dist=333
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestCurrency.ao marker={row=3, id=CurrencyChest} dist=626
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestCurrency.ao marker={row=3, id=CurrencyChest} dist=560
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/chestmarker2_03.ao marker={row=10, id=GenericChest2} dist=389
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestCurrency.ao marker={row=3, id=CurrencyChest} dist=484
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestWeapon.ao marker={row=9, id=WeaponChest} dist=65
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/ChestMarkers/ChestCurrency.ao marker={row=3, id=CurrencyChest} dist=74
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=83
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=640
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=587
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=42
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=683
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=579
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=364
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=121
+marker kind=expedition2encounter ao=Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionRemnant/ExpeditionRemnant01.ao marker={} dist=697
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker.ao marker={row=0, id=RegularMonster} dist=199
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=189
+marker kind=expeditionmarker ao=Metadata/Terrain/Doodads/Leagues/Expedition/monstermarker_02.ao marker={row=0, id=RegularMonster} dist=152
+remnant relic={id=AtollEzomyteRemnantLogbook, row=0, name=Ezomyte Runestone} mods={} states={in_placing_range=0, encounter_started=0, exploded=0, expedition_relic=0, placed_epk=0, glow_epk=0, in_range=0, expedition_detonated=0, inherent_explosion_radius=0, inherent_explosion_indicator=0} dist=494
+remnant relic={id=AtollEzomyteRemnantLogbook, row=0, name=Ezomyte Runestone} mods={} states={in_placing_range=0, encounter_started=0, exploded=0, expedition_relic=0, placed_epk=0, glow_epk=0, in_range=0, expedition_detonated=0, inherent_explosion_radius=0, inherent_explosion_indicator=0} dist=793
+remnant relic={id=AtollEzomyteRemnantLogbook, row=0, name=Ezomyte Runestone} mods={} states={in_placing_range=0, encounter_started=0, exploded=0, expedition_relic=0, placed_epk=0, glow_epk=0, in_range=0, expedition_detonated=0, inherent_explosion_radius=0, inherent_explosion_indicator=0} dist=741
+rune state=2 sockets=4 seed=Moon takeable={1={recipe=2SlotRegalOrb1, index=0, discovered=true, row=9, unlocked=true}, 2={recipe=2SlotLesserRebirthRune1, index=1, discovered=false, row=17, unlocked=true}, 3={recipe=2SlotLesserWardRune1, index=2, discovered=false, row=24, unlocked=true}, 4={recipe=2SlotOrbofTransmutation2, index=3, discovered=true, row=42, unlocked=true}, 5={recipe=4SlotExaltedOrb3, index=4, discovered=false, row=138, unlocked=true}, 6={recipe=4SlotOrbofAlchemy3, index=5, discovered=true, row=147, unlocked=true}, 7={recipe=4SlotUniqueJewellery1, index=6, discovered=false, row=152, unlocked=true}} dist=83
+rune state=2 sockets=6 seed=Toxic takeable={1={recipe=4SlotUniqueJewellery1, index=0, discovered=false, row=152, unlocked=true}, 2={recipe=4SlotArchaicRuneofDetonation1, index=1, discovered=false, row=167, unlocked=true}, 3={recipe=4SlotArchaicRuneofExtraction1, index=2, discovered=true, row=172, unlocked=true}, 4={recipe=4SlotArchaicRuneoftheTitan1, index=3, discovered=false, row=175, unlocked=true}, 5={recipe=4SlotArchaicRuneofShattering1, index=4, discovered=false, row=176, unlocked=true}, 6={recipe=4SlotArchaicRuneofDiscovery1, index=5, discovered=false, row=179, unlocked=true}, 7={recipe=4SlotArchaicRuneofDecay1, index=6, discovered=false, row=180, unlocked=true}, 8={recipe=6SlotVoidFlux1, index=7, discovered=false, row=263, unlocked=true}} dist=640
+rune state=2 sockets=3 seed=Ward takeable={1={recipe=3SlotGreaterWardRune1, index=0, discovered=false, row=65, unlocked=true}, 2={recipe=3SlotGreaterChargingRune1, index=1, discovered=false, row=66, unlocked=true}, 3={recipe=3SlotWardingRuneofReinforcement1, index=2, discovered=true, row=111, unlocked=true}, 4={recipe=3SlotWardingRuneofCourage1, index=3, discovered=true, row=115, unlocked=true}, 5={recipe=3SlotLevel18Flux1, index=4, discovered=false, row=321, unlocked=true}} dist=587
+rune state=2 sockets=6 seed=Ward takeable={1={recipe=4SlotAnimusExchange1, index=0, discovered=true, row=118, unlocked=true}, 2={recipe=4SlotLeylines1, index=1, discovered=false, row=119, unlocked=true}, 3={recipe=4SlotRuneWard1, index=2, discovered=false, row=120, unlocked=true}, 4={recipe=4SlotTriskelionCascade1, index=3, discovered=false, row=121, unlocked=true}, 5={recipe=4SlotVerisiumComet1, index=4, discovered=false, row=122, unlocked=true}, 6={recipe=4SlotHealingRunes1, index=5, discovered=false, row=123, unlocked=true}, 7={recipe=6SlotLevel20AnimusExchange1, index=6, discovered=false, row=238, unlocked=true}, 8={recipe=6SlotLevel20Leylines1, index=7, discovered=false, row=239, unlocked=true}, 9={recipe=6SlotLevel20RuneWard1, index=8, discovered=false, row=240, unlocked=true}, 10={recipe=6SlotLevel20TriskelionCascade1, index=9, discovered=false, row=241, unlocked=true}, 11={recipe=6SlotLevel20VerisiumComet1, index=10, discovered=false, row=242, unlocked=true}} dist=422
+rune state=2 sockets=6 seed=Power takeable={1={recipe=4SlotDivineOrb1, index=0, discovered=true, row=188, unlocked=true}, 2={recipe=5SlotDivineOrb2, index=1, discovered=false, row=237, unlocked=true}, 3={recipe=6SlotDivineOrb3, index=2, discovered=false, row=266, unlocked=true}} dist=42
+rune state=2 sockets=3 seed=Tidal takeable={1={recipe=3SlotExaltedOrb2, index=0, discovered=true, row=72, unlocked=true}, 2={recipe=3SlotRegalOrb3, index=1, discovered=true, row=74, unlocked=true}, 3={recipe=3SlotGlassblowersBauble2, index=2, discovered=true, row=83, unlocked=true}, 4={recipe=3SlotExpansiveAlloy1, index=3, discovered=true, row=85, unlocked=true}} dist=683
+rune state=2 sockets=5 seed=Ward takeable={1={recipe=3SlotBitterDead1, index=0, discovered=false, row=93, unlocked=true}, 2={recipe=3SlotGrimPillars1, index=1, discovered=true, row=94, unlocked=true}, 3={recipe=3SlotRemnantsofKalguur1, index=2, discovered=false, row=95, unlocked=true}, 4={recipe=3SlotVerisiumInfusion1, index=3, discovered=false, row=96, unlocked=true}, 5={recipe=3SlotVerisiumManifestation1, index=4, discovered=false, row=97, unlocked=true}, 6={recipe=3SlotRuneforgedBlades1, index=5, discovered=true, row=98, unlocked=true}, 7={recipe=3SlotScouringFlame1, index=6, discovered=true, row=99, unlocked=true}, 8={recipe=3SlotPileofVerisium1, index=7, discovered=true, row=110, unlocked=true}, 9={recipe=5SlotLevel20BitterDead1, index=8, discovered=false, row=205, unlocked=true}, 10={recipe=5SlotLevel20GrimPillars1, index=9, discovered=false, row=206, unlocked=true}, 11={recipe=5SlotLevel20RemnantsofKalguur1, index=10, discovered=false, row=207, unlocked=true}, 12={recipe=5SlotLevel20VerisiumInfusion1, index=11, discovered=false, row=208, unlocked=true}, 13={recipe=5SlotLevel20VerisiumManifestation1, index=12, discovered=false, row=209, unlocked=true}, 14={recipe=5SlotLevel19Flux1, index=13, discovered=false, row=322, unlocked=true}} dist=579
+rune state=2 sockets=3 seed=Bloodletting takeable={1={recipe=3SlotChaosOrb1, index=0, discovered=true, row=73, unlocked=true}, 2={recipe=3SlotProtectiveAlloy1, index=1, discovered=false, row=80, unlocked=true}, 3={recipe=3SlotBlacksmithsWhetstone6, index=2, discovered=false, row=81, unlocked=true}} dist=364
+rune state=2 sockets=4 seed=Gasp takeable={1={recipe=2SlotMindRune1, index=0, discovered=true, row=35, unlocked=true}, 2={recipe=2SlotWardRune1, index=1, discovered=true, row=39, unlocked=true}, 3={recipe=2SlotArtificersOrb2, index=2, discovered=true, row=40, unlocked=true}, 4={recipe=4SlotArchaicRuneoftheHorde1, index=3, discovered=true, row=165, unlocked=true}, 5={recipe=4SlotArchaicRuneofAnimosity1, index=4, discovered=true, row=166, unlocked=true}, 6={recipe=4SlotArchaicRuneofRetaliation1, index=5, discovered=true, row=168, unlocked=true}, 7={recipe=4SlotArchaicRuneofDueling1, index=6, discovered=true, row=169, unlocked=true}, 8={recipe=4SlotArchaicRuneofPiercing1, index=7, discovered=true, row=170, unlocked=true}, 9={recipe=4SlotArchaicRuneofBlades1, index=8, discovered=true, row=171, unlocked=true}, 10={recipe=4SlotRuneofVitalFlame1, index=9, discovered=true, row=173, unlocked=true}} dist=121
+rune state=2 sockets=4 seed=Tidal takeable={1={recipe=3SlotExaltedOrb2, index=0, discovered=true, row=72, unlocked=true}, 2={recipe=3SlotRegalOrb3, index=1, discovered=true, row=74, unlocked=true}, 3={recipe=3SlotGlassblowersBauble2, index=2, discovered=true, row=83, unlocked=true}, 4={recipe=3SlotExpansiveAlloy1, index=3, discovered=true, row=85, unlocked=true}, 5={recipe=4SlotGlassblowersBauble3, index=4, discovered=true, row=139, unlocked=true}, 6={recipe=4SlotOrbofAlchemy3, index=5, discovered=true, row=147, unlocked=true}, 7={recipe=4SlotCyclonicAlloy1, index=6, discovered=true, row=149, unlocked=true}} dist=697
+icon RewardChestCurrency src=server id=189 dist=171
+icon RewardChestCurrency src=server id=190 dist=245
+icon RewardChestUnique src=server id=191 dist=121
+icon RewardChestCurrency src=server id=192 dist=541
+icon RewardChestUnique src=server id=193 dist=517
+icon RewardChestCurrency src=server id=194 dist=450
+icon RewardChestMaps src=server id=195 dist=676
+icon RewardChestGeneric src=server id=196 dist=652
+icon RewardChestGeneric src=server id=197 dist=454
+icon RewardChestMaps src=server id=198 dist=555
+icon RewardChestUnique src=server id=199 dist=522
+icon RewardChestMaps src=server id=200 dist=511
+icon RewardChestMaps src=server id=201 dist=481
+icon RewardChestUnique src=server id=202 dist=734
+icon RewardChestUnique src=server id=203 dist=619
+icon RewardChestMaps src=server id=204 dist=333
+icon RewardChestCurrencyRare src=server id=205 dist=626
+icon RewardChestCurrencyRare src=server id=206 dist=560
+icon RewardChestGeneric src=server id=207 dist=389
+icon RewardChestCurrency src=server id=208 dist=484
+icon RewardChestWeapons src=server id=209 dist=65
+icon RewardChestCurrency src=server id=210 dist=74
+icon Expedition2RemnantActive src=server id=211 dist=83
+icon Expedition2RemnantActive src=server id=213 dist=640
+icon Expedition2RemnantActive src=server id=215 dist=587
+icon Expedition2RemnantActive src=server id=217 dist=422
+icon Expedition2RemnantActive src=server id=219 dist=42
+icon Expedition2RemnantActive src=server id=221 dist=683
+icon Expedition2RemnantActive src=server id=223 dist=579
+icon Expedition2RemnantActive src=server id=225 dist=364
+icon Expedition2RemnantActive src=server id=227 dist=121
+icon Expedition2RemnantActive src=server id=229 dist=697
+icon Strongbox src=server id=175 dist=444
+icon Strongbox src=server id=182 dist=677
+icon Strongbox src=server id=183 dist=577
+icon Strongbox src=server id=184 dist=739
+icon Strongbox src=server id=185 dist=629
+icon Strongbox src=server id=186 dist=755
+icon Strongbox src=server id=187 dist=680
+icon Strongbox src=server id=176 dist=649
+icon Strongbox src=server id=177 dist=581
+icon Strongbox src=server id=178 dist=74
+icon Strongbox src=server id=179 dist=608
+icon Strongbox src=server id=180 dist=482
+icon Strongbox src=server id=181 dist=303
+icon ExpeditionDetonator src=server id=6 dist=404
+icon ExpeditionPOI src=server id=67 dist=793
+icon ExpeditionPOI src=server id=68 dist=741
+icon ExpeditionPOI src=server id=69 dist=494
+icon NPC src=server id=100 dist=404
+icon Checkpoint src=remembered id=22 dist=381
