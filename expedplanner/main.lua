@@ -7,10 +7,10 @@ local s = {
     chain = core.ui.slider_int({ id = "chain_override", label = "Placement range override (cells, 0 = from the map)", panel = PANEL, default = 0, min = 0, max = 200,
         tooltip = "0 reads the range from the map: 90 cells (108 in special areas) scaled by the map's placement distance modifier" }),
     spacing = core.ui.slider_int({ id = "spacing", label = "Min spacing between explosives (cells)", panel = PANEL, default = 21, min = 10, max = 60 }),
-    w_chest = core.ui.slider_int({ id = "w_chest", label = "Value of a marked chest", panel = PANEL, default = 20, min = 0, max = 500 }),
-    w_rare = core.ui.slider_int({ id = "w_rare", label = "Value of a rare monster", panel = PANEL, default = 15, min = 0, max = 500 }),
-    w_remnant = core.ui.slider_int({ id = "w_remnant", label = "Value of a remnant (per mod)", panel = PANEL, default = 8, min = 0, max = 500 }),
-    w_rune = core.ui.slider_int({ id = "w_rune", label = "Rune remnant without a known price", panel = PANEL, default = 30, min = 0, max = 500 }),
+    w_chest = core.ui.slider_int({ id = "w_chest", label = "Value of a marked chest (chaos)", panel = PANEL, default = 20, min = 0, max = 500 }),
+    w_rare = core.ui.slider_int({ id = "w_rare", label = "Value of a rare monster (chaos)", panel = PANEL, default = 15, min = 0, max = 500 }),
+    w_remnant = core.ui.slider_int({ id = "w_remnant", label = "Value of a remnant per mod (chaos)", panel = PANEL, default = 8, min = 0, max = 500 }),
+    w_rune = core.ui.slider_int({ id = "w_rune", label = "Rune remnant without a known price (chaos)", panel = PANEL, default = 30, min = 0, max = 500 }),
 }
 
 local state = { targets = {}, plan = {}, recipes = {}, at = -math.huge, info = nil, radius = 30, start = nil, total = 0, covered = 0 }
@@ -332,7 +332,7 @@ function on_render()
             local col = value_color(t.value, top)
             if s.show_targets:get() then wp:ring(w.x, w.y, 4 * k, { width = 3, glow = 6, color = col }) end
             if i <= 12 and s.show_labels:get() then
-                wp:text(w.x, w.y, string.format("#%d  %s  %.0f", i, t.kind, t.value), { size = 14, font = "bold", color = col, outline = { 0, 0, 0, 230 }, lift = 80 })
+                wp:text(w.x, w.y, string.format("#%d  %s  %.0fc", i, t.kind, t.value), { size = 14, font = "bold", color = col, outline = { 0, 0, 0, 230 }, lift = 80 })
             end
         end
     end
@@ -355,7 +355,7 @@ function on_render()
             wp:disc(w.x, w.y, state.radius * k, { color = { 255, 140, 40, 45 }, edge = { 255, 140, 40, 15 } })
             wp:ring(w.x, w.y, state.radius * k, { width = 3, glow = 8, color = { 255, 160, 60, 220 } })
             wp:ring(w.x, w.y, 3 * k, { width = 6, glow = 10, color = { 255, 230, 120, 255 } })
-            wp:text(w.x, w.y, string.format("BOMB %d  (+%.0f)", i, p.gain or 0), { size = 18, font = "bold", color = { 255, 230, 120, 255 }, outline = { 0, 0, 0, 240 }, lift = 40 })
+            wp:text(w.x, w.y, string.format("BOMB %d  (+%.0fc)", i, p.gain or 0), { size = 18, font = "bold", color = { 255, 230, 120, 255 }, outline = { 0, 0, 0, 240 }, lift = 40 })
         end
     end
 end
@@ -372,14 +372,14 @@ function on_workspace()
         if i == 1 then kit.stat("Explosives left", tostring(st.left or "?") .. " / " .. tostring(st.max or "?"))
         elseif i == 2 then kit.stat("Blast radius / range", string.format("%d / %d cells", state.radius, state.place_range or 0))
         elseif i == 3 then kit.stat("Planned bombs", tostring(#state.plan))
-        else kit.stat("Value covered", string.format("%.0f / %.0f", state.covered, state.total)) end
+        else kit.stat("Value covered", string.format("%.0fc / %.0fc", state.covered, state.total)) end
     end, { min = 160 })
     kit.columns({ 1, 1 }, function(col)
         if col == 1 then
             kit.card("Targets by value", function()
                 for i, t in ipairs(state.targets) do
                     if i > 25 then break end
-                    kit.text(string.format("#%d  %.0f   %s", i, t.value, t.label))
+                    kit.text(string.format("#%d  %.0fc   %s", i, t.value, t.label))
                 end
                 if #state.targets == 0 then kit.text("No targets found yet") end
             end)
@@ -395,7 +395,7 @@ function on_workspace()
                 for i, p in ipairs(state.plan) do
                     local names = {}
                     for _, h in ipairs(p.hits or {}) do names[#names + 1] = h.kind end
-                    kit.text(string.format("Bomb %d at %.0f,%.0f  +%.0f  (%s)", i, p.x, p.y, p.gain or 0, table.concat(names, ", ")))
+                    kit.text(string.format("Bomb %d at %.0f,%.0f  +%.0fc  (%s)", i, p.x, p.y, p.gain or 0, table.concat(names, ", ")))
                 end
                 if #state.plan == 0 then kit.text("Nothing worth a bomb in reach") end
             end)
