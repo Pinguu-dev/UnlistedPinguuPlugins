@@ -2,6 +2,8 @@ local PANEL = "Expedition Planner"
 
 local s = {
     show = core.ui.checkbox({ id = "show", label = "Draw the plan in the world", panel = PANEL, default = true }),
+    show_targets = core.ui.checkbox({ id = "show_targets", label = "Mark every target with a circle", panel = PANEL, default = true }),
+    show_labels = core.ui.checkbox({ id = "show_labels", label = "Show the rank labels over the top targets", panel = PANEL, default = true }),
     chain = core.ui.slider_int({ id = "chain_override", label = "Placement range override (cells, 0 = from the map)", panel = PANEL, default = 0, min = 0, max = 200,
         tooltip = "0 reads the range from the map: 90 cells (108 in special areas) scaled by the map's placement distance modifier" }),
     spacing = core.ui.slider_int({ id = "spacing", label = "Min spacing between explosives (cells)", panel = PANEL, default = 21, min = 10, max = 60 }),
@@ -328,8 +330,8 @@ function on_render()
         local w = world(t)
         if w then
             local col = value_color(t.value, top)
-            wp:ring(w.x, w.y, 4 * k, { width = 3, glow = 6, color = col })
-            if i <= 12 then
+            if s.show_targets:get() then wp:ring(w.x, w.y, 4 * k, { width = 3, glow = 6, color = col }) end
+            if i <= 12 and s.show_labels:get() then
                 wp:text(w.x, w.y, string.format("#%d  %s  %.0f", i, t.kind, t.value), { size = 14, font = "bold", color = col, outline = { 0, 0, 0, 230 }, lift = 80 })
             end
         end
