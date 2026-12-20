@@ -1,0 +1,10 @@
+id = "atlasexplorer"
+name = "Atlas Explorer"
+version = "1.0.0"
+author = "mariaoffner"
+description = "Searchable list of every Atlas node you have loaded: status, jump cost, content, player hideout rewards with their value, favourites and a jump to the node."
+icon = "map"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+tick_ms = 250
