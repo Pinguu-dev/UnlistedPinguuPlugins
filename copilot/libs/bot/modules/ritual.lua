@@ -7,162 +7,707 @@ local M = {
     name = "Ritual",
     icon = "flame",
     scope = "map",
-    text = "Starts every ritual altar, stays in the circle until it is done and then buys the most valuable favours (market price first, tribute cost as fallback).",
-    defaults = { enabled = true, reroll = true, defer = false, use_prices = true, priority_rules = {}, ignore_rules = {} },
-    priorities = { { key = "ritual", label = "Ritual", default = 1.0 } },
+    text = "Clears around and starts every ritual altar, stays in the circle until it is done (walks back in when pushed out), explores for altars it has not seen and finally spends the tribute: priority rules first, then your loot rules, deferring what it cannot afford, rerolling and offering the rest to the King.",
+    defaults = {
+        enabled = true, reroll = true, defer = true, king = true, use_prices = true, priority_rules = {}, ignore_rules = {},
+        use_loot_rules = true, defer_filter = "Auto", optimized_defer = true, reroll_after = "Priority Rules",
+        only_buy_after_rerolls = false, explore = true, run_in_acts = true, explore_acts = false,
+    },
+    priorities = {
+        { key = "ritual", label = "Ritual", default = 1.0 },
+        { key = "ritual_explore", label = "Ritual Exploration", default = 0.5 },
+    },
 }
 
-local st = { shopped = false }
+local SHOP_PATH = "Metadata/Terrain/Leagues/Ritual/RitualRuneInteractable"
+local ALTAR_PATHS = {
+    SHOP_PATH,
+    "Metadata/Terrain/Gallows/Act1/1_11/Objects/HuntingGroundsRitualAltar",
+    "Metadata/Terrain/Gallows/Act1/1_12/Objects/CanopyRitualAltar",
+}
+local AOIFE_HOLD_MS = 15000
+local URGENT = 100000
+local SAME_CELL = 5
 
-function M.on_area()
-    st = { shopped = false }
+local function fresh()
+    return { shopped = false, revisit = {}, ignored = {}, given_up = {}, near_once = {}, reach = {}, frontier = nil, frontier_at = -math.huge }
 end
 
-local function altars()
-    local r = core.league.ritual.get_altars()
-    return (r and r.altars) or {}, r
+local st = fresh()
+
+function M.on_area()
+    st = fresh()
+end
+
+local function loc_key(p)
+    return tostring(math.floor(p.x + 0.5)) .. "," .. tostring(math.floor(p.y + 0.5))
+end
+
+local function cells(r)
+    return (r or 1200) / 250 * 23
+end
+
+local function state_of(e)
+    local ok, sm = pcall(e.get_state_machine, e)
+    return ok and type(sm) == "table" and sm or nil
+end
+
+local function reachable(ctx, key, target, radius)
+    local r = st.reach[key]
+    if r and ctx.now - r.at < 2000 then return r.ok end
+    local ok, res = pcall(core.nav.is_reachable, target, radius or 0, { links = true })
+    local v = not (ok and res == false)
+    st.reach[key] = { at = ctx.now, ok = v }
+    return v
+end
+
+local altar_cache = { at = -math.huge, ok = false, r = nil }
+
+local function altar_info()
+    local now = core.get_update_time()
+    if now - altar_cache.at > 250 then
+        altar_cache.ok, altar_cache.r = pcall(core.league.ritual.get_altars)
+        altar_cache.at = now
+    end
+    local ok, r = altar_cache.ok, altar_cache.r
+    if not ok or type(r) ~= "table" then return {}, nil, nil end
+    local recs = {}
+    if type(r.records) == "table" and #r.records > 0 then
+        for _, x in ipairs(r.records) do
+            if x.x and x.y then recs[#recs + 1] = { x = x.x, y = x.y, radius = x.radius, state = x.state, running = x.running == true } end
+        end
+    else
+        for _, a in ipairs(r.altars or {}) do
+            local p = a.x and { x = a.x, y = a.y } or (a.entity and a.entity:get_position())
+            if p and a.server_state then
+                recs[#recs + 1] = { x = p.x, y = p.y, radius = a.radius, state = a.server_state, running = a.server_state == 2 }
+            end
+        end
+    end
+    return recs, tonumber(r.completed), tonumber(r.total)
+end
+
+local function interactables()
+    local out = {}
+    for _, path in ipairs(ALTAR_PATHS) do
+        for _, e in ipairs(core.object_manager.get_entities({ path_contains = path, max_distance = 400 }) or {}) do
+            local p = e:get_position()
+            if p then out[#out + 1] = { entity = e, x = p.x, y = p.y, id = e:get_id(), shop = path == SHOP_PATH } end
+        end
+    end
+    return out
+end
+
+local function actor_at(list, p)
+    for _, a in ipairs(list) do
+        if Move.dist(a, p) <= SAME_CELL then return a end
+    end
+    return nil
+end
+
+local function record_at(recs, p)
+    for _, r in ipairs(recs) do
+        if Move.dist(r, p) <= SAME_CELL then return r end
+    end
+    return nil
+end
+
+local function is_running(r)
+    return r.state == 2 or r.running == true
+end
+
+local function spendable(e)
+    if not e or e:is_targetable() ~= true then return false end
+    local sm = state_of(e)
+    if not sm then return true end
+    local cs = tonumber(sm.current_state)
+    return cs == nil or cs >= 3
+end
+
+function M.spendable_altar(pos)
+    local best, bd = nil, math.huge
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = SHOP_PATH, max_distance = 400 }) or {}) do
+        local p = e:get_position()
+        local d = p and pos and Move.dist(pos, p) or 0
+        if p and d < bd and spendable(e) then best, bd = e, d end
+    end
+    return best
+end
+
+local function reentry(ctx, rec)
+    local key = "reentry:" .. loc_key(rec)
+    local c = st.reach[key]
+    if c and ctx.now - c.at < 3000 then return c.cell end
+    local radius = cells(rec.radius)
+    local cand, meta = {}, {}
+    for angle = 0, 350, 10 do
+        local a = math.rad(angle)
+        for d = radius, radius + 60, 10 do
+            cand[#cand + 1] = { x = math.floor(rec.x + d * math.cos(a) + 0.5), y = math.floor(rec.y + d * math.sin(a) + 0.5) }
+            meta[#meta + 1] = { angle = angle, d = d }
+        end
+    end
+    local best, bestD, bestCost = nil, radius + 60, math.huge
+    local ok, rows = pcall(core.nav.get_path_costs, cand, { links = true })
+    if ok and type(rows) == "table" then
+        local seen = {}
+        for i, r in ipairs(rows) do
+            local m = meta[i]
+            if r.cost and not seen[m.angle] then
+                seen[m.angle] = true
+                if m.d <= bestD and r.cost < bestCost then best, bestD, bestCost = cand[i], m.d, r.cost end
+            end
+        end
+    end
+    st.reach[key] = { at = ctx.now, cell = best }
+    return best
+end
+
+local function update_pulse(ctx, recs)
+    for _, r in ipairs(recs) do
+        local k = loc_key(r)
+        if is_running(r) then
+            if not st.revisit[k] then
+                core.log("Bot: marking ritual altar " .. k .. " as needing a nav grid update")
+                st.revisit[k] = { x = r.x, y = r.y, radius = r.radius }
+            end
+        elseif Move.dist(ctx.pos, r) <= 20 then
+            st.revisit[k] = nil
+        end
+        for ik, ip in pairs(st.ignored) do
+            if Move.dist(ip, r) <= SAME_CELL then st.ignored[ik] = nil end
+        end
+    end
+end
+
+local function frontier(ctx)
+    if ctx.now - st.frontier_at > 1500 then
+        st.frontier_at = ctx.now
+        local ok, f = pcall(core.nav.find_frontier, "minimap", { from = { x = ctx.pos.x, y = ctx.pos.y }, links = true })
+        st.frontier = ok and type(f) == "table" and f.cell and f or nil
+    end
+    return st.frontier
 end
 
 function M.propose(ctx, out)
-    local list, info = altars()
-    local open = 0
-    for _, a in ipairs(list) do
-        if a.entity and (a.phase == "ready" or a.phase == "active") then
-            open += 1
-            local p = a.entity:get_position()
-            if p then
+    local mc = ctx.mcfg(M.id)
+    local okT, at = pcall(ctx.area.get_area_type, ctx.area)
+    local act_area = okT and at == 2
+    if act_area and mc.run_in_acts == false then return end
+    local recs, completed, total = altar_info()
+    update_pulse(ctx, recs)
+    local actors = interactables()
+    local prio = ctx.priority("ritual")
+
+    if st.shopped then
+        local okF, fav = pcall(core.league.ritual.get_favours)
+        if okF and type(fav) == "table" then ctx.act.close_panels(ctx.now) end
+    end
+
+    for _, r in ipairs(recs) do
+        if is_running(r) and actor_at(actors, r) then
+            local radius = cells(r.radius)
+            if Move.dist(ctx.pos, r) <= radius then
                 out[#out + 1] = {
-                    key = "ritual:" .. a.entity:get_id(), kind = "altar", label = "Ritual altar", entity_id = a.entity:get_id(),
-                    cell = p, data = { radius = a.radius }, interrupt = a.phase == "active",
-                    score = ctx.score(a.phase == "active" and 200 or 110, ctx.priority("ritual"), Move.dist(ctx.pos, p)),
+                    key = "ritual_active:" .. loc_key(r), kind = "altar", label = "Active Ritual altar", cell = { x = ctx.pos.x, y = ctx.pos.y },
+                    data = { loc = { x = r.x, y = r.y } }, interrupt = true, repeatable = true, score = URGENT,
+                }
+            else
+                local cell = reentry(ctx, r)
+                if cell then
+                    out[#out + 1] = {
+                        key = "ritual_return:" .. loc_key(r), kind = "goto", label = "Return to the Ritual altar", cell = cell,
+                        data = { near = 4 }, interrupt = true, repeatable = true, score = URGENT,
+                    }
+                end
+            end
+            return
+        end
+    end
+
+    local actionable = false
+    for _, a in ipairs(actors) do
+        local sm = state_of(a.entity) or {}
+        local cs = tonumber(sm.current_state) or 0
+        local held = sm.disabled_by_ritual_npc == 1
+        local k = loc_key(a)
+        local label = nil
+        if (cs == 1 or held) and reachable(ctx, "altar:" .. k, a, 3) then
+            label = "Handle Ritual altar"
+        elseif cs == 0 and not held and not st.ignored[k] and not st.given_up[k] then
+            label = "Clear around Ritual altar"
+        end
+        if label then
+            actionable = true
+            out[#out + 1] = {
+                key = "ritual:" .. k .. ":" .. cs .. (held and ":held" or ""), kind = "altar", label = label, cell = { x = a.x, y = a.y },
+                entity_id = a.id, data = { loc = { x = a.x, y = a.y } }, repeatable = true,
+                score = ctx.score(110, prio, Move.dist(ctx.pos, a)),
+            }
+        end
+    end
+
+    local ignored_n = 0
+    for _ in pairs(st.ignored) do ignored_n += 1 end
+    local nothing_left
+    if total then
+        nothing_left = total <= (completed or 0) + ignored_n
+    else
+        nothing_left = not actionable
+    end
+
+    if not nothing_left and not actionable and mc.explore ~= false and (not act_area or mc.explore_acts == true) then
+        local f = frontier(ctx)
+        if f and not ctx.tasks.blacklist["ritual_explore:" .. tostring(f.id)] then
+            out[#out + 1] = {
+                key = "ritual_explore:" .. tostring(f.id), kind = "goto", label = "Explore for Ritual altars", cell = f.cell,
+                data = { near = 15 }, score = 100 * ctx.priority("ritual_explore"),
+            }
+        end
+    end
+
+    if nothing_left and (total or 0) > 0 and not st.shopped then
+        local shop = M.spendable_altar(ctx.pos)
+        local p = shop and shop:get_position()
+        if p and ctx.now - (st.reach_at or -math.huge) > 2000 then
+            st.reach_at = ctx.now
+            local okR, r = pcall(core.nav.is_reachable, shop, 15, { links = true })
+            st.reachable = not (okR and r == false)
+            if not st.reachable then ctx.log_once("ritual reach", "Bot: the favours altar is not reachable from here yet") end
+        end
+        if p and st.reachable ~= false then
+            out[#out + 1] = {
+                key = "ritual_rewards", kind = "rewards", label = "Buy Ritual favours",
+                entity_id = shop:get_id(), cell = p, collect = true,
+                score = ctx.score(120, prio, Move.dist(ctx.pos, p)),
+            }
+        end
+    end
+
+    for k, v in pairs(st.revisit) do
+        local r = record_at(recs, v)
+        if not r or not is_running(r) then
+            local cell = nil
+            if reachable(ctx, "revisit:" .. k, v, 0) then
+                cell = { x = v.x, y = v.y }
+            else
+                cell = reentry(ctx, r or v)
+            end
+            if cell then
+                out[#out + 1] = {
+                    key = "ritual_revisit:" .. k, kind = "goto", label = "Go to the failed Ritual altar for a nav grid update", cell = cell,
+                    data = { near = 15 }, repeatable = true, score = ctx.score(100, prio, Move.dist(ctx.pos, cell)),
                 }
             end
         end
     end
-    local state = core.league.ritual.get_state()
-    if not st.shopped and open == 0 and state and state.possible and (state.tribute or 0) > 0 and #list > 0 and list[1].entity then
-        local p = list[1].entity:get_position()
-        if p then
-            out[#out + 1] = {
-                key = "ritual_rewards", kind = "rewards", label = "Ritual favours", entity_id = list[1].entity:get_id(), cell = p,
-                score = ctx.score(120, ctx.priority("ritual"), Move.dist(ctx.pos, p)),
-            }
+end
+
+local function threats_near(ctx, loc, radius)
+    local range = Move.dist(ctx.pos, loc) + radius + 10
+    local list = core.combat.get_threats({ range = math.min(range, 250), limit = 60 }) or {}
+    local out = {}
+    for _, r in ipairs(list) do
+        if r.id and r.distance and r.distance <= 10 then st.near_once[r.id] = true end
+        local alive = r.health_percent == nil or r.health_percent > 0
+        local p = { x = r.x, y = r.y }
+        if alive and r.id and not ctx.bot.is_ignored(r.id) and Move.dist(p, loc) <= radius then
+            local ok = r.targetable ~= false
+            if not ok and not st.near_once[r.id] then
+                local path = r.entity and tostring(r.entity:get_path() or "") or ""
+                ok = path:find("RatTornado", 1, true) == nil and r.minion ~= true
+            end
+            if ok then out[#out + 1] = { id = r.id, x = r.x, y = r.y, d = r.distance or Move.dist(ctx.pos, p) } end
         end
+    end
+    return out
+end
+
+local function closest_by_path(list)
+    if #list == 0 then return nil end
+    table.sort(list, function(a, b) return a.d < b.d end)
+    local cand = {}
+    for i = 1, math.min(12, #list) do cand[i] = { x = math.floor(list[i].x + 0.5), y = math.floor(list[i].y + 0.5) } end
+    local ok, rows = pcall(core.nav.get_path_costs, cand, { links = true, max_cost = 600 })
+    if not ok or type(rows) ~= "table" then return list[1] end
+    local best, bc = nil, math.huge
+    for i, r in ipairs(rows) do
+        if r.cost and r.cost < bc then best, bc = list[i], r.cost end
+    end
+    return best
+end
+
+local function aoife()
+    for _, n in ipairs(core.object_manager.get_entities({ path_contains = "Metadata/NPC/League/Ritual/Aoife", max_distance = 300 }) or {}) do
+        if n:is_targetable() == true then return n end
+    end
+    return nil
+end
+
+local function clear_ritual(task, ctx)
+    local s = task.state
+    local loc = task.data.loc
+    local actors = interactables()
+    local actor = actor_at(actors, loc)
+    if not actor then
+        local res, why = Move.to(ctx, loc, task.key .. ":loc", { near = 10 })
+        if res == "fail" then return "fail", why end
+        if res == "arrived" then return "done", "no Ritual altar here" end
+        return "running", "moving to Ritual altar (no actor)"
+    end
+    local sm = state_of(actor.entity) or {}
+    local held = sm.disabled_by_ritual_npc == 1
+    if held then
+        local a = aoife()
+        if a then
+            local res, why = ctx.act.interact(ctx, a, task.key .. ":aoife", { retry_ms = 1500 })
+            if res == "fail" then return "fail", why end
+            return "running", "talking to Aoife"
+        end
+    end
+    local recs = altar_info()
+    local rec = record_at(recs, loc)
+    if rec then
+        if rec.state == 1 and not rec.running then
+            if actor.entity:is_targetable() == true then
+                local res, why = ctx.act.interact(ctx, actor.entity, task.key .. ":start", { retry_ms = 1500 })
+                if res == "fail" then return "fail", why end
+                return "running", "starting Ritual altar"
+            end
+        elseif not is_running(rec) then
+            if Move.dist(ctx.pos, actor) > 20 then
+                local res, why = Move.to(ctx, actor, task.key .. ":back", { near = 15 })
+                if res == "fail" then return "done", "ritual finished (" .. tostring(why) .. ")" end
+                return "running", "moving back to Ritual altar"
+            end
+            return "done", "ritual finished"
+        end
+    end
+    local radius = cells(rec and rec.radius)
+    if not s.mob_at or ctx.now - s.mob_at > 300 then
+        s.mob_at = ctx.now
+        s.mob = closest_by_path(threats_near(ctx, loc, radius))
+    end
+    if s.mob then
+        s.empty_loops = 0
+        local reach = ctx.pilot.reach()
+        local res = Move.to(ctx, s.mob, task.key .. ":mob:" .. tostring(s.mob.id), { near = math.max(4, reach * 0.5) })
+        if res == "fail" then
+            ctx.bot.ignore(s.mob.id)
+            s.mob = nil
+        end
+        return "running", "clearing mobs around Ritual altar"
+    end
+    if held and not s.hold_until then s.hold_until = ctx.now + AOIFE_HOLD_MS end
+    if not rec and (not held or ctx.now > (s.hold_until or 0)) then
+        local k = loc_key(loc)
+        if not st.ignored[k] then
+            core.log("Bot: ignoring unactivatable Ritual altar " .. k)
+            st.ignored[k] = { x = loc.x, y = loc.y }
+        end
+        return "done", "altar cannot be started"
+    end
+    s.angle = s.angle or 0
+    local pr = math.max(5, radius * 0.6)
+    local pt = { x = math.floor(loc.x + math.cos(s.angle) * pr + 0.5), y = math.floor(loc.y + math.sin(s.angle) * pr + 0.5) }
+    if reachable(ctx, "patrol:" .. loc_key(pt), pt, 0) then
+        local res = Move.to(ctx, pt, task.key .. ":patrol:" .. tostring(s.angle), { near = 8 })
+        if res == "arrived" or res == "fail" then
+            s.angle = s.angle + math.rad(60)
+            s.empty_loops = (s.empty_loops or 0) + 1
+            if s.empty_loops >= 12 and not (rec and rec.state == 1) and not held then
+                st.given_up[loc_key(loc)] = true
+                return "done", "nothing to clear around the altar"
+            end
+        end
+        return "running", "no objectives, patrolling"
+    end
+    s.angle = s.angle + math.rad(60)
+    for deg = 0, 330, 30 do
+        local a = math.rad(deg)
+        local c = { x = math.floor(ctx.pos.x + 20 * math.cos(a)), y = math.floor(ctx.pos.y + 20 * math.sin(a)) }
+        local okR, ray = pcall(core.nav.raycast, ctx.pos, c, { layer = "walk" })
+        if okR and type(ray) == "table" and ray.blocked == false then
+            Move.to(ctx, c, task.key .. ":unstuck", { near = 4 })
+            return "running", "unreachable patrol location, unstucking"
+        end
+    end
+    return "running", "unreachable patrol location, cannot unstuck"
+end
+
+local function offer_item(o, mc)
+    return o.item and Items.normalize(o.item, mc.use_prices) or nil
+end
+
+local function deferral_cost(o, base, tribute, stats)
+    if base == nil or base == 0xffff then return math.huge end
+    local cost = tonumber(o.defer_cost)
+    if not cost then
+        local mod = (stats["map_ritual_offered_and_defer_rewards_tribute_cost_+%"] or 0) + (stats["map_ritual_defer_reward_tribute_cost_+%"] or 0)
+        cost = 1 + math.max(0, math.ceil((mod * 0.001 + 0.1) * base))
+    end
+    if (stats.map_ritual_can_defer_with_offered_tribute or 0) ~= 0 and tribute < cost then
+        local surcharge = math.modf((cost - tribute) * (stats["map_ritual_offered_tribute_deferral_cost_+%"] or 0) * 0.01)
+        cost = cost + surcharge
+    end
+    return cost
+end
+
+local function fits(item)
+    if not item then return true end
+    if item.class == "StackableCurrency" then return true end
+    local ok, sp = pcall(core.inventory.find_space, item.width or 1, item.height or 1, "main")
+    return not ok or sp ~= nil
+end
+
+local function take(task, ctx, o, sig, why_label)
+    local s = task.state
+    if not ctx.act.every("ritual_take", 400, ctx.now) then return "wait" end
+    local r, why = core.league.ritual.take(o.id)
+    if r then
+        ctx.event("ritual: " .. why_label .. " " .. tostring(o.item and (o.item.unique_name or o.item.name) or o.id))
+        s.wait_sig, s.wait_at = sig, ctx.now
+        return "ok"
+    end
+    if tostring(why):find("full", 1, true) then return "full" end
+    s.bad[o.id] = true
+    core.log("Bot: ritual take refused for " .. tostring(o.id) .. ": " .. tostring(why))
+    return "refused"
+end
+
+local function defer(task, ctx, o, sig, label)
+    local s = task.state
+    if not ctx.act.every("ritual_defer", 400, ctx.now) then return "wait" end
+    local r, why = core.league.ritual.defer(o.id)
+    if r then
+        ctx.event("ritual: " .. label .. " " .. tostring(o.item and (o.item.unique_name or o.item.name) or o.id))
+        s.wait_sig, s.wait_at = sig, ctx.now
+        return "ok"
+    end
+    s.bad_defer[o.id] = true
+    core.log("Bot: ritual defer refused for " .. tostring(o.id) .. ": " .. tostring(why))
+    return "refused"
+end
+
+local function take_loot(task, ctx, fav, sig, pred, buying, can_defer, optimized)
+    local mc = ctx.mcfg(M.id)
+    local s = task.state
+    local tribute = fav.tribute or 0
+    local okS, stats = pcall(ctx.area.get_stats, ctx.area)
+    stats = okS and type(stats) == "table" and stats or {}
+    local budget = tribute
+    if (stats.map_ritual_can_defer_with_offered_tribute or 0) ~= 0 then
+        local okG, state = pcall(core.league.ritual.get_state)
+        budget = budget + ((okG and type(state) == "table" and state.offered_tribute) or 0)
+    end
+    local present = nil
+    if type(fav.inventory) == "table" then
+        present = {}
+        for _, id in ipairs(fav.inventory) do present[id] = true end
+    end
+    local wanted, total = {}, 0
+    for _, o in ipairs(fav.offers or {}) do
+        local price = tonumber(o.cost)
+        if price and price ~= 0xffff and not s.bad[o.id] and (not present or present[o.id]) then
+            local base = tonumber(o.original) or price
+            local discount = base ~= 0xffff and math.ceil(base * 0.06) or 0
+            local deferral = s.bad_defer[o.id] and math.huge or deferral_cost(o, base, tribute, stats)
+            local item = offer_item(o, mc)
+            if item and not Rules.first(mc.ignore_rules, item) and (price <= tribute or (discount < price and deferral <= budget)) and pred(item) then
+                total = total + price
+                wanted[#wanted + 1] = {
+                    o = o, item = item, base = base ~= 0xffff and base or price, price = price, discount = discount,
+                    deferral = deferral, max_deferred = price <= discount,
+                }
+            end
+        end
+    end
+    if can_defer and optimized and tribute < total then
+        table.sort(wanted, function(a, b) return a.price > b.price end)
+        for _, v in ipairs(wanted) do
+            if v.max_deferred then
+                if v.price <= tribute then
+                    local r = take(task, ctx, v.o, sig, "optimized deferring - bought max deferred")
+                    if r == "full" then return "full" end
+                    return "acted"
+                end
+            elseif budget >= v.deferral then
+                defer(task, ctx, v.o, sig, "optimized deferring - deferred")
+                return "acted"
+            end
+        end
+    end
+    table.sort(wanted, function(a, b)
+        if mc.use_prices then
+            local av, bv = a.item.value or -1, b.item.value or -1
+            if av ~= bv then return av > bv end
+        end
+        return a.base > b.base
+    end)
+    for _, v in ipairs(wanted) do
+        if (buying or v.max_deferred) and tribute >= v.price then
+            if not fits(v.item) then return "full" end
+            local r = take(task, ctx, v.o, sig, "bought")
+            if r == "full" then return "full" end
+            return "acted"
+        elseif can_defer and budget >= v.deferral then
+            defer(task, ctx, v.o, sig, "deferred")
+            return "acted"
+        end
+    end
+    return nil
+end
+
+local function can_reroll(task, fav)
+    local s = task.state
+    if s.reroll_stopped or (s.rerolls or 0) >= 20 then return false end
+    if fav.can_reroll == false then return false end
+    if fav.rerolls_used and fav.rerolls_allowed and fav.rerolls_used >= fav.rerolls_allowed then return false end
+    return true
+end
+
+local function reroll(task, ctx, fav, sig)
+    if not can_reroll(task, fav) then return false end
+    local s = task.state
+    if ctx.act.every("ritual_reroll", 400, ctx.now) then
+        local r, why = core.league.ritual.reroll()
+        if r then
+            s.rerolls = (s.rerolls or 0) + 1
+            s.wait_sig, s.wait_at = sig, ctx.now
+            ctx.event("ritual: rerolled the favours")
+        else
+            s.reroll_stopped = true
+            core.log("Bot: ritual reroll stopped: " .. tostring(why))
+            return false
+        end
+    end
+    return true
+end
+
+local function loot_pred(ctx)
+    local lc = ctx.mcfg("loot")
+    return function(item)
+        local ok = Rules.decide({ rules = lc.rules, ignore = lc.ignore }, item)
+        if ok then return true end
+        if Rules.first(lc.ignore, item) then return false end
+        return (lc.min_value or 0) > 0 and (item.value or 0) >= lc.min_value
     end
 end
 
-local function offer_value(o, mc)
-    local item = o.item and Items.normalize(o.item, mc.use_prices) or nil
-    if item and Rules.first(mc.ignore_rules, item) then return -1 end
-    local bonus = 0
-    if item and Rules.first(mc.priority_rules, item) then bonus = 1e6 end
-    if mc.use_prices and item and item.value then return bonus + item.value * 1000 end
-    return bonus + (o.cost or 0)
+local function finish_shop(ctx, note)
+    st.shopped = true
+    ctx.act.close_panels(ctx.now)
+    return "done", note
 end
 
 local function shop(task, ctx)
     local mc = ctx.mcfg(M.id)
-    local fav = core.league.ritual.get_favours()
-    if not fav then
-        task.state.opens = task.state.opens or 0
-        if task.state.opens > 12 then
+    local s = task.state
+    s.bad = s.bad or {}
+    s.bad_defer = s.bad_defer or {}
+    local altar = M.spendable_altar(ctx.pos)
+    if not altar then
+        local okF, fav = pcall(core.league.ritual.get_favours)
+        if not (okF and type(fav) == "table") then return finish_shop(ctx, "no spendable Ritual altar") end
+    end
+    local e = altar or core.object_manager.get_entity(task.entity_id)
+    if not e then return "fail", "altar gone" end
+    local p = e:get_position()
+    if p then
+        for _, r in ipairs(core.combat.get_threats({ range = 150, limit = 30 }) or {}) do
+            if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) and Move.dist({ x = r.x, y = r.y }, p) < 100 then
+                local okR, ray = pcall(core.nav.raycast, { x = r.x, y = r.y }, p, { layer = "sight" })
+                if not (okR and type(ray) == "table" and ray.blocked == true) then
+                    ctx.act.close_panels(ctx.now)
+                    Move.to(ctx, { x = r.x, y = r.y }, task.key .. ":clear:" .. tostring(r.id), { near = math.max(4, ctx.pilot.reach() * 0.6) })
+                    return "running", "clearing mobs around the altar"
+                end
+            end
+        end
+    end
+    local okF, fav = pcall(core.league.ritual.get_favours)
+    if not okF or type(fav) ~= "table" then
+        s.opens = s.opens or 0
+        if s.opens > 6 then
             st.shopped = true
             return "fail", "favours window did not open"
         end
-        local e = core.object_manager.get_entity(task.entity_id)
-        if not e then return "fail", "altar gone" end
-        local p = e:get_position()
-        task.state.target = task.state.target or M.click_target(e, p)
-        local tgt = core.object_manager.get_entity(task.state.target) or e
-        local res = ctx.act.interact(ctx, tgt, task.key, { retry_ms = 1500 })
+        if not spendable(e) then return finish_shop(ctx, "no favours to open here") end
+        s.target = s.target or M.click_target(e, p)
+        local tgt = core.object_manager.get_entity(s.target) or e
+        local res, why = ctx.act.interact(ctx, tgt, task.key, { retry_ms = 1500 })
+        if res == "fail" then
+            st.reachable, st.reach_at = false, ctx.now + 20000
+            return "fail", "cannot get to the altar (" .. tostring(why) .. ")"
+        end
         if res == "sent" then
-            task.state.opens = task.state.opens + 1
-            if task.state.opens % 3 == 0 then
-                local ok, why = core.league.ritual.open_rewards()
-                if not ok then core.log("Bot: ritual open_rewards: " .. tostring(why)) end
-                task.state.target = M.click_target(e, p, tgt:get_id())
+            s.opens = s.opens + 1
+            if s.opens % 3 == 0 then
+                local ok, w = core.league.ritual.open_rewards()
+                if not ok then core.log("Bot: ritual open_rewards: " .. tostring(w)) end
+                s.target = M.click_target(e, p, tgt:get_id())
             end
         end
-        return "running", "opening the favours (" .. tostring(tgt:get_path()) .. ")"
+        return "running", "opening the Favours panel"
     end
-    local offers = {}
-    for _, o in ipairs(fav.offers or {}) do
-        if o.cost and o.cost ~= 0xffff then offers[#offers + 1] = o end
+    s.shop_start = s.shop_start or ctx.now
+    if ctx.now - s.shop_start > 60000 then return finish_shop(ctx, "favours took too long, closing") end
+    local sig = table.concat(fav.favours or {}, ",") .. "|" .. table.concat(fav.inventory or {}, ",") .. "|" .. tostring(fav.tribute)
+    if s.wait_sig and s.wait_sig == sig and ctx.now - (s.wait_at or 0) < 1000 then return "running", "waiting for the Ritual inventory to update" end
+    s.wait_sig = nil
+
+    local full_shop = ctx.area:get_area_type() == 6
+    local any_priority = type(mc.priority_rules) == "table" and #mc.priority_rules > 0
+    local waiting_reroll = full_shop and mc.reroll and mc.only_buy_after_rerolls and can_reroll(task, fav)
+    local can_defer = full_shop and mc.defer == true
+    local filter = mc.defer_filter or "Auto"
+
+    local prio_pred = function(item) return Rules.first(mc.priority_rules, item) ~= nil end
+    local r = take_loot(task, ctx, fav, sig, prio_pred, not waiting_reroll, can_defer, mc.optimized_defer ~= false)
+    if r == "full" then return finish_shop(ctx, "inventory full") end
+    if r then return "running", "spending tribute (priority rules)" end
+
+    if full_shop and mc.reroll and any_priority and mc.reroll_after ~= "Loot Rules" and reroll(task, ctx, fav, sig) then
+        return "running", "rerolling the favours"
     end
-    table.sort(offers, function(a, b) return offer_value(a, mc) > offer_value(b, mc) end)
-    local tribute = fav.tribute or 0
-    for _, o in ipairs(offers) do
-        if offer_value(o, mc) >= 0 and (o.cost or 0) <= tribute then
-            if ctx.act.every("ritual_take", 700, ctx.now) then
-                local r, why = core.league.ritual.take(o.id)
-                if r then ctx.event("ritual: took " .. tostring(o.item and (o.item.unique_name or o.item.name) or o.id)) end
-                if not r and why then return "running", tostring(why) end
+
+    if mc.use_loot_rules ~= false then
+        local defer_loot = can_defer and ((filter == "Auto" and not any_priority) or filter == "All")
+        r = take_loot(task, ctx, fav, sig, loot_pred(ctx), not waiting_reroll, defer_loot, false)
+        if r == "full" then return finish_shop(ctx, "inventory full") end
+        if r then return "running", "spending tribute (loot rules)" end
+    end
+
+    if full_shop and mc.reroll and (not any_priority or mc.reroll_after == "Loot Rules") and reroll(task, ctx, fav, sig) then
+        return "running", "rerolling the favours"
+    end
+
+    local sac = fav.sacrifice
+    if full_shop and mc.king and not s.king_off and (fav.tribute or 0) >= 1 and type(sac) == "table" and sac.can_offer then
+        if ctx.act.every("ritual_king", 500, ctx.now) then
+            local ok, why = core.league.ritual.sacrifice()
+            if ok then
+                ctx.event("ritual: offered the tribute to the King")
+                s.wait_sig, s.wait_at = sig, ctx.now
+            else
+                s.king_off = true
+                core.log("Bot: ritual sacrifice refused: " .. tostring(why))
             end
-            return "running", "buying favours"
         end
+        return "running", "offering to the King"
     end
-    if mc.reroll and fav.can_reroll and not task.state.rerolled then
-        task.state.rerolled = true
-        core.league.ritual.reroll()
-        return "running", "rerolling"
-    end
-    if mc.defer and not task.state.deferred then
-        task.state.deferred = true
-        local ids = {}
-        for _, o in ipairs(offers) do
-            if (o.defer_cost or math.huge) <= tribute and offer_value(o, mc) >= 0 then ids[#ids + 1] = o.id end
-        end
-        if #ids > 0 then core.league.ritual.defer(ids) end
-        return "running", "deferring"
-    end
-    st.shopped = true
-    ctx.act.close_panels(ctx.now)
-    return "done", "favours bought"
+    return finish_shop(ctx, "favours bought")
 end
 
 function M.run(task, ctx)
     if task.kind == "rewards" then return shop(task, ctx) end
-    local e = core.object_manager.get_entity(task.entity_id)
-    if not e then return "fail", "altar gone" end
-    local a = nil
-    for _, x in ipairs((altars())) do
-        if x.entity and x.entity:get_id() == task.entity_id then a = x end
+    if task.kind == "goto" then
+        local res, why = Move.to(ctx, task.cell, task.key, { near = (task.data and task.data.near) or 8 })
+        if res == "arrived" then return "done", "arrived" end
+        if res == "fail" then return "fail", why end
+        return "running", task.label
     end
-    if not a or (a.phase ~= "ready" and a.phase ~= "active") then return "done", "ritual done" end
-    local p = e:get_position()
-    local state = core.league.ritual.get_state()
-    if state and state.in_ritual then
-        local radius = math.max(25, (a.radius or 30) * 0.9)
-        if Move.dist(ctx.pos, p) > 70 then
-            Move.to(ctx, p, task.key, { near = radius * 0.6 })
-            return "running", "back into the circle"
-        end
-        local reach = ctx.pilot.reach()
-        local best = nil
-        for _, r in ipairs(core.combat.get_threats({ range = 80, limit = 30 }) or {}) do
-            if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) then
-                local path = r.entity and tostring(r.entity:get_path() or "") or ""
-                local ritual_mob = path:find("LeagueRitual", 1, true) ~= nil
-                local inside = Move.dist({ x = r.x, y = r.y }, p) <= radius
-                if (ritual_mob or inside) and (not best or r.distance < best.distance) then best = r end
-            end
-        end
-        if best and (not ctx.pilot.target_id() or best.distance > reach * 0.8) then
-            local goal = { x = best.x, y = best.y }
-            Move.to(ctx, goal, task.key .. ":mob", { near = math.max(4, reach * 0.5) })
-            return "running", "ritual: going for " .. tostring(best.entity and best.entity:get_name() or "a monster")
-        end
-        return "running", best and "fighting the ritual" or "ritual: waiting for the next wave"
-    end
-    task.state.target = task.state.target or M.click_target(e, p)
-    local tgt = core.object_manager.get_entity(task.state.target) or e
-    local res, why = ctx.act.interact(ctx, tgt, task.key)
-    if res == "sent" then
-        task.state.sends = (task.state.sends or 0) + 1
-        if task.state.sends % 4 == 0 then task.state.target = M.click_target(e, p, tgt:get_id()) end
-    end
-    if res == "fail" then return "fail", why end
-    return "running", "starting the ritual (" .. tostring(tgt:get_path()) .. ")"
+    return clear_ritual(task, ctx)
 end
 
 function M.click_target(altar, p, skip)
@@ -188,9 +733,24 @@ function M.click_target(altar, p, skip)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "use_prices", "Buy by market price", "Otherwise the most expensive tribute cost first")
-    W.toggle(mc, "reroll", "Reroll when nothing is worth it")
-    W.toggle(mc, "defer", "Defer what you cannot afford")
+    W.toggle(mc, "use_loot_rules", "Use loot rules", "Buy favours that match your Loot module rules after the priority rules")
+    W.toggle(mc, "use_prices", "Sort by market price", "Otherwise the highest tribute base cost first")
+    W.toggle(mc, "defer", "Defer what you cannot afford", "Maps only")
+    W.choice(mc, "defer_filter", "Defer filter", { "Auto", "All", "Only Priority" },
+        "Auto: only priority favours when you have priority rules, else loot-rule favours. All: both. Only Priority: priority favours only")
+    W.toggle(mc, "optimized_defer", "Optimized deferral for priority rules", "Defer priority favours when the tribute cannot buy all of them")
+    W.toggle(mc, "reroll", "Reroll", "Reroll after everything wanted is bought or deferred (maps only)")
+    W.choice(mc, "reroll_after", "Reroll after", { "Priority Rules", "Loot Rules" })
+    W.toggle(mc, "only_buy_after_rerolls", "Only buy after rerolls", "Defer instead of buying until all rerolls are used")
+    W.toggle(mc, "king", "Offer the rest to the King", "Offers the remaining tribute for an Audience with the King (maps only)")
+    W.toggle(mc, "explore", "Explore for altars", "Explore the map for Ritual altars not seen yet")
+    W.toggle(mc, "run_in_acts", "Run in act areas", "Handle Rituals in campaign areas too")
+    W.toggle(mc, "explore_acts", "Explore for altars in act areas", "Can hold up campaign progress")
+    local okU, UI = pcall(require, "bot.ui")
+    if okU and type(UI) == "table" and UI.rules_list then
+        UI.rules_list("ritual_priority", mc.priority_rules, "Priority favours")
+        UI.rules_list("ritual_ignore", mc.ignore_rules, "Never buy")
+    end
 end
 
 return M

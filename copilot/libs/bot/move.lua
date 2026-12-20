@@ -20,6 +20,7 @@ local issued_at = -math.huge
 local anchor = nil
 local stuck_level = 0
 local last_pos = nil
+local rolls = nil
 
 Move.status = "idle"
 Move.path = nil
@@ -55,12 +56,21 @@ function Move.poll_tracked()
 end
 local closed_at = -math.huge
 
+function Move.context()
+    local c, why = core.combat.get_context({ unattended = true })
+    if c or not tostring(why):find("ui_open", 1, true) then return c, why end
+    local now = core.get_update_time()
+    if now - closed_at < 250 then return nil, why end
+    closed_at = now
+    for _, panel in ipairs({ "inventory", "stash", "atlas", "world_map" }) do
+        if core.game_ui.is_open(panel) == true then pcall(core.game_ui.close, panel) end
+    end
+    core.game_ui.close_panels()
+    return core.combat.get_context({ unattended = true })
+end
+
 local function note_refusal(why)
     Move.native_why = tostring(why)
-    if Move.native_why:find("ui_open", 1, true) and core.get_update_time() - closed_at > 1000 then
-        closed_at = core.get_update_time()
-        core.game_ui.close_panels()
-    end
     if logged_why ~= Move.native_why then
         logged_why = Move.native_why
         core.log_warning("Bot: direct movement refused: " .. Move.native_why)
@@ -80,6 +90,17 @@ local function move_skill_key()
     return nil
 end
 
+function Move.stop_moving()
+    local keep = {}
+    for _, t in ipairs(tracked) do
+        if t.label ~= "move" then keep[#keep + 1] = t end
+    end
+    tracked = keep
+    goal, path, waypoint = nil, nil, nil
+    local key = move_skill_key()
+    if key then core.combat.release_skill(key, { queued = true }) end
+end
+
 function Move.release_all()
     pcall(core.combat.cancel_actions)
     tracked = {}
@@ -91,6 +112,7 @@ function Move.reset()
     Move.move_logged = false
     if job then pcall(job.cancel, job) end
     goal, path, job, waypoint, ticket = nil, nil, nil, nil, nil
+    Move.wait_since = nil
     issued_at = -math.huge
     anchor, stuck_level, last_pos = nil, 0, nil
     Move.path = nil
@@ -107,7 +129,7 @@ function Move.issue(cell)
     for _, t in ipairs(tracked) do
         if t.label == "move" then return true end
     end
-    local ctx, cwhy = core.combat.get_context({ unattended = true })
+    local ctx, cwhy = Move.context()
     if ctx then
         if not Move.move_logged then
             Move.move_logged = true
@@ -130,7 +152,14 @@ function Move.issue(cell)
 end
 
 local function request_path(from, to, key)
-    local dest = core.nav.find_walkable_cell(to.x, to.y, 20, { reachable = true }) or to
+    from = core.nav.find_walkable_cell(from.x, from.y, 10) or from
+    local dest = core.nav.find_walkable_cell(to.x, to.y, 20, { reachable = true, links = true })
+        or core.nav.find_walkable_cell(to.x, to.y, 45, { reachable = true, links = true })
+        or core.nav.find_walkable_cell(to.x, to.y, 90, { reachable = true, links = true })
+        or core.nav.find_walkable_cell(to.x, to.y, 150, { reachable = true, links = true })
+        or core.nav.find_walkable_cell(to.x, to.y, 250, { reachable = true, links = true })
+        or core.nav.find_walkable_cell(to.x, to.y, 30)
+        or to
     local opts = { replaces = job }
     if Move.avoid_danger then opts.avoid_danger = { cost = 3000 } end
     local j, why = core.nav.find_way_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, opts)
@@ -138,27 +167,88 @@ local function request_path(from, to, key)
         opts.avoid_danger = nil
         j, why = core.nav.find_way_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, opts)
     end
+    if not j and tostring(why):find("goal_not_walkable", 1, true) then
+        for _, r in ipairs({ 3, 6, 9, 12, 16, 20 }) do
+            for k = 0, 7 do
+                local a = k * math.pi / 4
+                local c = { x = math.floor(dest.x + math.cos(a) * r + 0.5), y = math.floor(dest.y + math.sin(a) * r + 0.5) }
+                local j2 = core.nav.find_way_job({ x = from.x, y = from.y }, c, opts)
+                if j2 then
+                    j, why, dest = j2, nil, c
+                    break
+                end
+            end
+            if j then break end
+        end
+    end
+    if not j and tostring(why):find("goal_not_walkable", 1, true) then
+        local dx, dy = to.x - from.x, to.y - from.y
+        local len = math.sqrt(dx * dx + dy * dy)
+        for _, step in ipairs({ 150, 100, 60 }) do
+            if len > step then
+                local sx, sy = from.x + dx / len * step, from.y + dy / len * step
+                local c = core.nav.find_walkable_cell(sx, sy, 40, { reachable = true, links = true })
+                if c then
+                    local j3 = core.nav.find_way_job({ x = from.x, y = from.y }, { x = c.x, y = c.y }, opts)
+                    if j3 then
+                        j, why, dest = j3, nil, { x = c.x, y = c.y }
+                        break
+                    end
+                end
+            end
+        end
+    end
     if not j then
         goal = nil
         return false, why
     end
     job = j
+    if not goal or goal.key ~= key then Move.wait_since = nil end
     goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest }
     path, waypoint = nil, nil
     return true
 end
 
+local function cells_of(res)
+    local cells = {}
+    if not res.legs then
+        for _, c in ipairs(res) do cells[#cells + 1] = { x = c.x, y = c.y } end
+        return cells
+    end
+    for _, leg in ipairs(res.legs) do
+        for _, c in ipairs(leg.path or {}) do cells[#cells + 1] = { x = c.x, y = c.y } end
+        if leg.via then
+            cells[#cells + 1] = { x = leg.via.x, y = leg.via.y, via = true, via_id = leg.via.entity_id, via_kind = leg.via.kind, lands = leg.via.lands }
+        end
+    end
+    return cells
+end
+
+local function sync_path(from)
+    if not goal or not goal.dest or goal.sync_tried then return false end
+    goal.sync_tried = true
+    local ok, res, why = pcall(core.nav.find_way, { x = from.x, y = from.y }, { x = goal.dest.x, y = goal.dest.y })
+    if ok and type(res) == "table" and (res.legs or res[1]) then
+        local cells = cells_of(res)
+        if #cells > 0 then
+            if job then pcall(job.cancel, job) end
+            job = nil
+            path = cells
+            Move.path = cells
+            Move.progress = 1
+            return true
+        end
+    end
+    core.log("Bot: path search did not finish and the direct search failed: " .. tostring(ok and (why or res) or res) .. " (job: " .. tostring(Move.job_why) .. ")")
+    return false
+end
+
 local function poll_path()
     if not job then return end
     local res, why = job:poll()
-    if type(res) == "table" and res.legs then
-        local cells = {}
-        for _, leg in ipairs(res.legs) do
-            for _, c in ipairs(leg.path or {}) do cells[#cells + 1] = { x = c.x, y = c.y } end
-            if leg.via then
-                cells[#cells + 1] = { x = leg.via.x, y = leg.via.y, via = true, via_id = leg.via.entity_id, via_kind = leg.via.kind, lands = leg.via.lands }
-            end
-        end
+    Move.job_why = why
+    if type(res) == "table" and (res.legs or res[1]) then
+        local cells = cells_of(res)
         job = nil
         if #cells == 0 then
             path = nil
@@ -171,7 +261,29 @@ local function poll_path()
     elseif why and why ~= "pending" then
         job = nil
         path = nil
-        Move.status = "no path: " .. tostring(why)
+        local w = tostring(why)
+        if goal and (w == "stale" or w == "cancelled") and (goal.stale_retries or 0) < 3 then
+            local n = (goal.stale_retries or 0) + 1
+            local ok = request_path(goal.from or goal, goal, goal.key)
+            if ok and goal then goal.stale_retries = n end
+            Move.status = "path went stale, searching again"
+            return
+        end
+        if goal and not goal.retried and (w:find("goal_not_walkable", 1, true) or w:find("start_not_walkable", 1, true)) then
+            local g = goal
+            local me = core.object_manager.get_local_player()
+            local pos = me and me:get_position() or g.from
+            local from = core.nav.find_walkable_cell(pos.x, pos.y, 10) or pos
+            local dest = core.nav.find_walkable_cell(g.x, g.y, 30) or g.dest or g
+            local j = core.nav.find_way_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, {})
+            if j then
+                job = j
+                goal = { x = g.x, y = g.y, key = g.key, from = { x = from.x, y = from.y }, dest = { x = dest.x, y = dest.y }, retried = true }
+                Move.status = "retrying the path (" .. w .. ")"
+                return
+            end
+        end
+        Move.status = "no path: " .. w
         goal.failed = why
     end
 end
@@ -204,13 +316,27 @@ local function segment_nearest(pos)
     return best, bd
 end
 
+local line_of = nil
+
 local function lookahead(pos)
     local start = segment_nearest(pos)
+    local pick = #path
     for i = start, #path do
         if path[i].via then return path[i] end
-        if dist(pos, path[i]) >= LOOKAHEAD then return path[i] end
+        if dist(pos, path[i]) >= LOOKAHEAD then
+            pick = i
+            break
+        end
     end
-    return path[#path]
+    if line_of and pick > start then
+        local i, tries = pick, 0
+        while i > start and tries < 6 and not line_of(pos, path[i]) do
+            i = math.max(start, i - math.max(1, math.floor((i - start) / 2)))
+            tries = tries + 1
+        end
+        pick = i
+    end
+    return path[pick]
 end
 
 local function check_stuck(now, pos)
@@ -238,13 +364,34 @@ local function check_stuck(now, pos)
     return "stuck"
 end
 
+local line_cache = { key = nil, at = -math.huge, ok = false }
+
+local function clear_line(from, to)
+    local now = core.get_update_time()
+    local key = math.floor(from.x) .. ":" .. math.floor(from.y) .. ">" .. math.floor(to.x) .. ":" .. math.floor(to.y)
+    if line_cache.key == key and now - line_cache.at < 500 then return line_cache.ok end
+    local okR, r = pcall(core.nav.raycast, { x = from.x, y = from.y }, { x = to.x, y = to.y }, { layer = "walk" })
+    local ok = okR and type(r) == "table" and r.blocked == false
+    line_cache = { key = key, at = now, ok = ok }
+    return ok
+end
+
+line_of = clear_line
+
 function Move.to(ctx, cell, key, opts)
     opts = opts or {}
+    if not cell or not cell.x or not cell.y or math.abs(cell.x) > 100000 or math.abs(cell.y) > 100000 then
+        return "fail", "bad_position"
+    end
     local pos = ctx.pos
     local near = opts.near or 4
     local now = ctx.now
     if dist(pos, cell) <= near then
         Move.status = "arrived"
+        return "arrived"
+    end
+    if goal and goal.key == key and goal.dest and dist(goal, cell) <= REPATH_GOAL_SHIFT and dist(goal.dest, cell) > near and dist(pos, goal.dest) <= math.max(near, 6) then
+        Move.status = "arrived (closest walkable spot)"
         return "arrived"
     end
     if not opts.urgent and ctx.pilot.casting() then
@@ -258,12 +405,16 @@ function Move.to(ctx, cell, key, opts)
             Move.status = "path refused: " .. tostring(why)
             if why == "busy" or tostring(why):find("^loading") then
                 Move.wait_since = Move.wait_since or now
-                if now - Move.wait_since > 1500 and now - issued_at > IDLE_REISSUE_MS then
+                if now - Move.wait_since > 1500 and now - issued_at > IDLE_REISSUE_MS and clear_line(pos, cell) then
                     Move.issue(cell)
                     issued_at = now
                     Move.status = "walking directly (" .. tostring(why) .. ")"
                 end
                 return "moving"
+            end
+            if tostring(why):find("goal_not_walkable", 1, true) and dist(pos, cell) <= 40 then
+                Move.status = "arrived (target stands on unwalkable ground)"
+                return "arrived"
             end
             return "fail", tostring(why)
         end
@@ -276,8 +427,17 @@ function Move.to(ctx, cell, key, opts)
     end
     if not path then
         Move.wait_since = Move.wait_since or now
+        if now - Move.wait_since > 8000 then
+            Move.reset()
+            Move.wait_since = nil
+            return "fail", "path search timed out"
+        end
         Move.status = "searching a path"
-        if now - Move.wait_since > 1500 and now - issued_at > IDLE_REISSUE_MS then
+        if now - Move.wait_since > 1500 and sync_path(pos) then
+            Move.wait_since = nil
+            return "moving"
+        end
+        if now - Move.wait_since > 1500 and now - issued_at > IDLE_REISSUE_MS and clear_line(pos, cell) then
             Move.issue(cell)
             issued_at = now
             Move.status = "walking directly while the path search runs"
@@ -292,6 +452,20 @@ function Move.to(ctx, cell, key, opts)
     end
     if not path then return "moving" end
     local target = lookahead(pos)
+    if target.via and target.via_kind == "plugin" and dist(pos, target) < 8 then
+        local l = target.lands or target
+        if dist(pos, l) < 6 then
+            goal = nil
+            path = nil
+            return "moving"
+        end
+        if now - issued_at > IDLE_REISSUE_MS then
+            Move.issue(l)
+            issued_at = now
+        end
+        Move.status = "walking through the door"
+        return "moving"
+    end
     if target.via and dist(pos, target) < 8 then
         local e = target.via_id and core.object_manager.get_entity(target.via_id) or nil
         if not e then
@@ -311,7 +485,7 @@ function Move.to(ctx, cell, key, opts)
         end
         if e and now - (Move.link_at or -math.huge) > 1200 then
             Move.link_at = now
-            local c = core.combat.get_context({ unattended = true })
+            local c = Move.context()
             if c then
                 local r = core.combat.interact(e, c, { queued = true })
                 if r and r.instance_id then core.combat.release_skill(r.instance_id, { queued = true }) end
@@ -322,10 +496,31 @@ function Move.to(ctx, cell, key, opts)
         if not e then Move.issue(target) end
         return "moving"
     end
+    local ev = ctx.cfg and ctx.cfg.evade
+    if ev and ev.roll_travel and dist(pos, target) > 12 and dist(pos, cell) > 15 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
+        local okD, dr = pcall(core.movement.get_dodge_roll)
+        if okD and type(dr) == "table" and dr.ready and clear_line(pos, target) and Move.roll(ctx, target, 350, true) then
+            Move.status = "dodge rolling"
+            return "moving"
+        end
+    end
     local moving = last_pos ~= nil and dist(pos, last_pos) > 0.15
     last_pos = { x = pos.x, y = pos.y }
+    local to_goal = dist(pos, cell)
+    if not rolls or rolls.key ~= key then rolls = { key = key, n = 0, best = to_goal } end
+    if to_goal < rolls.best - 6 then
+        rolls.best = to_goal
+        rolls.n = 0
+    end
     if anchor and dist(pos, anchor) < STUCK_CELLS and now - anchor.at >= ROLL_AFTER_MS and dist(pos, target) > 4 then
+        if rolls.n >= 2 then
+            core.log("Bot: rolling does not get closer to " .. tostring(key) .. ", giving up on it")
+            rolls.n = 0
+            Move.reset()
+            return "fail", "stuck (rolling did not help)"
+        end
         if Move.roll(ctx, target) then
+            rolls.n = rolls.n + 1
             Move.status = "dodge rolling through"
             return "moving"
         end
@@ -368,18 +563,21 @@ local function dodge_skill(now)
     return dodge.skill
 end
 
-function Move.roll(ctx, cell)
+function Move.roll(ctx, cell, gap, quiet)
     local now = ctx.now
-    if now - (Move.roll_at or -math.huge) < ROLL_GAP_MS then return false end
+    if now - (Move.roll_at or -math.huge) < (gap or ROLL_GAP_MS) then return false end
     Move.roll_at = now
     local w = world(cell)
-    local c = core.combat.get_context({ unattended = true })
+    local c = Move.context()
     local sk = dodge_skill(now)
     if w and c and sk and (sk.skill_key or sk.instance_id) then
         local r, why = core.combat.use_skill(sk.skill_key or sk.instance_id, w, c, { flags = 0x0400 })
         if r then
             Move.track(r.ticket, "roll")
-            core.log("Bot: dodge roll through a blockage")
+            local rid = r.instance_id or sk.instance_id or sk.skill_key
+            if rid then core.combat.release_skill(rid, { queued = true }) end
+            Move.roll_skill = rid
+            if not quiet then core.log("Bot: dodge roll through a blockage") end
             return true
         end
         core.log("Bot: dodge roll refused: " .. tostring(why))
@@ -393,6 +591,85 @@ function Move.roll(ctx, cell)
     return false
 end
 
+local doors = { at = -math.huge, links = {}, area = nil }
+
+local function door_sides(t, p)
+    for _, r in ipairs({ 6, 10, 14, 18, 24 }) do
+        local by_region, count = {}, {}
+        for a = 0, 345, 15 do
+            local x = math.floor(p.x + math.cos(math.rad(a)) * r)
+            local y = math.floor(p.y + math.sin(math.rad(a)) * r)
+            local okW, w = pcall(t.is_walkable, x, y)
+            if okW and w then
+                local okR, reg = pcall(t.region, x, y)
+                if okR and reg then
+                    by_region[reg] = by_region[reg] or { x = x, y = y }
+                    count[reg] = (count[reg] or 0) + 1
+                end
+            end
+        end
+        local list = {}
+        for reg, n in pairs(count) do list[#list + 1] = { reg = reg, n = n } end
+        if #list >= 2 then
+            table.sort(list, function(u, v) return u.n > v.n end)
+            return by_region[list[1].reg], by_region[list[2].reg]
+        end
+    end
+    return nil
+end
+
+function Move.update_door_links(ctx)
+    if ctx.now - doors.at < 1000 then return end
+    doors.at = ctx.now
+    local aid = ctx.area:get_id()
+    if doors.area ~= aid then
+        core.nav.clear_offmesh_connections()
+        doors = { at = ctx.now, links = {}, area = aid }
+    end
+    local terrain = nil
+    for _, e in ipairs(core.object_manager.get_entities({ has_type = "triggerable_blockage", max_distance = 250 }) or {}) do
+        local id = e:get_id()
+        local path = tostring(e:get_path() or "")
+        local okB, b = pcall(e.get_blockage, e)
+        local closed = okB and type(b) == "table" and b.enabled == true and not b.locked
+        local d = id and doors.links[id]
+        if id and closed and not d and not path:find("ForceField", 1, true) then
+            if terrain == nil then
+                local okT, t = pcall(ctx.area.get_terrain, ctx.area)
+                terrain = okT and type(t) == "table" and t.region and t or false
+            end
+            local p = e:get_position()
+            local a, c = nil, nil
+            if terrain and p then a, c = door_sides(terrain, p) end
+            d = { x = p and p.x or 0, y = p and p.y or 0, bad = not a }
+            if a then
+                d.link = core.nav.add_offmesh_connection({ x = a.x, y = a.y }, { x = c.x, y = c.y })
+                if d.link then core.log("Bot: path link through the closed door " .. path) end
+            end
+            doors.links[id] = d
+        elseif id and d and d.link then
+            if not closed then
+                core.nav.remove_offmesh_connection(d.link)
+                d.link = nil
+            elseif dist(ctx.pos, d) < 14 then
+                d.near_since = d.near_since or ctx.now
+                if ctx.now - d.near_since > 6000 then
+                    core.nav.remove_offmesh_connection(d.link)
+                    d.link, d.bad = nil, true
+                    core.log("Bot: the door " .. path .. " did not open, no path through it")
+                end
+            else
+                d.near_since = nil
+            end
+        end
+    end
+end
+
+function Move.stop_roll()
+    if Move.roll_skill then pcall(core.combat.release_skill, Move.roll_skill, { queued = true }) end
+    pcall(core.movement.set_dodge_roll_state, false)
+end
+
 function Move.urgent(ctx, cell)
     local w = world(cell)
     if not w then return false end
@@ -401,7 +678,7 @@ function Move.urgent(ctx, cell)
         if t.label ~= "move" then keep[#keep + 1] = t end
     end
     tracked = keep
-    local c = core.combat.get_context({ unattended = true })
+    local c = Move.context()
     if c then
         local r = core.combat.move_to(w, c, { flags = 0x400 })
         if r then

@@ -15,6 +15,7 @@ local P_KEYS = "Hotkeys"
 local P_TARGET = "Targeting"
 local P_FLASKS = "Flasks"
 local P_OVERLAY = "Overlay"
+local P_ORB = "Orbwalker"
 
 local LOS_CHECKS = 8
 local FLASK_COOLDOWN_MS = 250
@@ -45,10 +46,15 @@ local s = {
     combat_key = ui.keybind{ id = "combat_key", label = "Combat key", panel = P_KEYS, default = 0x06 },
     combat_mode = ui.dropdown{ id = "combat_mode", label = "Combat mode", panel = P_KEYS, options = MODES, default = 0 },
     travel_key = ui.keybind{ id = "travel_key", label = "Travel key (movement skills to the cursor)", panel = P_KEYS, default = 0 },
+    orb_key = ui.keybind{ id = "orb_key", label = "Orbwalker (hold: walk to the cursor)", panel = P_ORB, default = 0,
+        tooltip = "While held the character keeps walking to the cursor; your rotation keeps casting when the combat key is on" },
+    orb_roll = ui.checkbox{ id = "orb_roll", label = "Orbwalker: keep dodge rolling", panel = P_ORB, default = false },
+    orb_roll_to = ui.dropdown{ id = "orb_roll_to", label = "Orbwalker: roll towards", panel = P_ORB, options = { "Cursor", "Nearest attackable enemy" }, default = 0 },
+    orb_stop = ui.slider_int{ id = "orb_stop", label = "Orbwalker: stop within (cells of the cursor)", panel = P_ORB, default = 4, min = 0, max = 30 },
     travel_mode = ui.dropdown{ id = "travel_mode", label = "Travel mode", panel = P_KEYS, options = MODES, default = 0 },
-    flask_key = ui.keybind{ id = "flask_key", label = "Flask key", panel = P_KEYS, default = 0x06 },
+    flask_key = ui.keybind{ id = "flask_key", label = "Flask key", panel = P_FLASKS, default = 0x06 },
     rotation_key = ui.keybind{ id = "rotation_key", label = "Next rotation key", panel = P_KEYS, default = 0 },
-    flask_mode = ui.dropdown{ id = "flask_mode", label = "Flask mode", panel = P_KEYS, options = MODES, default = 2 },
+    flask_mode = ui.dropdown{ id = "flask_mode", label = "Flask mode", panel = P_FLASKS, options = MODES, default = 2 },
 
     rotation_mode = ui.dropdown{ id = "rotation_mode", label = "Rotation order", panel = P_TARGET,
         options = { "Cycle: continue after the last used skill", "Priority: always start at the top" }, default = 0 },
@@ -76,8 +82,9 @@ local s = {
     mana_spam = ui.checkbox{ id = "mana_spam", label = "Spam mana flask (ignore % threshold)", panel = P_FLASKS, default = false },
     spam_when = ui.dropdown{ id = "spam_when", label = "Spam only when", panel = P_FLASKS,
         options = { "Always", "Any enemy nearby", "Magic or better nearby", "Rare or better nearby", "Unique or boss nearby" }, default = 0 },
-    spam_range = ui.slider_int{ id = "spam_range", label = "Spam: enemy within (cells)", panel = P_FLASKS, default = 60, min = 10, max = 150 },
-    spam_ms = ui.slider_int{ id = "spam_ms", label = "Spam every (ms)", panel = P_FLASKS, default = 1000, min = 250, max = 10000, tooltip = "How often a spammed flask is used while it has charges" },
+    spam_range = ui.slider_int{ id = "spam_range", label = "Spam: enemy within (cells)", panel = P_FLASKS, default = 60, min = 1, max = 200,
+        tooltip = "Spamming only starts when an attackable enemy is this close. Needs 'Spam only when' set to something other than Always" },
+    spam_ms = ui.slider_int{ id = "spam_ms", label = "Spam every (ms)", panel = P_FLASKS, default = 1000, min = 0, max = 10000, tooltip = "How often a spammed flask is used while it has charges (0 = every tick)" },
     check_buff = ui.checkbox{ id = "check_buff", label = "Wait until the flask effect has ended", panel = P_FLASKS, default = true },
 
     overlay = ui.checkbox{ id = "overlay", label = "Show rotation overlay", panel = P_OVERLAY, default = true },
@@ -86,6 +93,20 @@ local s = {
     overlay_y = ui.slider_int{ id = "overlay_y", label = "Position Y", panel = P_OVERLAY, default = 420, min = 0, max = 2160 },
     overlay_width = ui.slider_int{ id = "overlay_width", label = "Width", panel = P_OVERLAY, default = 300, min = 220, max = 520 },
 }
+
+if PLUGIN_ID ~= "copilot" and core.storage.get("settings_migrated") ~= true then
+    local moved = 0
+    for key, el in pairs(s) do
+        local okG, old = pcall(core.get_setting, "lua.copilot." .. key)
+        if okG and old ~= nil then
+            if pcall(el.set, el, old) then moved = moved + 1 end
+        end
+    end
+    if moved > 0 then
+        core.storage.set("settings_migrated", true)
+        core.log("Co-Pilot: moved " .. moved .. " settings from the old plugin id")
+    end
+end
 
 local config = core.storage.get("config")
 if type(config) ~= "table" then config = {} end
@@ -237,7 +258,7 @@ end
 Share.set("config", config)
 publish_values()
 
-local AUTO_OPTIONS = { "Manual only", "Target is a boss", "Target is unique", "Target is rare or better" }
+local AUTO_OPTIONS = { "Manual only", "Target is a boss", "Target is unique", "Target is rare or better", "Target is magic or better", "Target is normal" }
 local current_rotation = nil
 local edit_rotation_uid = nil
 
@@ -269,6 +290,8 @@ local function rotation_matches(r, row)
     if not row or auto == 0 then return false end
     if auto == 1 then return row.boss == true end
     if auto == 2 then return row.rarity == "unique" end
+    if auto == 4 then return row.rarity == "magic" or row.rarity == "rare" or row.rarity == "unique" end
+    if auto == 5 then return row.rarity == "normal" end
     return row.rarity == "rare" or row.rarity == "unique"
 end
 
@@ -392,7 +415,12 @@ local function spam_allowed()
     local rows = core.combat.get_threats({ range = s.spam_range:get(), min_rarity = SPAM_MIN[mode + 1], limit = 10 }) or {}
     local ok = false
     for _, r in ipairs(rows) do
-        if (r.health_percent == nil or r.health_percent > 0) and (mode ~= 4 or r.rarity == "unique" or r.boss) then
+        local e = r.entity
+        local hittable = e ~= nil and r.targetable ~= false
+            and not tostring(e:get_path() or ""):find("TormentedSpirits", 1, true)
+            and e:is_alive() ~= false and e:is_hostile() ~= false
+            and e:is_targetable() == true and e:cannot_be_damaged() ~= true
+        if hittable and (r.health_percent == nil or r.health_percent > 0) and (mode ~= 4 or r.rarity == "unique" or r.boss) then
             ok = true
             break
         end
@@ -436,7 +464,20 @@ local function do_flasks(me, now)
         if has_charges(flask)
             and since >= FLASK_COOLDOWN_MS
             and flask_wanted(flask, life, mana, life_running, mana_running, since) then
-            local ok, reason = core.flasks.use(flask.slot)
+            local fctx = core.combat.get_context({ unattended = true })
+            local okA, r, reason
+            if fctx then
+                okA, r, reason = pcall(core.flasks.activate, flask.slot, fctx)
+            else
+                okA, r, reason = true, nil, "no context"
+            end
+            local ok = okA and r ~= nil and (r.ret == nil or r.ret == 1)
+            if not okA then reason = tostring(r) end
+            if okA and r == nil and tostring(reason):find("unbound", 1, true) then
+                ok, reason = core.flasks.use(flask.slot)
+            elseif okA and r ~= nil and not ok then
+                reason = "flask refused by the client"
+            end
             if ok then
                 state.last_flask_use[flask.slot] = now
                 state.last_flask = flask.name
@@ -476,12 +517,70 @@ local function scorer()
 end
 
 local function attackable(row)
-    if not s.attackable:get() then return true end
     local e = row.entity
+    if e and tostring(e:get_path() or ""):find("TormentedSpirits", 1, true) then return false end
+    if not s.attackable:get() then return true end
     if not e then return false end
     if e:is_alive() == false or e:is_hostile() == false then return false end
     if e:is_targetable() ~= true then return false end
     if e:cannot_be_damaged() == true then return false end
+    return true
+end
+
+local OrbMove = require("bot.move")
+local orb = { held = false, move_at = -math.huge, roll_at = -math.huge }
+
+local function orb_enemy(me)
+    local best, bd = nil, math.huge
+    for _, r in ipairs(core.combat.get_threats({ range = 80, limit = 20 }) or {}) do
+        if (r.health_percent == nil or r.health_percent > 0) and attackable(r) and r.distance < bd then best, bd = r, r.distance end
+    end
+    return best and { x = best.x, y = best.y } or nil
+end
+
+local function orbwalk(now, focused)
+    local vk = s.orb_key:get()
+    local down = focused and vk ~= 0 and core.input.is_key_down(vk)
+    if not down then
+        if orb.held then
+            orb.held = false
+            OrbMove.stop_roll()
+            OrbMove.release_all()
+            OrbMove.reset()
+            pcall(core.combat.stop_action)
+            orb.stop_again = now + 150
+        elseif orb.stop_again and now >= orb.stop_again then
+            orb.stop_again = nil
+            pcall(core.combat.stop_action)
+        end
+        return false
+    end
+    orb.held = true
+    local me = core.object_manager.get_local_player()
+    if not me or not me:is_valid() or not me:is_alive() then return true end
+    local pos = me:get_position()
+    local cur = core.input.get_cursor_world()
+    local cell = cur and cur.grid
+    if not pos or not cell then return true end
+    local ctx = { now = now }
+    if s.orb_roll:get() then
+        local dr = core.movement.get_dodge_roll()
+        if dr and dr.ready and now - orb.roll_at > 60 then
+            local to = cell
+            if s.orb_roll_to:get() == 1 then to = orb_enemy(me) or cell end
+            if OrbMove.roll(ctx, to, 60) then
+                orb.roll_at = now
+                return true
+            end
+        end
+    end
+    local dx, dy = cell.x - pos.x, cell.y - pos.y
+    if dx * dx + dy * dy <= s.orb_stop:get() ^ 2 then return true end
+    if orb.casting and orb.casting(now) then return true end
+    if now - orb.move_at > 90 then
+        orb.move_at = now
+        OrbMove.urgent(ctx, cell)
+    end
     return true
 end
 
@@ -844,6 +943,7 @@ local function press_key_on(vk, target, self_cast)
 end
 
 local cast = { waiting = nil, blocked = nil }
+orb.casting = function(now) return cast.waiting ~= nil and now - (cast.waiting.at or 0) < 350 end
 local direct_disabled = nil
 
 local function current_action(me)
@@ -1608,6 +1708,10 @@ local function do_skills(me, now)
 
     local seq, action_name, busy = current_action(me)
     tick.seq, tick.action_name, tick.target_row, tick.busy = seq, action_name, target, busy
+    local want_set = tonumber(eff.set) or 0
+    if want_set > 0 and target and active_set() ~= nil and active_set() ~= want_set and not swap_pending() then
+        swap_to(want_set, "rotation:" .. tostring(eff.uid))
+    end
     tick.cond_ctx = make_context(me, target, me:get_vitals())
     local tw = target and Poe.wrap(target.entity, target) or nil
     if not tw and next(held) ~= nil then release_all_held() end
@@ -1667,8 +1771,10 @@ end
 
 Bot.pilot.casting = function()
     if state.area_block or Bot.phase ~= "map" or not combat_key.on then return false end
-    if cast.waiting then return true end
-    return tick.busy == true and tick.action_name ~= nil and not tostring(tick.action_name):lower():find("move", 1, true)
+    if cast.waiting and core.get_update_time() - (cast.waiting.at or 0) < 350 then return true end
+    local _, inst = channeling(active_items())
+    if inst and safe(inst, "shouldPreventMovement", nil) then return true end
+    return false
 end
 Bot.pilot.target_id = function() return state.target_id end
 Bot.pilot.reach = function() return state.reach or s.range:get() end
@@ -1691,6 +1797,8 @@ function on_tick(stage)
     flask_key.forced = bot_fight
     update_hotkey(combat_key, focused)
     update_hotkey(travel_key, focused)
+    local okO, errO = pcall(orbwalk, core.get_update_time(), focused)
+    if not okO then trace("orbwalker error: " .. tostring(errO)) end
     update_hotkey(flask_key, focused)
     if in_game then
         local me0 = core.object_manager.get_local_player()
@@ -1719,6 +1827,7 @@ function on_tick(stage)
     state.rot_key_prev = rdown
     local now = core.get_update_time()
     bot_call("hotkey", Bot.poll_hotkey, focused)
+    bot_call("remote", Bot.poll_remote, core.get_update_time())
     bot_call("tick", Bot.tick, now)
     Share.set("alive_at", now)
     Share.set("combat_on", combat_key.on)
@@ -2322,6 +2431,13 @@ local function draw_rotation_picker()
             dirty = true
         end
     end, { detail = "Switches to this rotation while the current target matches, e.g. bosses. The first matching rotation in the list wins" })
+    kit.field("Weapon set", function()
+        local c, v = kit.segmented("rot_set" .. cur.uid, { "Keep", "I", "II" }, (tonumber(cur.set) or 0) + 1)
+        if c then
+            cur.set = v - 1
+            dirty = true
+        end
+    end, { detail = "Swaps to this weapon set while this rotation is used against a target" })
     kit.separator()
     return cur
 end
@@ -2466,19 +2582,24 @@ end
 
 local tab = 1
 local page = 1
-local settings_shown = nil
+local settings_shown = false
 
-local function show_settings(v)
-    if settings_shown == v then return end
-    settings_shown = v
-    for _, el in pairs(s) do pcall(el.set_visible, el, v) end
+local SETTING_GROUP = { grace = "flasks", life_on = "flasks", life_pct = "flasks", use_es = "flasks", mana_on = "flasks", mana_pct = "flasks", life_spam = "flasks", mana_spam = "flasks", spam_when = "flasks", spam_range = "flasks", spam_ms = "flasks", check_buff = "flasks", flask_key = "flasks", flask_mode = "flasks", orb_key = "orb", orb_roll = "orb", orb_roll_to = "orb", orb_stop = "orb" }
+
+local function show_settings(group)
+    if settings_shown == group then return end
+    settings_shown = group
+    for k, el in pairs(s) do
+        local g = SETTING_GROUP[k] or "settings"
+        pcall(el.set_visible, el, group ~= nil and g == group)
+    end
 end
 
 function on_workspace()
     local pch, pi = kit.segmented("copilot_page", { "Combat", "Map Bot" }, page)
     if pch then page = pi end
     kit.space(6)
-    show_settings(page == 1 and tab == 4)
+    show_settings(page == 1 and (tab == 4 and "flasks" or tab == 5 and "orb" or tab == 6 and "settings") or nil)
     if page == 2 then
         bot_call("page", BotUI.workspace)
         return
@@ -2497,11 +2618,16 @@ function on_workspace()
     if cast.blocked then
         kit.callout("warning", "Direct casting is refused right now: " .. tostring(cast.blocked) .. ". Skills and steps with a fallback key are pressed instead.", { title = "Direct casting blocked" })
     end
-    local _, t = kit.tabs("tabs", { "Rotation", "Combos", "Handlers", "Settings" }, tab)
+    local _, t = kit.tabs("tabs", { "Rotation", "Combos", "Handlers", "Flasks", "Orbwalker", "Settings" }, tab)
     tab = t
-    show_settings(tab == 4)
-    if tab == 4 then
-        kit.text("General, Hotkeys, Targeting, Flasks and Overlay settings are below.", { muted = true })
+    show_settings(tab == 4 and "flasks" or tab == 5 and "orb" or tab == 6 and "settings" or nil)
+    if tab >= 4 then
+        local hint = {
+            [4] = "Flask key, flask mode, thresholds and flask spam are below.",
+            [5] = "Hold the Orbwalker key to walk to the cursor; your rotation keeps casting when the combat key is on.",
+            [6] = "General, Hotkeys, Targeting and Overlay settings are below.",
+        }
+        kit.text(hint[tab], { muted = true })
         if dirty then save() end
         return
     end
@@ -2524,4 +2650,7 @@ end
 
 function on_unload(reason)
     pcall(BuffBook.flush)
+    if reason == "reload" and Bot.running then
+        pcall(core.storage.set, "bot_resume", { at = os.time(), stop_after = Bot.stop_after_map == true })
+    end
 end

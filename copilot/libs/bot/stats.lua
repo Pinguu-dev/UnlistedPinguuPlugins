@@ -25,6 +25,7 @@ end
 
 function Stats.add_map(m)
     local seconds = math.floor((core.get_update_time() - m.started) / 1000)
+    if seconds < 30 then return end
     local row = {
         name = tostring(m.name), seconds = seconds, kills = m.kills, rares = m.rare_kills, loot = m.loot,
         value = math.floor((m.value or 0) * 100) / 100, deaths = m.deaths, reason = m.exit_reason, at = os.time(),
@@ -80,10 +81,15 @@ function Stats.next_break_in(now)
 end
 
 function Stats.per_hour()
-    local t = data.total
-    if t.seconds <= 0 then return 0, 0 end
-    local h = t.seconds / 3600
-    return t.maps / h, t.value / h
+    local maps, seconds, value = 0, 0, 0
+    for _, r in ipairs(data.maps) do
+        if (r.seconds or 0) >= 30 then
+            maps, seconds, value = maps + 1, seconds + r.seconds, value + (r.value or 0)
+        end
+    end
+    if seconds <= 0 then return 0, 0 end
+    local h = seconds / 3600
+    return maps / h, value / h
 end
 
 return Stats

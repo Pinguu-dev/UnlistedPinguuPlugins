@@ -1,27 +1,43 @@
 local Pickup = require("bot.pickup")
 
+local SKIP_AREAS = { IncursionTemple = true, IncursionTemplePresent = true }
+
+local function checkpoint_state(e)
+    local ok, states = pcall(e.get_state_machine, e)
+    if ok and type(states) == "table" then return tonumber(states.checkpoint_state) end
+    return nil
+end
+
 return Pickup.module({
     remember = false,
     id = "checkpoints",
     name = "Checkpoints",
     icon = "flag",
     default_on = false,
-    text = "Activates checkpoints close to the way, so a death costs less walking.",
+    text = "Activates checkpoints in the map.",
     priority = "checkpoints", priority_label = "Checkpoint Activating", priority_default = 0.5,
-    defaults = { enabled = false, radius = 25 },
+    defaults = { enabled = false, radius = 0 },
     scan = function(ctx, mc)
         local out = {}
-        for _, e in ipairs(core.object_manager.get_entities({ has_type = "checkpoint", max_distance = mc.radius }) or {}) do
-            local it = e:get_interaction()
-            if e:is_targetable() ~= false and (not it or it.enabled ~= false) then
-                out[#out + 1] = Pickup.entity_row(e, "Checkpoint", 60)
+        local okA, aid = pcall(function() return ctx.area and ctx.area:get_id() end)
+        if okA and aid and SKIP_AREAS[aid] then return out end
+        local radius = tonumber(mc.radius) or 0
+        local filter = { has_type = "checkpoint" }
+        if radius > 0 then filter.max_distance = radius end
+        for _, e in ipairs(core.object_manager.get_entities(filter) or {}) do
+            if checkpoint_state(e) == 0 then
+                local row = Pickup.entity_row(e, "Checkpoint", 100)
+                if row then out[#out + 1] = row end
             end
         end
         return out
     end,
-    finish_after_send = true,
-    max_sends = 1,
+    finished = function(e)
+        local s = checkpoint_state(e)
+        return s ~= nil and s ~= 0
+    end,
+    max_sends = 6,
     settings = function(mc, W)
-        W.number(mc, "radius", "Only within", { min = 5, max = 100, unit = "cells" })
+        W.number(mc, "radius", "Only within", { min = 0, max = 400, unit = "cells", detail = "0 = every checkpoint the game has loaded" })
     end,
 })

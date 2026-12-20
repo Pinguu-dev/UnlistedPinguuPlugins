@@ -9,7 +9,7 @@ local M = {
     icon = "archive",
     scope = "town",
     order = 1,
-    text = "Identifies items, then puts everything into the stash: by your rules into the named tabs, currency into the currency tabs, the rest into the dump tabs.",
+    text = "Identifies items, then puts everything into the stash: into the tabs of every matching rule, currency into the currency tabs, then the dump tabs.",
     defaults = {
         enabled = true,
         identify = true,
@@ -29,8 +29,23 @@ local M = {
 }
 
 local KEEP_CLASSES = { Map = "keep_waystones", TowerAugmentation = "keep_tablets" }
+local MAX_TRIES = 5
+local REQUEST_GAP_MS = 500
+local TAB_LOAD_TIMEOUT_MS = 10000
+local WISDOM = "Scroll of Wisdom"
+local WISDOM_ID = "Metadata/Items/Currency/CurrencyIdentification"
+local VAAL = "Vaal Orb"
+local VAAL_ID = "Metadata/Items/Currency/CurrencyCorrupt"
+local IDENTIFY_NPC_BLACKLIST = { "BalbalaNPC" }
 
-local st = { tabs = nil, last = nil }
+local function fresh(tabs)
+    return {
+        tabs = tabs, ignored = {}, tries = {}, last_req = {}, same = {}, tab_fail = {}, any_tries = {},
+        tab_wait = {}, bad_tab = {}, id_failed = {}, id_tries = {}, read_done = {}, restock_fail = {},
+    }
+end
+
+local st = fresh(nil)
 
 local function list_of(text)
     local out = {}
@@ -42,6 +57,14 @@ local function list_of(text)
 end
 M.list_of = list_of
 
+local function item_key(row)
+    return tostring(row.item_id or (tostring(row.x) .. "_" .. tostring(row.y)))
+end
+
+local function base_of(row)
+    return Items.base_name(row) or row.name
+end
+
 local function keep_names(mc)
     local out = {}
     for _, n in ipairs(list_of(mc.keep_text)) do out[tostring(n)] = true end
@@ -49,7 +72,47 @@ local function keep_names(mc)
 end
 
 local function ignored(mc, row)
-    return mc.ignored["c" .. tostring(row.x) .. "_" .. tostring(row.y)] == true
+    local map = mc.ignored or {}
+    local x0, y0 = tonumber(row.x) or 0, tonumber(row.y) or 0
+    for x = x0, x0 + (row.w or 1) - 1 do
+        for y = y0, y0 + (row.h or 1) - 1 do
+            if map["c" .. tostring(x) .. "_" .. tostring(y)] == true then return true end
+        end
+    end
+    if row.class == "QuestItem" then return true end
+    if tostring(row.id or ""):find("SkillGemUncutQuest", 1, true) then return true end
+    return false
+end
+
+local function keep_omen(row)
+    local ok, Omens = pcall(require, "bot.modules.omens")
+    if not ok or type(Omens) ~= "table" or not Omens.keep then return false end
+    local okK, keep = pcall(Omens.keep, row)
+    return okK and keep == true
+end
+
+local function essence_cfg()
+    local ok, Store = pcall(require, "bot.store")
+    if not ok or type(Store) ~= "table" or not Store.module then return nil end
+    local okM, mc = pcall(Store.module, "essence")
+    if okM and type(mc) == "table" and mc.enabled ~= false then return mc end
+    return nil
+end
+
+local function is_vaal(row)
+    return row.id == VAAL_ID or base_of(row) == VAAL
+end
+
+local function keep_vaal(row)
+    if not is_vaal(row) then return false end
+    local ec = essence_cfg()
+    return ec ~= nil and ec.corrupt == true
+end
+
+local function vaal_restock_target()
+    local ec = essence_cfg()
+    if not ec or ec.corrupt ~= true then return 0 end
+    return math.max(0, math.floor(tonumber(ec.keep) or 0))
 end
 
 function M.to_stash(mc)
@@ -58,11 +121,11 @@ function M.to_stash(mc)
     local counts = {}
     local out = {}
     for _, row in ipairs(rows) do
-        local base = Items.base_name(row) or row.name
+        local base = base_of(row)
         local cls = row.class
         local limit_key = KEEP_CLASSES[cls]
-        local skip = ignored(mc, row) or keep[tostring(base)] or keep[tostring(row.name)]
-            or row.locked_in_place == true or row.class == "QuestItem"
+        local skip = st.ignored[item_key(row)] or ignored(mc, row) or keep[tostring(base)] or keep[tostring(row.name)]
+            or row.locked_in_place == true or keep_omen(row) or keep_vaal(row)
         if not skip and limit_key then
             counts[cls] = (counts[cls] or 0) + 1
             if counts[cls] <= (mc[limit_key] or 0) then skip = true end
@@ -72,39 +135,518 @@ function M.to_stash(mc)
     return out
 end
 
-local function targets(mc, row)
-    local item = Items.normalize(row, false)
-    local rule = Rules.first(mc.rules, item)
-    if rule and rule.tabs then return list_of(rule.tabs) end
-    if row.class == "StackableCurrency" and mc.currency_tabs ~= "" then return list_of(mc.currency_tabs) end
-    return list_of(mc.dump_tabs)
+local function stash_tabs()
+    local ok, tabs = pcall(core.stash.get_tabs)
+    if not ok or type(tabs) ~= "table" then return nil end
+    return tabs
 end
 
-function M.identify_one(mc)
-    if not mc.identify then return false end
-    local scroll = Items.find("Scroll of Wisdom")
-    if not scroll then return false end
-    st.id_failed = st.id_failed or {}
-    for _, row in ipairs(Items.main()) do
-        local k = tostring(row.item_id or (row.x .. "_" .. row.y))
-        if row.identified == false and not st.id_failed[k] and (row.rarity == "magic" or row.rarity == "rare" or row.rarity == "unique") and row.class ~= "Map" then
-            st.id_tries = st.id_tries or {}
-            st.id_tries[k] = (st.id_tries[k] or 0) + 1
-            if st.id_tries[k] > 4 then
-                st.id_failed[k] = true
-            else
-                local r = core.inventory.apply("main", scroll, "main", row, { queued = true })
-                if not r then st.id_failed[k] = true end
-                return true
+local function usable(t)
+    return not t.is_folder and t.record ~= nil and t.supported ~= false and t.name ~= nil and t.name ~= ""
+end
+
+local function find_tabs(all, name)
+    local out = {}
+    local want = tostring(name):lower()
+    for _, t in ipairs(all or {}) do
+        if usable(t) and not t.remove_only and tostring(t.name):lower() == want then out[#out + 1] = t end
+    end
+    if #out == 0 and type(name) == "number" then
+        for _, t in ipairs(all or {}) do
+            if usable(t) and not t.remove_only and t.index == name then out[#out + 1] = t end
+        end
+    end
+    return out
+end
+M.find_tabs = find_tabs
+M.stash_tabs = stash_tabs
+
+local function tab_state(t)
+    local ok, s = pcall(core.stash.get_tab_state, { record = t.record })
+    if ok and type(s) == "table" then return s end
+    return nil
+end
+
+local function tab_ready(ctx, t, show)
+    if st.bad_tab[t.record] then return nil, "stash tab " .. tostring(t.name) .. " does not load" end
+    local s = tab_state(t)
+    if s and s.loaded and (not show or s.shown) then
+        st.tab_wait[t.record] = nil
+        return true
+    end
+    local since = st.tab_wait[t.record]
+    if not since then
+        since = ctx.now
+        st.tab_wait[t.record] = since
+    end
+    if ctx.now - since > TAB_LOAD_TIMEOUT_MS then
+        st.bad_tab[t.record] = true
+        st.tab_wait[t.record] = nil
+        ctx.event("stash tab " .. tostring(t.name) .. " did not load in " .. (TAB_LOAD_TIMEOUT_MS / 1000) .. " s")
+        return nil, "stash tab " .. tostring(t.name) .. " does not load"
+    end
+    if ctx.act.every("stash_tab_" .. tostring(t.record), 400, ctx.now) then
+        if show then
+            local okS, r, why = pcall(core.stash.show_tab, { record = t.record })
+            if okS and not r then ctx.log_once("show_tab " .. tostring(t.record), "Bot: show_tab " .. tostring(t.name) .. " refused: " .. tostring(why)) end
+        else
+            local okL, r, why = pcall(core.stash.load_tab, { record = t.record })
+            if okL and not r and why ~= "pending" and why ~= "already_loaded" then
+                pcall(core.stash.show_tab, { record = t.record })
             end
         end
+    end
+    return false, (show and "showing" or "loading") .. " stash tab " .. tostring(t.name)
+end
+M.tab_ready = tab_ready
+
+local function stack_room(row, t)
+    local ok, items = pcall(core.stash.get_items, { record = t.record })
+    if not ok or type(items) ~= "table" then return false end
+    for _, it in ipairs(items) do
+        if it.id == row.id and it.stack and it.max_stack and it.stack < it.max_stack then return true end
     end
     return false
 end
 
+local function fits(row, t)
+    local ok, cell, why = pcall(core.inventory.find_space, row.w or 1, row.h or 1, { stash_tab = t.record })
+    if not ok then return true end
+    if cell then return true end
+    if why == nil then return row.stack ~= nil and stack_room(row, t) end
+    return why ~= "not_loaded" and why ~= "loading"
+end
+
+local function rule_tab_names(mc, row)
+    local item = Items.normalize(row, false)
+    local names = {}
+    for _, rule in ipairs(mc.rules or {}) do
+        if rule.tabs and Rules.matches(rule, item) then
+            for _, n in ipairs(list_of(rule.tabs)) do names[#names + 1] = n end
+        end
+    end
+    if row.class == "StackableCurrency" and (mc.currency_tabs or "") ~= "" then
+        for _, n in ipairs(list_of(mc.currency_tabs)) do names[#names + 1] = n end
+    end
+    for _, n in ipairs(list_of(mc.dump_tabs)) do names[#names + 1] = n end
+    return names
+end
+
+local function targets(mc, row, all)
+    local out, seen = {}, {}
+    for _, name in ipairs(rule_tab_names(mc, row)) do
+        local found = find_tabs(all, name)
+        if #found == 0 then
+            st.missing = st.missing or {}
+            if not st.missing[tostring(name)] then
+                st.missing[tostring(name)] = true
+                core.log_warning("Bot: stash tab not found: " .. tostring(name))
+            end
+        end
+        for _, t in ipairs(found) do
+            if not seen[t.record] then
+                seen[t.record] = true
+                out[#out + 1] = t
+            end
+        end
+    end
+    return out
+end
+
+local function count_main(match)
+    local n = 0
+    for _, row in ipairs(Items.main()) do
+        if match(row) then n = n + (row.stack or 1) end
+    end
+    return n
+end
+
+local function find_main(match)
+    for _, row in ipairs(Items.main()) do
+        if match(row) then return row end
+    end
+    return nil
+end
+
+local function is_wisdom(row)
+    return row.id == WISDOM_ID or base_of(row) == WISDOM
+end
+
+local function find_loaded(match, prefer)
+    local ok, rows = pcall(core.stash.get_loaded_items, { light = true })
+    if not ok or type(rows) ~= "table" then return nil end
+    local best = nil
+    for _, row in ipairs(rows) do
+        if row.record ~= nil and match(row) then
+            if prefer and prefer[tostring(row.tab_name or "")] then return row end
+            best = best or row
+        end
+    end
+    return best
+end
+
+local function load_from(ctx, list, filter)
+    for _, t in ipairs(list or {}) do
+        if (not filter or usable(t)) and not st.bad_tab[t.record] and not st.read_done[t.record] then
+            local s = tab_state(t)
+            if s and s.loaded then
+                st.read_done[t.record] = true
+            else
+                local ready, why = tab_ready(ctx, t, false)
+                if ready then
+                    st.read_done[t.record] = true
+                elseif ready == false then
+                    return why
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function load_next_tab(ctx, all, first)
+    return load_from(ctx, first, false) or load_from(ctx, all, true)
+end
+
+local function preferred(mc)
+    local set = {}
+    for _, n in ipairs(list_of(mc.currency_tabs)) do set[tostring(n)] = true end
+    return set
+end
+
+local function preferred_tabs(mc, all)
+    local out = {}
+    for _, n in ipairs(list_of(mc.currency_tabs)) do
+        for _, t in ipairs(find_tabs(all, n)) do out[#out + 1] = t end
+    end
+    return out
+end
+
+local function withdraw_row(ctx, row, label)
+    local t = { record = row.record, name = row.tab_name or tostring(row.record) }
+    local ready, why = tab_ready(ctx, t, true)
+    if ready == nil then return nil, why end
+    if not ready then return "running", why end
+    if ctx.act.every("stash_withdraw_" .. label, REQUEST_GAP_MS, ctx.now) then
+        local r, w = core.stash.withdraw(row, { tab = { record = row.record } })
+        if not r then
+            ctx.log_once("withdraw " .. label, "Bot: withdraw of " .. tostring(row.name) .. " refused: " .. tostring(w))
+            return nil, tostring(w)
+        end
+        return "sent", "taking " .. tostring(row.name) .. " from " .. tostring(t.name)
+    end
+    return "running", "taking " .. tostring(row.name) .. " from " .. tostring(t.name)
+end
+
+local function restock(ctx, mc, match, want, label)
+    local have = count_main(match)
+    if have >= want then
+        st.restock_wait = nil
+        return nil
+    end
+    local w = st.restock_wait
+    if w and w.label == label and w.have == have and ctx.now - w.at < 1500 then
+        return "running", "taking " .. label .. " from the stash"
+    end
+    local all = stash_tabs()
+    if not all then return "running", "reading the stash tabs" end
+    local row = find_loaded(match, preferred(mc))
+    if row then
+        local r, note = withdraw_row(ctx, row, label)
+        if r == "sent" then
+            st.restock_wait = { label = label, have = have, at = ctx.now }
+            return "running", note
+        end
+        if r == nil then
+            st.restock_fail[label] = (st.restock_fail[label] or 0) + 1
+            if st.restock_fail[label] > 3 then return nil, note end
+            return "running", note
+        end
+        return r, note
+    end
+    local why = load_next_tab(ctx, all, preferred_tabs(mc, all))
+    if why then return "running", why end
+    return nil, "no " .. label .. " in the stash"
+end
+
+local function identifiable(row)
+    return row.identified == false and not st.id_failed[item_key(row)] and (row.rarity == "magic" or row.rarity == "rare" or row.rarity == "unique")
+end
+
+function M.unidentified()
+    local out = {}
+    for _, row in ipairs(Items.main()) do
+        if identifiable(row) then out[#out + 1] = row end
+    end
+    return out
+end
+
+local function blacklisted_npc(e)
+    local path = tostring(e:get_path() or "")
+    for _, p in ipairs(IDENTIFY_NPC_BLACKLIST) do
+        if path:find(p, 1, true) then return true end
+    end
+    return false
+end
+
+local function find_identify_npc(ctx)
+    local scan = st.id_npc_scan
+    if scan and ctx.now - scan.at < 2000 then
+        if not scan.id then return nil end
+        local e = core.object_manager.get_entity(scan.id)
+        if e and e:is_valid() then return e end
+    end
+    st.id_npc_scan = { at = ctx.now }
+    for _, e in ipairs(core.object_manager.get_entities({ kind = "npc", max_distance = 400 }) or {}) do
+        if e:is_targetable() == true and not blacklisted_npc(e) then
+            local talks, busy = ctx.act.talks(e)
+            if busy then
+                st.id_npc_scan = nil
+                return nil
+            end
+            for _, t in ipairs(talks or {}) do
+                if t.category == "IdentifyItems" and t.enabled ~= false then
+                    st.id_npc_scan.id = e:get_id()
+                    return e
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function identify_with_npc(ctx, count)
+    if st.id_npc_failed then return nil end
+    local npc = find_identify_npc(ctx)
+    if not npc then return nil end
+    local name = tostring(npc:get_name() or "the NPC")
+    if core.game_ui.is_open("npc_dialog") == true then
+        local d = core.npc.get_dialog()
+        for _, c in ipairs((d and d.choices) or {}) do
+            if c.kind == "IdentifyItems" then
+                if c.enabled == false then
+                    st.id_npc_failed = true
+                    return nil
+                end
+                if st.id_npc_before and count < st.id_npc_before then
+                    st.id_npc_before = count
+                    st.id_npc_picks = 0
+                    return "running", "identifying at " .. name
+                end
+                if ctx.act.every("stash_id_npc_pick", 1000, ctx.now) then
+                    st.id_npc_picks = (st.id_npc_picks or 0) + 1
+                    if st.id_npc_picks > 3 then
+                        st.id_npc_failed = true
+                        ctx.event("identifying at " .. name .. " did nothing, using Scrolls of Wisdom")
+                        return nil
+                    end
+                    st.id_npc_before = count
+                    st.id_npc_used = true
+                    local r, why = core.npc.pick("IdentifyItems")
+                    if not r then ctx.log_once("id npc pick", "Bot: identify line refused: " .. tostring(why)) end
+                end
+                return "running", "identifying at " .. name
+            end
+        end
+    end
+    local res, why = ctx.act.interact(ctx, npc, "identify_npc", { retry_ms = 1500 })
+    if res == "fail" then
+        st.id_npc_failed = true
+        ctx.log_once("id npc", "Bot: cannot reach the identify NPC: " .. tostring(why))
+        return nil
+    end
+    if res == "sent" then
+        st.id_npc_sends = (st.id_npc_sends or 0) + 1
+        if st.id_npc_sends > 8 then
+            st.id_npc_failed = true
+            return nil
+        end
+    end
+    return "running", "talking to " .. name .. " to identify"
+end
+
+local function next_unidentified()
+    for _, row in ipairs(Items.main()) do
+        if identifiable(row) then return row, item_key(row) end
+    end
+    return nil
+end
+
+local function still_unidentified(key)
+    for _, row in ipairs(Items.main()) do
+        if item_key(row) == key then return row.identified == false end
+    end
+    return false
+end
+
+local function apply_scroll(ctx, src_inv, scroll)
+    local row, k = next_unidentified()
+    if not row then return nil end
+    st.id_tries[k] = (st.id_tries[k] or 0) + 1
+    if st.id_tries[k] > 4 then
+        st.id_failed[k] = true
+        return "running", "skipping " .. tostring(row.name)
+    end
+    local source = scroll
+    if type(src_inv) == "table" then source = scroll.item_id or scroll end
+    local r, why = core.inventory.apply(src_inv, source, "main", row, { queued = true })
+    if not r then
+        if type(src_inv) == "table" then
+            st.id_tries[k] = st.id_tries[k] - 1
+            st.wis_withdraw = true
+            ctx.log_once("wis apply", "Bot: Scroll of Wisdom from the stash refused (" .. tostring(why) .. "), taking scrolls out instead")
+            return "running", "taking Scrolls of Wisdom"
+        end
+        st.id_failed[k] = true
+        ctx.log_once("id apply " .. tostring(why), "Bot: identify refused: " .. tostring(why))
+        return "running", "identify refused: " .. tostring(why)
+    end
+    st.id_pending = { ticket = r.ticket, key = k, at = ctx.now, stash = type(src_inv) == "table" }
+    return "running", "identifying"
+end
+
+local function identify_with_scrolls(ctx, mc)
+    local p = st.id_pending
+    if p then
+        if p.ticket and not p.done then
+            local r, why = core.inventory.poll_message(p.ticket)
+            if r == nil and why == "pending" then return "running", "identifying" end
+            p.done = true
+            if r == nil then
+                if p.stash then
+                    st.wis_withdraw = true
+                    st.id_tries[p.key] = math.max(0, (st.id_tries[p.key] or 1) - 1)
+                else
+                    st.id_failed[p.key] = true
+                end
+                ctx.log_once("id poll " .. tostring(why), "Bot: identify failed: " .. tostring(why))
+                st.id_pending = nil
+            end
+        end
+        if st.id_pending and still_unidentified(p.key) and ctx.now - p.at < 1500 then
+            return "running", "identifying"
+        end
+        st.id_pending = nil
+    end
+    local scroll = find_main(is_wisdom)
+    if scroll then return apply_scroll(ctx, "main", scroll) end
+    local open, note = ctx.act.open_stash(ctx)
+    if not open then return "running", note end
+    if st.wis_withdraw then
+        local r, n = restock(ctx, mc, is_wisdom, 1, "Scrolls of Wisdom")
+        if r then return r, n end
+        return nil, n
+    end
+    local row = find_loaded(is_wisdom, preferred(mc))
+    if row then return apply_scroll(ctx, { stash_tab = row.record }, row) end
+    local all = stash_tabs()
+    if not all then return "running", "reading the stash tabs" end
+    local why = load_next_tab(ctx, all, preferred_tabs(mc, all))
+    if why then return "running", "looking for Scrolls of Wisdom: " .. why end
+    return nil, "no Scroll of Wisdom in the stash"
+end
+
+function M.ensure_identified(ctx)
+    local mc = ctx.mcfg(M.id)
+    local list = M.unidentified()
+    if #list == 0 then
+        st.id_pending = nil
+        st.wis_withdraw = nil
+        if st.id_npc_used then
+            st.id_npc_used = nil
+            core.game_ui.close_panels()
+        end
+        return nil
+    end
+    local r, note = identify_with_npc(ctx, #list)
+    if r then return r, note end
+    r, note = identify_with_scrolls(ctx, mc)
+    if r then
+        if note == "identifying" then note = "identifying " .. #list .. " item" .. (#list == 1 and "" or "s") end
+        return r, note
+    end
+    ctx.log_once("no wisdom", "Bot: " .. tostring(note or "cannot identify") .. ", " .. #list .. " items stay unidentified")
+    for _, row in ipairs(list) do st.id_failed[item_key(row)] = true end
+    return nil
+end
+
+function M.identify_one(mc)
+    local scroll = find_main(is_wisdom)
+    if not scroll then return false end
+    local row, k = next_unidentified()
+    if not row then return false end
+    st.id_tries[k] = (st.id_tries[k] or 0) + 1
+    if st.id_tries[k] > 4 then
+        st.id_failed[k] = true
+        return false
+    end
+    local r = core.inventory.apply("main", scroll, "main", row, { queued = true })
+    if not r then st.id_failed[k] = true end
+    return true
+end
+
+local function stash_item(ctx, mc, row, all)
+    local k = item_key(row)
+    local last = st.last_req[k]
+    if last and ctx.now - last < REQUEST_GAP_MS then return "busy", "waiting for the stash" end
+    local tabs = targets(mc, row, all)
+    st.tab_fail[k] = st.tab_fail[k] or {}
+    local fails = st.tab_fail[k]
+    for _, t in ipairs(tabs) do
+        if not st.bad_tab[t.record] and not fails[t.record] then
+            local same = st.same[k]
+            if same and same.record == t.record and same.n >= 2 then
+                fails[t.record] = true
+            else
+                local s = tab_state(t)
+                if not s or not s.loaded then
+                    local ready, why = tab_ready(ctx, t, true)
+                    if ready ~= nil then return "wait", why end
+                elseif fits(row, t) then
+                    local ready, why = tab_ready(ctx, t, true)
+                    if ready == false then return "wait", why end
+                    if ready then
+                        local r, w = core.stash.deposit(row, { tab = { record = t.record } })
+                        if r then
+                            st.last_req[k] = ctx.now
+                            st.tries[k] = (st.tries[k] or 0) + 1
+                            if same and same.record == t.record then same.n = same.n + 1 else st.same[k] = { record = t.record, n = 1 } end
+                            if st.tries[k] >= MAX_TRIES then st.ignored[k] = true end
+                            return "sent", "stashing " .. tostring(row.unique_name or row.name) .. " in " .. tostring(t.name)
+                        end
+                        if w == "cursor_not_empty" then return "wait", "the cursor holds an item" end
+                        ctx.log_once("deposit " .. tostring(w), "Bot: deposit into " .. tostring(t.name) .. " refused: " .. tostring(w))
+                        fails[t.record] = true
+                    end
+                end
+            end
+        end
+    end
+    if mc.any_tab and (st.any_tries[k] or 0) < 3 then
+        st.any_tries[k] = (st.any_tries[k] or 0) + 1
+        local r, w = core.stash.deposit(row, { any_tab = true })
+        if r then
+            st.last_req[k] = ctx.now
+            return "sent", "stashing " .. tostring(row.unique_name or row.name) .. " into any tab"
+        end
+        ctx.log_once("deposit any " .. tostring(w), "Bot: deposit into any tab refused: " .. tostring(w))
+    end
+    st.ignored[k] = true
+    local names = {}
+    for _, t in ipairs(tabs) do names[#names + 1] = tostring(t.name) end
+    if #tabs == 0 then
+        ctx.event("no stash tab for " .. tostring(row.name) .. ", it stays in the inventory")
+    else
+        ctx.event("could not stash " .. tostring(row.name) .. ", tried tabs: " .. table.concat(names, ", "))
+    end
+    return "skip"
+end
+
 function M.need(ctx)
     local mc = ctx.mcfg(M.id)
-    return #M.to_stash(mc) > 0
+    if #M.to_stash(mc) > 0 then return true end
+    local want = vaal_restock_target()
+    return want > 0 and not st.vaal_done and count_main(is_vaal) < want
 end
 
 function M.tab_names()
@@ -113,53 +655,38 @@ end
 
 function M.run(ctx)
     local mc = ctx.mcfg(M.id)
-    if ctx.act.every("stash_identify", 300, ctx.now) and M.identify_one(mc) then return "running", "identifying" end
+    if mc.identify ~= false then
+        local idr, idn = M.ensure_identified(ctx)
+        if idr then return idr, idn end
+    end
     local open, note = ctx.act.open_stash(ctx)
     if not open then return "running", note end
+    local all = stash_tabs()
+    if not all then return "running", "reading the stash tabs" end
     if not st.tabs then
-        local tabs = core.stash.get_tabs()
-        if tabs then
-            st.tabs = {}
-            for _, t in ipairs(tabs) do st.tabs[#st.tabs + 1] = t.name end
-        end
+        st.tabs = {}
+        for _, t in ipairs(all) do st.tabs[#st.tabs + 1] = t.name end
     end
-    st.skip = st.skip or {}
-    local row, key = nil, nil
-    for _, r in ipairs(M.to_stash(mc)) do
-        local k = tostring(r.item_id or (r.x .. "_" .. r.y))
-        if not st.skip[k] then
-            row, key = r, k
-            break
-        end
+    local busy = false
+    for _, row in ipairs(M.to_stash(mc)) do
+        local res, n = stash_item(ctx, mc, row, all)
+        if res == "sent" or res == "wait" then return "running", n end
+        if res == "busy" then busy = true end
     end
-    if not row then
-        ctx.act.close_panels(ctx.now)
-        return "done"
+    if busy then return "running", "waiting for the stash" end
+    local want = vaal_restock_target()
+    if want > 0 and not st.vaal_done then
+        local r, n = restock(ctx, mc, is_vaal, want, "Vaal Orbs")
+        if r then return r, n end
+        st.vaal_done = true
+        if n then ctx.log_once("vaal restock", "Bot: Vaal Orb restock: " .. tostring(n)) end
     end
-    if not ctx.act.every("stash_deposit", 220, ctx.now) then return "running", "stashing" end
-    st.tries = st.tries or {}
-    st.tries[key] = (st.tries[key] or 0) + 1
-    local tabs = targets(mc, row)
-    local tab = tabs[((st.tries[key] - 1) % math.max(1, #tabs)) + 1]
-    local r, why
-    if tab ~= nil and st.tries[key] <= #tabs * 2 then
-        r, why = core.stash.deposit(row, { tab = tab })
-        if not r and (why == "tab_not_open" or why == "no_open_tab") then
-            core.stash.select_tab(tab)
-            return "running", "opening tab " .. tostring(tab)
-        end
-    elseif mc.any_tab and st.tries[key] <= #tabs * 2 + 3 then
-        r, why = core.stash.deposit(row, { any_tab = true })
-    else
-        st.skip[key] = true
-        ctx.event("could not stash " .. tostring(row.name) .. ": " .. tostring(why))
-        return "running", "skipping " .. tostring(row.name)
-    end
-    return "running", "stashing " .. tostring(row.unique_name or row.name)
+    ctx.act.close_panels(ctx.now)
+    return "done"
 end
 
 function M.on_area()
-    st = { tabs = st.tabs }
+    st = fresh(st.tabs)
 end
 
 return M

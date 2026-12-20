@@ -1,6 +1,7 @@
 local Tasks = {}
 
 local SWITCH_MARGIN = 1.3
+local costs = { at = -math.huge, pos = nil, map = {} }
 local FAILS_TO_BLACKLIST = 2
 
 Tasks.current = nil
@@ -12,6 +13,7 @@ Tasks.no_way = {}
 Tasks.note = nil
 
 function Tasks.reset()
+    costs = { at = -math.huge, pos = nil, map = {} }
     Tasks.current = nil
     Tasks.proposals = {}
     Tasks.done = {}
@@ -22,7 +24,66 @@ function Tasks.reset()
 end
 
 function Tasks.score(base, priority, distance)
-    return base * (priority or 1) / (1 + (distance or 0) / 40)
+    return base * (priority or 1)
+end
+
+local COST_REFRESH_MS = 1000
+local COST_BATCH = 32
+local function straight(a, b)
+    local dx, dy = a.x - b.x, a.y - b.y
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+function Tasks.reset_costs()
+    costs = { at = -math.huge, pos = nil, map = {} }
+end
+
+local function apply_distance(list, ctx)
+    local with = {}
+    for _, t in ipairs(list) do
+        if t.cell and t.cell.x and t.cell.y then
+            t.straight = straight(ctx.pos, t.cell)
+            with[#with + 1] = t
+        end
+    end
+    if #with == 0 then return end
+    local moved = not costs.pos or straight(costs.pos, ctx.pos) > 8
+    if ctx.now - costs.at > COST_REFRESH_MS or moved then
+        table.sort(with, function(a, b) return a.straight < b.straight end)
+        local cells, keys = {}, {}
+        for i = 1, math.min(COST_BATCH, #with) do
+            cells[i] = { x = math.floor(with[i].cell.x + 0.5), y = math.floor(with[i].cell.y + 0.5) }
+            keys[i] = with[i].key
+        end
+        local ok, rows = pcall(core.nav.get_path_costs, cells, { links = false, max_cost = 3000, max_expanded = 200000 })
+        if ok and type(rows) == "table" then
+            costs.map = {}
+            for i, r in ipairs(rows) do
+                if r.cost then
+                    costs.map[keys[i]] = r.cost
+                elseif r.reason == "no_path" or r.reason == "goal_not_walkable" then
+                    costs.map[keys[i]] = false
+                end
+            end
+            costs.at, costs.pos = ctx.now, { x = ctx.pos.x, y = ctx.pos.y }
+        end
+    end
+    for _, t in ipairs(with) do
+        local c = costs.map[t.key]
+        local d
+        if c == false then
+            d = t.straight * 3 + 50
+            t.unreachable = true
+        elseif c then
+            d = c
+        else
+            d = t.straight * 1.3
+        end
+        t.path = d
+        local f = (30 / (d + 10)) ^ 1.5
+        if t.entity_id and t.kind ~= "fight" and t.kind ~= "hunt" and t.kind ~= "loot" and d <= 8 then f = f * 20 end
+        t.score = (t.score or 0) * f
+    end
 end
 
 function Tasks.is_done(key)
@@ -53,6 +114,7 @@ function Tasks.collect(modules, ctx)
             end
         end
     end
+    pcall(apply_distance, list, ctx)
     table.sort(list, function(a, b) return a.score > b.score end)
     Tasks.proposals = list
     return list

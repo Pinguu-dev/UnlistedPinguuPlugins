@@ -10,29 +10,29 @@ return Pickup.module({
     defaults = { enabled = true, radius = 30 },
     scan = function(ctx, mc)
         local out = {}
+        local area = core.object_manager.get_current_area()
+        local aid = area and area:get_id() or ""
+        if aid == "IncursionTemple" or aid == "IncursionTemplePresent" then return out end
         local radius = ctx.bot.door_search and math.max(mc.radius, 120) or math.max(mc.radius, 60)
-        for _, e in ipairs(core.object_manager.get_entities({ max_distance = radius }) or {}) do
+        for _, e in ipairs(core.object_manager.get_entities({ max_distance = radius, has_type = "triggerable_blockage" }) or {}) do
             local kind = e:get_kind()
-            if kind ~= "monster" and kind ~= "item" and kind ~= "player" and kind ~= "npc" and kind ~= "chest" and e:is_targetable() ~= false then
-                local path = tostring(e:get_path() or "")
-                local okT, t = pcall(e.get_transitionable, e)
-                t = okT and t or nil
-                local okI, it = pcall(e.get_interaction, e)
-                it = okI and it or nil
-                local okY, types = pcall(e.get_types, e)
-                local blockage = false
-                for _, ty in ipairs(okY and types or {}) do
-                    if ty == "triggerable_blockage" then blockage = true end
-                end
-                local doorish = blockage or path:find("Door", 1, true) or path:find("Gate", 1, true) or path:find("Lever", 1, true)
-                local closed = (t and not t.open and not t.locked) or (not t and it and it.enabled == true)
-                local auto = path:find("ForceField", 1, true) or path:find("Barrier", 1, true) or path:find("Arena", 1, true)
-                if doorish and closed and not auto and not path:find("Portal", 1, true) then
-                    local row = Pickup.entity_row(e, "Open " .. tostring(e:get_name() or "door"), 200)
-                    if row then
-                        row.interrupt = true
-                        out[#out + 1] = row
-                    end
+            local okY, types = pcall(e.get_types, e)
+            local interactable = false
+            for _, ty in ipairs(okY and types or {}) do
+                if ty == "interactable" then interactable = true end
+            end
+            local okT, t = pcall(e.get_transitionable, e)
+            t = okT and t or nil
+            local okS, sm = pcall(e.get_state_machine, e)
+            local explosion = okS and type(sm) == "table" and tonumber(sm.inherent_explosion_radius) or 0
+            local path = tostring(e:get_path() or "")
+            local auto = path:find("AutoDoor", 1, true) or path:find("ForceField", 1, true)
+            if interactable and kind ~= "chest" and kind ~= "npc" and e:is_targetable() == true and t and not t.open and not t.locked
+                and explosion == 0 and not auto then
+                local row = Pickup.entity_row(e, "Open " .. tostring(e:get_name() ~= "" and e:get_name() or "door"), 200)
+                if row then
+                    row.interrupt = true
+                    out[#out + 1] = row
                 end
             end
         end

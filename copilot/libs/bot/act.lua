@@ -18,9 +18,18 @@ function Act.reset()
     last = {}
 end
 
+local function sane(p)
+    return type(p) == "table" and p.x and p.y and math.abs(p.x) < 100000 and math.abs(p.y) < 100000
+end
+
 function Act.position(e)
     local ok, p = pcall(e.get_position, e)
-    if ok then return p end
+    if ok and sane(p) then return p end
+    local okW, w = pcall(e.get_world_position, e)
+    if okW and type(w) == "table" and w.x and w.y then
+        local okG, g = pcall(core.nav.world_to_grid, w.x, w.y)
+        if okG and sane(g) then return g end
+    end
     return nil
 end
 
@@ -37,9 +46,8 @@ end
 function Act.send_interact(entity)
     local now = core.get_update_time()
     if Act.holding and now < Act.holding.until_at then return true end
-    local ctx, cwhy = core.combat.get_context({ unattended = true })
+    local ctx, cwhy = Move.context()
     local why = "no context: " .. tostring(cwhy)
-    if not ctx and tostring(cwhy):find("ui_open", 1, true) then Act.close_panels(now) end
     if ctx then
         local okI, it = pcall(entity.get_interaction, entity)
         local channelled = okI and type(it) == "table" and it.channelled == true
@@ -63,7 +71,7 @@ function Act.send_interact(entity)
     return core.input.interact(entity)
 end
 
-function Act.interact(ctx, entity, key, opts)
+function Act.approach(ctx, entity, key, opts)
     opts = opts or {}
     local p = Act.position(entity)
     if not p then return "fail", "gone" end
@@ -82,6 +90,108 @@ function Act.interact(ctx, entity, key, opts)
             return "moving"
         end
     end
+    return "arrived"
+end
+
+local talk_cache = {}
+local talks_by_path = {}
+local talks_fresh_at = -math.huge
+
+local talks_stored = nil
+
+function Act.talks(npc)
+    local okp, path = pcall(npc.get_path, npc)
+    path = tostring(okp and path or "")
+    local hit = talks_by_path[path]
+    if hit ~= nil then return hit or nil end
+    if talks_stored == nil then
+        local okS, saved = pcall(core.storage.get, "npc_talks")
+        talks_stored = okS and type(saved) == "table" and saved or {}
+    end
+    if type(talks_stored[path]) == "table" then
+        talks_by_path[path] = talks_stored[path]
+        return talks_stored[path]
+    end
+    local now = core.get_update_time()
+    if now - talks_fresh_at < 300 then return nil, "busy" end
+    talks_fresh_at = now
+    local ok, talks = pcall(core.npc.get_talks, npc)
+    if not ok or type(talks) ~= "table" then
+        talks_by_path[path] = false
+        return nil
+    end
+    local slim = {}
+    for i, t in ipairs(talks) do
+        slim[i] = { category = t.category, enabled = t.enabled, clicks = t.clicks, text = t.text }
+    end
+    talks_by_path[path] = slim
+    talks_stored[path] = slim
+    pcall(core.storage.set, "npc_talks", talks_stored)
+    return slim
+end
+
+function Act.talk_mods(npc, category)
+    local okp, path = pcall(npc.get_path, npc)
+    local key = tostring(okp and path or "") .. "|" .. category
+    local hit = talk_cache[key]
+    if hit ~= nil then return hit or nil end
+    local talks, busy = Act.talks(npc)
+    if not talks then
+        if busy then return nil end
+        talk_cache[key] = false
+        return nil
+    end
+    local found = false
+    for _, t in ipairs(talks) do
+        if t.category == category and t.enabled ~= false then
+            for _, mask in ipairs(t.clicks or {}) do
+                if type(mask) == "number" and mask ~= 0 then
+                    found = { ctrl = bit32.band(mask, 1) ~= 0, alt = bit32.band(mask, 2) ~= 0 }
+                    break
+                end
+            end
+            if found then break end
+        end
+    end
+    talk_cache[key] = found
+    return found or nil
+end
+
+function Act.open_service(ctx, npc, category, key, pick)
+    local st, why = Act.approach(ctx, npc, key)
+    if st ~= "arrived" then return st, why end
+    if pick and core.game_ui.is_open("npc_dialog") == true then
+        if not Act.every("service_pick:" .. key, 800, ctx.now) then return "waiting" end
+        local ok, w = pick()
+        if not ok then return "waiting", tostring(w) end
+        return "sent"
+    end
+    if ctx.pilot.casting() then return "waiting" end
+    if not Act.every("service:" .. key, 1500, ctx.now) then return "waiting" end
+    local mods = Act.talk_mods(npc, category)
+    if mods then
+        local c, cwhy = Move.context()
+        if c then
+            local r, w = core.npc.interact(npc, c, { ctrl = mods.ctrl, alt = mods.alt, queued = true })
+            if r then
+                Move.track(r.ticket, "service " .. category)
+                if r.instance_id then core.combat.release_skill(r.instance_id, { queued = true }) end
+                return "sent"
+            end
+            core.log_warning("Bot: modified click for " .. category .. " refused: " .. tostring(w))
+        else
+            core.log_warning("Bot: no context for " .. category .. ": " .. tostring(cwhy))
+        end
+    end
+    local ok, w = Act.send_interact(npc)
+    if not ok then return "waiting", tostring(w) end
+    return "sent"
+end
+
+function Act.interact(ctx, entity, key, opts)
+    opts = opts or {}
+    local ast, awhy = Act.approach(ctx, entity, key, opts)
+    if ast ~= "arrived" then return ast, awhy end
     if ctx.pilot.casting() and not opts.force then return "waiting" end
     if Act.every("interact:" .. key, opts.retry_ms or RETRY_MS, ctx.now) then
         local ok, why = Act.send_interact(entity)
@@ -143,6 +253,22 @@ function Act.open_portal(now, fallback_key)
             return true
         end
         core.log_warning("Bot: open_portal refused: " .. tostring(why or (r and r.reason)))
+    end
+    local me = core.object_manager.get_local_player()
+    local wp = me and me:get_world_position()
+    if ctx and wp then
+        for _, s in ipairs(core.skill_book.get_skills() or {}) do
+            if s.id == "BasicTownPortal" and s.skill_key then
+                local r, why = core.combat.use_skill(s.skill_key, wp, ctx)
+                if r then
+                    if r.instance_id then core.combat.release_skill(r.instance_id, { queued = true }) end
+                    core.log("Bot: portal skill used")
+                    return true
+                end
+                core.log_warning("Bot: portal skill refused: " .. tostring(why))
+                break
+            end
+        end
     end
     local ok, why = core.input.press_action("use_portal_scroll")
     if not ok and fallback_key and fallback_key ~= 0 then

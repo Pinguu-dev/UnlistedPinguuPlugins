@@ -1,0 +1,1860 @@
+local Move = require("bot.move")
+local P = require("bot.expedition.planner")
+local Store = require("bot.store")
+
+local M = {
+    id = "expedition",
+    name = "Runes of Aldur",
+    icon = "bomb",
+    scope = "map",
+    text = "Runs Expeditions: scouts markers and detonators, prepares rune remnants (clears around them, picks the recipe), plans the explosive chain, places and detonates it, follows the chain, kills the Expedition monsters and takes the remnant rewards. Also runs standalone rune remnants, Expedition chests and the Verisium Geode, and hunts leftover excavations while the map objective is open.",
+    defaults = {
+        enabled = true, min_slots = 0, max_slots = 0, remnant_timeout = 180, leave_empty_logbook = true,
+        reroll = false, reroll_below = 0, auto_pref_min = 0, auto_black_max = 0,
+        preference = "", blacklist = "", relic_always = "", relic_preferred = "", relic_blacklist = "", skip_targets = {},
+    },
+    priorities = {
+        { key = "expedition", label = "Runes of Aldur", default = 1.4 },
+        { key = "expedition_leftover", label = "Runes of Aldur Leftover Hunt", default = 0.5 },
+    },
+}
+
+local REMNANT_PATH = "Metadata/MiscellaneousObjects/Expedition2/Expedition2Encounter"
+local GEODE_PATH = "Metadata/MiscellaneousObjects/Expedition2/Expedition2BlackKnightVerisiumGeode"
+local EXPLOSIVE_PATH = "Metadata/MiscellaneousObjects/Expedition/ExpeditionExplosive"
+local CHEST_PREFIX = "Metadata/Chests/LeaguesExpedition"
+local MONSTER_PREFIX = "Metadata/Monsters/LeagueExpedition"
+local DAEMON_AO = "Metadata/Monsters/Daemon/Daemon.ao"
+local CLEAR_RADIUS = 120
+local SCOUT_DISTANCE = 92
+local MATCH_RADIUS = 20
+local CHAIN_STANDOFF = 30
+local GRID_SIZE = 10
+local EXPLOSION_RANGE = 30
+local EXPLOSION_RANGE_SPECIAL = 37
+local PLACEMENT_RANGE = 90
+local PLACEMENT_RANGE_SPECIAL = 108
+local START_INTERVAL_MS = 3000
+local RESUME_GAP_MS = 5000
+local SEND_SAFETY_MS = 1500
+local REFRESH_MS = 400
+local SCAN_MS = 1000
+local PLAN_BUDGET_S = 0.006
+local BASE = 100
+
+local MARKER_INFO = {
+    RunicMonster = { name = "Runic Monster", value = 7 },
+    Monster = { name = "Monster", value = 1 },
+    ChestCurrency = { name = "Currency Chest", value = 10 },
+    ChestUniques = { name = "Unique Chest", value = 5 },
+    ChestMetamorph = { name = "Metamorph Chest", value = 5 },
+    ChestLeague = { name = "League Chest", value = 5 },
+    ChestArmour = { name = "Armour Chest", value = 2 },
+    ChestGems = { name = "Gem Chest", value = 2 },
+    ChestTrinkets = { name = "Trinket Chest", value = 2 },
+    ChestWeapon = { name = "Weapon Chest", value = 2 },
+    UnknownChest = { name = "Unknown Chest", value = 2 },
+}
+local MARKER_ORDER = { "RunicMonster", "Monster", "ChestCurrency", "ChestUniques", "ChestMetamorph", "ChestLeague", "ChestArmour", "ChestGems", "ChestTrinkets", "ChestWeapon", "UnknownChest" }
+local CHEST_AO = {
+    ["chestleague.ao"] = "ChestLeague", ["chestarmour.ao"] = "ChestArmour", ["chestmetamorph.ao"] = "ChestMetamorph",
+    ["chestgems.ao"] = "ChestGems", ["chestuniques.ao"] = "ChestUniques", ["chesttrinkets.ao"] = "ChestTrinkets",
+    ["chestcurrency.ao"] = "ChestCurrency", ["chestweapon.ao"] = "ChestWeapon",
+}
+
+local function early_bias(base)
+    return function(placed, max)
+        if max <= 0 then return base end
+        return base * (1 - placed / max)
+    end
+end
+
+local ACTOR_INFO = {
+    SubareaEntrance = { name = "Subarea Entrance", value = 100, path = "Metadata/Terrain/Gallows/Leagues/Expedition/Objects/ExpeditionSubareaEntrance" },
+    HeathHenge = { name = "Heath Henge", value = 1000, always = true, path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Heath/Objects/HeathHenge" },
+    GoblinRelic = { name = "Goblin Relic", fn = early_bias(300), path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Peninsula/Objects/GoblinRelic" },
+    ArenaGate = { name = "Arena Gate", value = 150, path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Peninsula/Objects/ArenaGate" },
+    VerisiumSentry = { name = "Verisium Sentry", value = 150, path = "Metadata/MiscellaneousObjects/Sentinel/SentinelRandomEncounterObject" },
+    ExpeditionRelic = { name = "Expedition Relic", path = "Metadata/MiscellaneousObjects/Expedition/ExpeditionRelic" },
+    ArmourerStrongbox = { name = "Armourer Strongbox", value = 50, path = "Metadata/Chests/StrongBoxes/ArmourerStrongboxExpedition" },
+    CasterStrongbox = { name = "Caster Strongbox", value = 50, path = "Metadata/Chests/StrongBoxes/CasterStrongboxExpedition" },
+    LargeStrongbox = { name = "Large Strongbox", value = 50, path = "Metadata/Chests/StrongBoxes/LargeStrongboxExpedition" },
+    MartialStrongbox = { name = "Martial Strongbox", value = 50, path = "Metadata/Chests/StrongBoxes/MartialStrongboxExpedition" },
+    OrnateStrongbox = { name = "Ornate Strongbox", value = 50, path = "Metadata/Chests/StrongBoxes/OrnateStrongboxExpedition" },
+    ResearchStrongbox = { name = "Research Strongbox", value = 50, path = "Metadata/Chests/StrongBoxes/ResearchStrongboxExpedition" },
+    BoxesOfGold = { name = "Boxes of Gold", value = 50, path = "Metadata/Terrain/Gallows/Leagues/Expedition/Objects/ExplodingFill_BoxxesofGold" },
+    BeastSkin = { name = "Beast Skin", value = 40, path = "Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionBeastSkin" },
+    KaruiGate = { name = "Karui Gate", value = 40, path = "Metadata/Terrain/Leagues/Expedition/Objects/ExpeditionKaruiGateExplodable" },
+    KaruiTotem = { name = "Karui Totem", value = 50, path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Wastes/Objects/Totem" },
+    GenericShatterable = { name = "Generic Shatterable", value = 3, path = "Metadata/Chests/LeaguesExpedition/GenericShatterable" },
+    OilWell = { name = "Oil Well", value = 0, path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Basin/Objects/OilWell" },
+    OvergrownClam = { name = "Overgrown Clam", value = 100, path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Reef/Objects/ClamChest" },
+    SirenEgg = { name = "Siren Egg", value = 7, path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Reef/Objects/SirenEgg" },
+    WispTrapWild = { name = "Wisp Trap (Wild)", fn = early_bias(200), path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Prairie/Objects/WispTrap_Wild" },
+    WispTrapPrimal = { name = "Wisp Trap (Primal)", fn = early_bias(200), path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Prairie/Objects/WispTrap_Primal" },
+    WispTrapVivid = { name = "Wisp Trap (Vivid)", fn = early_bias(200), path = "Metadata/Terrain/Gallows/Leagues/Expedition/Logbook_Prairie/Objects/WispTrap_Vivid" },
+}
+local ACTOR_ORDER = {
+    "SubareaEntrance", "HeathHenge", "GoblinRelic", "ArenaGate", "VerisiumSentry", "ExpeditionRelic", "ArmourerStrongbox",
+    "CasterStrongbox", "LargeStrongbox", "MartialStrongbox", "OrnateStrongbox", "ResearchStrongbox", "BoxesOfGold", "BeastSkin",
+    "KaruiGate", "KaruiTotem", "GenericShatterable", "OilWell", "OvergrownClam", "SirenEgg", "WispTrapWild", "WispTrapPrimal", "WispTrapVivid",
+}
+local ACTOR_BY_PATH = {}
+for t, info in pairs(ACTOR_INFO) do ACTOR_BY_PATH[info.path] = t end
+local ENCASED_NAME = "Encased Boss Monster"
+local REMNANT_BASE_VALUE = 100
+local PREF_MIN, PREF_MAX = 1.5, 10
+local BOSS_FLOOR, BOSS_RATIO = 120, 1
+
+M.TARGET_NAMES = {}
+for _, t in ipairs(MARKER_ORDER) do M.TARGET_NAMES[#M.TARGET_NAMES + 1] = MARKER_INFO[t].name end
+for _, t in ipairs(ACTOR_ORDER) do
+    if not ACTOR_INFO[t].always then M.TARGET_NAMES[#M.TARGET_NAMES + 1] = ACTOR_INFO[t].name end
+end
+M.TARGET_NAMES[#M.TARGET_NAMES + 1] = ENCASED_NAME
+
+local function fresh()
+    return {
+        declined = {}, skipped = {}, class = {}, prog = {}, records = {}, closest = {}, reach = {},
+        det_pos = {},
+        plan = nil, snap = nil, snap_at = -math.huge, scan = nil, scan_at = -math.huge, tasks = {}, refresh_at = -math.huge,
+        recipe_values = {}, sends = {}, place = {}, rerolled = {},
+    }
+end
+
+local st = fresh()
+
+M.keep_on_resume = true
+
+function M.on_area()
+    st = fresh()
+end
+
+local function dist(a, b)
+    local dx, dy = a.x - b.x, a.y - b.y
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+local function pos_of(e)
+    local ok, p = pcall(e.get_position, e)
+    return ok and p or nil
+end
+
+local function id_of(e)
+    local ok, id = pcall(e.get_id, e)
+    return ok and id or nil
+end
+
+local function path_of(e)
+    local ok, p = pcall(e.get_path, e)
+    return ok and tostring(p or "") or ""
+end
+
+local function ao_of(e)
+    local ok, p = pcall(e.get_animated_path, e)
+    return ok and p or nil
+end
+
+local function states_of(e)
+    local ok, s = pcall(e.get_state_machine, e)
+    return ok and type(s) == "table" and s or {}
+end
+
+local function targetable(e)
+    local ok, v = pcall(e.is_targetable, e)
+    return ok and v == true
+end
+
+local function alive(e)
+    local ok, v = pcall(e.is_alive, e)
+    return ok and v == true
+end
+
+local function size_of(e)
+    local ok, z = pcall(e.get_object_size, e)
+    if not ok or type(z) ~= "table" then return 0 end
+    return math.max(0, tonumber(z.footprint) or tonumber(z.size) or 0)
+end
+
+local function split(text)
+    local out = {}
+    for w in string.gmatch(tostring(text or ""), "[^,]+") do
+        local s = w:gsub("^%s+", ""):gsub("%s+$", "")
+        if s ~= "" then out[#out + 1] = s end
+    end
+    return out
+end
+
+local function set_of(list)
+    local s = {}
+    for _, v in ipairs(list) do s[v] = true end
+    return s
+end
+
+local function reachable(ctx, cell, radius)
+    local key = math.floor(cell.x) .. "," .. math.floor(cell.y) .. ":" .. tostring(radius or 0)
+    local r = st.reach[key]
+    if r and ctx.now - r.at < 2000 then return r.ok end
+    local ok, res = pcall(core.nav.is_reachable, { x = math.floor(cell.x + 0.5), y = math.floor(cell.y + 0.5) }, radius or 0, { links = true })
+    local v = ok and res == true
+    st.reach[key] = { at = ctx.now, ok = v }
+    return v
+end
+
+local function in_logbook(ctx)
+    return tostring(ctx.area:get_id() or ""):find("ExpeditionLogBook", 1, true) == 1
+end
+
+local function special_zone(ctx)
+    if ctx.area:get_id() == "G4_13" then return true end
+    local ok, t = pcall(ctx.area.get_area_type, ctx.area)
+    return ok and (t == 39 or t == 28)
+end
+
+local function area_stat(ctx, key)
+    local ok, stats = pcall(ctx.area.get_stats, ctx.area)
+    return ok and type(stats) == "table" and tonumber(stats[key]) or 0
+end
+
+local function radius_info()
+    local ok, r = pcall(core.league.expedition.get_radius)
+    return ok and type(r) == "table" and r or {}
+end
+
+local function explosion_base(ctx)
+    local r = radius_info()
+    if type(r.grand) == "boolean" then return r.grand and EXPLOSION_RANGE_SPECIAL or EXPLOSION_RANGE end
+    return special_zone(ctx) and EXPLOSION_RANGE_SPECIAL or EXPLOSION_RANGE
+end
+
+local function check_cells(cells, from, placed)
+    if #cells == 0 then return {} end
+    local opts = { from = from }
+    if placed then
+        local list = {}
+        for i, p in ipairs(placed) do list[i] = { x = math.floor(p.x + 0.5), y = math.floor(p.y + 0.5) } end
+        opts.placed = list
+    end
+    local ok, res = pcall(core.league.expedition.check_placements, cells, opts)
+    if ok and type(res) == "table" then return res end
+    return nil
+end
+
+local function placement_ok(x, y)
+    local ok, v = pcall(core.league.expedition.check_placement, x, y)
+    if ok and type(v) == "table" then return v.ok == true and v.lands ~= false end
+    local okC, can = pcall(core.league.expedition.can_place_at, x, y)
+    return okC and can == true
+end
+
+local function explosion_stat(ctx)
+    local r = radius_info()
+    return tonumber(r.stat) or area_stat(ctx, "map_expedition_explosion_radius_+%")
+end
+
+local function explosion_area_stat(ctx)
+    return tonumber(radius_info().aoe_stat) or area_stat(ctx, "map_expedition_explosion_area_of_effect_+%")
+end
+
+local function explosion_range(ctx)
+    return P.effective_range(explosion_base(ctx), explosion_stat(ctx), explosion_area_stat(ctx), 0)
+end
+
+local function placement_range(ctx)
+    local r = radius_info()
+    if tonumber(r.reach) and r.reach > 0 then return r.reach end
+    local base = special_zone(ctx) and PLACEMENT_RANGE_SPECIAL or PLACEMENT_RANGE
+    local stat = tonumber(r.distance_stat) or area_stat(ctx, "map_expedition_maximum_placement_distance_+%")
+    return math.floor(base * (stat + 100) / 100)
+end
+
+local function classify_marker(ao)
+    if ao == nil then return nil end
+    local low = tostring(ao):lower()
+    if low:find("elitemarker", 1, true) then return "RunicMonster" end
+    if low:find("monstermarker", 1, true) then return "Monster" end
+    for k, v in pairs(CHEST_AO) do
+        if low:find(k, 1, true) then return v end
+    end
+    if low:find("chestmarker", 1, true) then return "UnknownChest" end
+    return nil
+end
+
+local function skip_set(mc)
+    return type(mc.skip_targets) == "table" and mc.skip_targets or {}
+end
+
+local function marker_enabled(mc, t)
+    local info = MARKER_INFO[t]
+    return info ~= nil and not skip_set(mc)[info.name]
+end
+
+local function actor_enabled(mc, t)
+    local info = ACTOR_INFO[t]
+    if not info then return false end
+    if info.always then return true end
+    return not skip_set(mc)[info.name]
+end
+
+local function price_ex(id)
+    local ok, p = pcall(core.economy.get_price, id)
+    if not ok or type(p) ~= "table" then
+        local okD, row = pcall(core.data.get, "BaseItemTypes:" .. tostring(id))
+        if okD and type(row) == "table" and type(row.Name) == "string" then ok, p = pcall(core.economy.get_price, row.Name) end
+    end
+    if ok and type(p) == "table" then return tonumber(p.exalted) or 0 end
+    return 0
+end
+
+local function collect_items(t, out, depth)
+    if depth > 3 or type(t) ~= "table" then return end
+    for _, v in pairs(t) do
+        if type(v) == "string" and v:sub(1, 15) == "Metadata/Items/" then
+            out[#out + 1] = v
+        elseif type(v) == "table" then
+            collect_items(v, out, depth + 1)
+        end
+    end
+end
+
+local function recipe_value(ctx, id)
+    local c = st.recipe_values[id]
+    if c and (c.v > 0 or ctx.now - c.at < 10000) then return c.v end
+    local ok, row = pcall(core.data.get, "Expedition2Recipes:" .. tostring(id))
+    local items = {}
+    if ok and type(row) == "table" then
+        if type(row.Reward) == "number" then
+            local okb, base = pcall(core.data.get, "BaseItemTypes#" .. tostring(row.Reward))
+            if okb and type(base) == "table" and type(base.Id) == "string" then items[1] = base.Id end
+        end
+        if #items == 0 then collect_items(row, items, 0) end
+    end
+    local qty = 1
+    if ok and type(row) == "table" and tonumber(row.RewardCount) and row.RewardCount > 0 then qty = row.RewardCount end
+    if ok and type(row) == "table" and qty == 1 then
+        for k, v in pairs(row) do
+            if type(v) == "number" and tostring(k):lower():find("quantity", 1, true) and v > 0 then qty = v end
+        end
+    end
+    if qty == 1 then qty = tonumber(tostring(id):match("(%d+)$")) or 1 end
+    local v = items[1] and price_ex(items[1]) * qty or 0
+    st.recipe_values[id] = { v = v, at = ctx.now }
+    return v
+end
+
+local function choose_recipe(ctx, r, pref, black)
+    local cands, by_id = {}, {}
+    for _, t in ipairs(r.takeable or {}) do
+        if t.discovered and t.unlocked ~= false and not black[t.recipe] then
+            cands[#cands + 1] = t
+            by_id[t.recipe] = t
+        end
+    end
+    if #cands == 0 then return nil end
+    for _, id in ipairs(pref) do
+        if by_id[id] then return by_id[id] end
+    end
+    local best, bv = nil, -1
+    for _, t in ipairs(cands) do
+        local v = recipe_value(ctx, t.recipe)
+        if v > bv then best, bv = t, v end
+    end
+    if bv > 0 then return best end
+    return cands[1]
+end
+
+local function remnant_blacklisted(r, black)
+    local any = false
+    for _, t in ipairs(r.takeable or {}) do
+        if t.discovered then
+            any = true
+            if not black[t.recipe] then return false end
+        end
+    end
+    return any
+end
+
+local function prefs(mc)
+    return split(mc.preference), set_of(split(mc.blacklist))
+end
+
+local function desired_for(ctx, mc, r)
+    local pref, black = prefs(mc)
+    return choose_recipe(ctx, r, pref, black)
+end
+
+local function wants_reroll(ctx, mc, r)
+    if not mc.reroll or r.can_reroll ~= true or st.rerolled[r.id] then return false end
+    if r.state ~= 1 and r.state ~= 2 then return false end
+    local pref, black = prefs(mc)
+    local d = choose_recipe(ctx, r, pref, black)
+    if d == nil then return true end
+    for _, id in ipairs(pref) do
+        if id == d.recipe then return false end
+    end
+    local min = tonumber(mc.reroll_below) or 0
+    if min > 0 then return recipe_value(ctx, d.recipe) < min end
+    return #pref > 0
+end
+
+local function passes_slots(mc, r)
+    local lo = (mc.min_slots or 0) > 0 and mc.min_slots or nil
+    local hi = (mc.max_slots or 0) > 0 and mc.max_slots or nil
+    if lo and hi and hi < lo then lo, hi = hi, lo end
+    local n = r.sockets or 0
+    if lo and n < lo then return false end
+    if hi and n > hi then return false end
+    return true
+end
+
+local function actionable(s)
+    return s == 0 or s == 1 or s == 2 or s == 5 or s == 6
+end
+
+local function clear_progress(id)
+    st.prog[id] = nil
+end
+
+local function mark_progress(ctx, id, sig)
+    local p = st.prog[id] or {}
+    st.prog[id] = p
+    if p.seen == nil or ctx.now - p.seen > RESUME_GAP_MS or p.sig ~= sig then
+        p.last = ctx.now
+        p.sig = sig
+    end
+    p.seen = ctx.now
+end
+
+local function stalled(ctx, id, timeout_ms)
+    local p = st.prog[id]
+    if not p or p.started then return false end
+    return p.last ~= nil and ctx.now - p.last >= timeout_ms
+end
+
+local function mark_started(id)
+    clear_progress(id)
+    st.prog[id] = { started = true }
+end
+
+local function timeout_ms(ctx)
+    return (ctx.mcfg(M.id).remnant_timeout or 180) * 1000
+end
+
+local function clear_plan()
+    st.plan = nil
+end
+
+local function decline(id)
+    st.declined[id] = true
+    st.class[id] = nil
+    clear_progress(id)
+    if st.plan and st.plan.remnant_ids[id] then clear_plan() end
+end
+
+local function set_class(id, c)
+    st.class[id] = c
+    clear_progress(id)
+end
+
+local function close_panel()
+    pcall(core.game_ui.close, "expedition_remnant", { queued = true })
+end
+
+local function panel_open(r)
+    if r and r.panel_open == true then return true end
+    local ok, v = pcall(core.game_ui.is_open, "expedition_remnant")
+    return ok and v == true
+end
+
+local function snapshot(ctx)
+    if st.snap and ctx.now - st.snap_at < 150 then return st.snap end
+    local s = { exc = {}, detonators = {}, markers = {}, remnants = {}, by_id = {}, explosives = {}, positions = {} }
+    local okX, exc = pcall(core.league.expedition.get_excavations)
+    local det_ents = core.object_manager.get_entities({ path_contains = "ExpeditionDetonator" }) or {}
+    for _, x in ipairs(okX and type(exc) == "table" and exc or {}) do
+        local det = x.detonator
+        local known = det and (det.x ~= 0 or det.y ~= 0)
+        if x.entity == nil and known then
+            local function nearest_to(cell, limit)
+                local best, bd = nil, limit
+                for _, e in ipairs(det_ents) do
+                    local p = pos_of(e)
+                    local d = p and dist(p, cell)
+                    if d and d <= bd then best, bd = e, d end
+                end
+                return best
+            end
+            local saved = st.det_pos[x.index]
+            x.entity = nearest_to(det, MATCH_RADIUS) or (saved and nearest_to(saved, MATCH_RADIUS))
+            if x.entity == nil and #(x.deployed or {}) > 0 then
+                x.entity = nearest_to(x.deployed[1], placement_range(ctx) + MATCH_RADIUS)
+            end
+        end
+        local real = x.entity and pos_of(x.entity)
+        if real then
+            st.det_pos[x.index] = { x = real.x, y = real.y }
+            det, known = real, true
+        elseif st.det_pos[x.index] and #(x.deployed or {}) > 0 then
+            det, known = st.det_pos[x.index], true
+        end
+        local row = {
+            index = x.index, det = known and { x = det.x, y = det.y } or nil, entity = x.entity, left = x.left, max = x.max,
+            deployed = x.deployed or {}, state = x.state,
+        }
+        s.exc[#s.exc + 1] = row
+        if row.det then s.positions[#s.positions + 1] = row.det end
+        if x.entity then
+            local p = pos_of(x.entity)
+            local id = id_of(x.entity)
+            if p and id then
+                s.detonators[#s.detonators + 1] = { id = id, entity = x.entity, pos = p, exc = row, targetable = targetable(x.entity), distance = dist(ctx.pos, p) }
+            end
+        end
+    end
+    table.sort(s.detonators, function(a, b) return a.distance < b.distance end)
+    local okM, markers = pcall(core.league.expedition.get_markers)
+    for _, m in ipairs(okM and type(markers) == "table" and markers or {}) do
+        local e = m.entity
+        local p = e and pos_of(e)
+        local id = e and id_of(e)
+        if p and id then
+            local ao = m.ao_path or ao_of(e)
+            s.markers[#s.markers + 1] = { id = id, entity = e, pos = p, path = path_of(e), type = classify_marker(ao), size = tonumber(m.extent) or size_of(e) }
+        end
+    end
+    local okR, rems = pcall(core.league.expedition.get_rune_remnants)
+    for _, r in ipairs(okR and type(rems) == "table" and rems or {}) do
+        local e = r.entity
+        local p = e and pos_of(e)
+        local id = e and id_of(e)
+        if p and id then
+            local a = states_of(e).activated
+            if a == nil then a = r.state end
+            local row = {
+                id = id, entity = e, pos = p, state = a, sockets = r.sockets, takeable = r.takeable, chosen = r.chosen,
+                panel_open = r.panel_open, can_reroll = r.can_reroll, size = size_of(e), targetable = targetable(e), distance = dist(ctx.pos, p),
+            }
+            s.remnants[#s.remnants + 1] = row
+            s.by_id[id] = row
+        end
+    end
+    table.sort(s.remnants, function(a, b) return a.distance < b.distance end)
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = EXPLOSIVE_PATH }) or {}) do
+        local p = pos_of(e)
+        local id = id_of(e)
+        if p and id and path_of(e) == EXPLOSIVE_PATH then
+            s.explosives[#s.explosives + 1] = { id = id, entity = e, pos = p }
+        end
+    end
+    st.snap, st.snap_at = s, ctx.now
+    return s
+end
+
+local function is_spirit(path)
+    return tostring(path or ""):find("TormentedSpirits", 1, true) ~= nil
+end
+
+local function has_expedition_mod(e)
+    local ok, mods = pcall(e.get_mods, e)
+    if not ok or type(mods) ~= "table" then return false end
+    for _, m in ipairs(mods) do
+        if tostring(m.id or ""):find("ExpeditionMonsterMod", 1, true) == 1 then return true end
+    end
+    return false
+end
+
+local function scan(ctx)
+    if st.scan and ctx.now - st.scan_at < SCAN_MS then return st.scan end
+    local s = { actors = {}, encased = {}, monsters = {}, chests = {}, geodes = {} }
+    local seen = {}
+    local function add_actor(e)
+        local id = id_of(e)
+        if not id or seen[id] then return end
+        seen[id] = true
+        local path = path_of(e)
+        local t = ACTOR_BY_PATH[path]
+        local p = pos_of(e)
+        if t and p then s.actors[#s.actors + 1] = { id = id, entity = e, pos = p, type = t, size = size_of(e) } end
+        if path == GEODE_PATH and p then s.geodes[#s.geodes + 1] = { id = id, entity = e, pos = p } end
+        if path:find(CHEST_PREFIX, 1, true) == 1 and p then
+            local okO, opened = pcall(e.is_opened, e)
+            if not (okO and opened == true) then s.chests[#s.chests + 1] = { id = id, entity = e, pos = p } end
+        end
+    end
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = "Expedition" }) or {}) do add_actor(e) end
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = "SentinelRandomEncounterObject" }) or {}) do add_actor(e) end
+    for _, e in ipairs(core.object_manager.get_entities({ kind = "monster" }) or {}) do
+        if alive(e) then
+            local path = path_of(e)
+            local p = pos_of(e)
+            local id = id_of(e)
+            if p and id and not is_spirit(path) then
+                if not targetable(e) then
+                    local sm = states_of(e)
+                    if sm.boss_life_bar ~= nil and sm.inherent_explosion_radius ~= nil then
+                        s.encased[#s.encased + 1] = { id = id, entity = e, pos = p, size = size_of(e) }
+                    end
+                end
+                local okH, hostile = pcall(e.is_hostile, e)
+                if okH and hostile ~= false and ao_of(e) ~= DAEMON_AO and not ctx.bot.is_ignored(id) then
+                    if path:find(MONSTER_PREFIX, 1, true) == 1 or (dist(ctx.pos, p) <= 200 and has_expedition_mod(e)) then
+                        s.monsters[#s.monsters + 1] = { id = id, entity = e, pos = p }
+                    end
+                end
+            end
+        end
+    end
+    st.scan, st.scan_at = s, ctx.now
+    return s
+end
+
+local function nearest_monster(ctx)
+    local best, best_immune, bd = nil, true, math.huge
+    for _, m in ipairs(scan(ctx).monsters) do
+        if alive(m.entity) and reachable(ctx, m.pos, 0) then
+            local okC, immune = pcall(m.entity.cannot_be_damaged, m.entity)
+            immune = okC and immune == true
+            local d = dist(ctx.pos, m.pos)
+            if (immune == best_immune and d < bd) or (not immune and best_immune) then
+                best, best_immune, bd = m, immune, d
+            end
+        end
+    end
+    return best
+end
+
+local function reachable_geode(ctx)
+    for _, g in ipairs(scan(ctx).geodes) do
+        if targetable(g.entity) and reachable(ctx, g.pos, 24) then return g end
+    end
+    return nil
+end
+
+local function excavation_of(s, det_pos)
+    local best, bd = nil, math.huge
+    for _, x in ipairs(s.exc) do
+        if x.det then
+            local d = dist(det_pos, x.det)
+            if d < bd then best, bd = x, d end
+        end
+    end
+    if best and bd <= MATCH_RADIUS then return best end
+    return nil
+end
+
+local function owning_excavation(s, loc)
+    local best, bd = nil, math.huge
+    for _, x in ipairs(s.exc) do
+        if x.det then
+            local d = dist(loc, x.det)
+            if d < bd then best, bd = x, d end
+        end
+    end
+    return best
+end
+
+local function belongs(s, loc, det_pos)
+    if #s.positions == 0 then return true end
+    local nearest, nd = nil, math.huge
+    for _, p in ipairs(s.positions) do
+        local d = dist(loc, p)
+        if d < nd then nearest, nd = p, d end
+    end
+    return nearest ~= nil and dist(det_pos, nearest) <= MATCH_RADIUS
+end
+
+local function detonation_started(e)
+    return states_of(e).activated == 1
+end
+
+local function excavation_done(x)
+    if st.skipped[x.index] then return true end
+    if x.entity and not targetable(x.entity) then return true end
+    return false
+end
+
+local function unfinished_owning(ctx, s, loc)
+    local own = owning_excavation(s, loc)
+    if not own or excavation_done(own) then return false end
+    for _, d in ipairs(s.detonators) do
+        if d.targetable and dist(d.pos, own.det) <= MATCH_RADIUS then return true end
+    end
+    return false
+end
+
+local function footprint(ctx, s, det_pos, exc)
+    local locs = { det_pos }
+    for _, m in ipairs(s.markers) do
+        if m.path ~= REMNANT_PATH and belongs(s, m.pos, det_pos) then locs[#locs + 1] = m.pos end
+    end
+    for _, p in ipairs(exc and exc.deployed or {}) do locs[#locs + 1] = p end
+    local sc = scan(ctx)
+    for _, a in ipairs(sc.actors) do
+        if belongs(s, a.pos, det_pos) then locs[#locs + 1] = a.pos end
+    end
+    for _, m in ipairs(sc.encased) do
+        if belongs(s, m.pos, det_pos) then locs[#locs + 1] = m.pos end
+    end
+    return locs
+end
+
+local function within_action(ctx, loc, fp)
+    local reach = placement_range(ctx)
+    for _, a in ipairs(fp) do
+        if dist(loc, a) <= reach then return true end
+    end
+    return false
+end
+
+local function in_scope(ctx, loc, fp)
+    if in_logbook(ctx) then return true end
+    return fp ~= nil and within_action(ctx, loc, fp)
+end
+
+local function members_of(ctx, s, fp)
+    local mc = ctx.mcfg(M.id)
+    local out = {}
+    for _, r in ipairs(s.remnants) do
+        if not st.declined[r.id] and st.class[r.id] ~= "Standalone" and in_scope(ctx, r.pos, fp) then
+            out[#out + 1] = { r = r, desired = desired_for(ctx, mc, r) }
+        end
+    end
+    table.sort(out, function(a, b) return a.r.id < b.r.id end)
+    return out
+end
+
+local function covered(loc, positions, buffer)
+    for _, p in ipairs(positions) do
+        if dist(loc, p) <= buffer then return true end
+    end
+    return false
+end
+
+local function flow_target(ctx, entry, positions)
+    if entry.desired == nil then return false end
+    local id = entry.r.id
+    if st.class[id] == "Standalone" or st.declined[id] then return false end
+    if not passes_slots(ctx.mcfg(M.id), entry.r) then return false end
+    return covered(entry.r.pos, positions, explosion_range(ctx) + (entry.r.size or 0))
+end
+
+local function remnant_to_prepare(ctx, members, deployed)
+    for _, m in ipairs(members) do
+        local s = m.r.state
+        if s ~= 5 and actionable(s) and m.r.chosen == nil and flow_target(ctx, m, deployed) then return m.r end
+    end
+    return nil
+end
+
+local function live_explosives(s, det_pos, exc, range)
+    local by_id, used, ordered = {}, {}, {}
+    for _, x in ipairs(s.explosives) do by_id[x.id] = x end
+    for _, p in ipairs(exc and exc.deployed or {}) do
+        local best, bd = nil, math.huge
+        for id, x in pairs(by_id) do
+            if not used[id] then
+                local d = dist(x.pos, p)
+                if d < bd then best, bd = x, d end
+            end
+        end
+        if best and bd <= range then
+            used[best.id] = true
+            ordered[#ordered + 1] = best
+        end
+    end
+    for id, x in pairs(by_id) do
+        if not used[id] then ordered[#ordered + 1] = x end
+    end
+    local anchor = det_pos
+    if not anchor and s.detonators[1] then anchor = s.detonators[1].pos end
+    if anchor then
+        table.sort(ordered, function(a, b) return dist(a.pos, anchor) < dist(b.pos, anchor) end)
+    end
+    return ordered
+end
+
+local function chain_frontier(list)
+    for _, x in ipairs(list) do
+        local ok, a = pcall(x.entity.get_animation, x.entity)
+        local name = ok and type(a) == "table" and a.name or nil
+        if name and tostring(name):find("^activate_") then return x end
+    end
+    for _, x in ipairs(list) do
+        if states_of(x.entity).activated == 0 then return x end
+    end
+    return list[1]
+end
+
+local function approach_point(ctx, target, standoff)
+    local d = dist(ctx.pos, target)
+    if d <= standoff then return nil end
+    return { x = target.x + (ctx.pos.x - target.x) / d * standoff, y = target.y + (ctx.pos.y - target.y) / d * standoff }
+end
+
+local function det_by_index(s, index)
+    for _, x in ipairs(s.exc) do
+        if x.index == index then return x end
+    end
+    return nil
+end
+
+local function incomplete(ctx, s, exc, locs, members)
+    local det = exc and exc.entity
+    local done = det == nil or not targetable(det) or detonation_started(det)
+    if det and not done and (exc.left == nil or exc.left > 0) then return "detonator_active", { entity = det, pos = pos_of(det) } end
+    local mon = nearest_monster(ctx)
+    if mon then return "expedition_monster", mon end
+    local list = live_explosives(s, exc and exc.det, exc, placement_range(ctx))
+    local fr = chain_frontier(list)
+    if fr then return "chain_frontier", fr end
+    for _, m in ipairs(members) do
+        local state = m.r.state
+        if state == 6 and m.r.targetable then return "lootable_remnant", m.r end
+        if flow_target(ctx, m, locs) then
+            if not done and (state == 0 or state == 5) then return "unreachable_remnant", m.r end
+            if m.r.targetable and state ~= 0 and state ~= 1 and state ~= 2 and state ~= 5 then return "lootable_remnant", m.r end
+        end
+    end
+    return nil, nil
+end
+
+local function record_locs(exc, s, ctx)
+    local locs = {}
+    for _, p in ipairs(exc and exc.deployed or {}) do locs[#locs + 1] = { x = p.x, y = p.y } end
+    if #locs == 0 then
+        for _, x in ipairs(live_explosives(s, exc and exc.det, exc, placement_range(ctx))) do locs[#locs + 1] = x.pos end
+    end
+    return locs
+end
+
+local function incomplete_for(ctx, s, exc)
+    if st.skipped[exc.index] then return nil end
+    local locs = record_locs(exc, s, ctx)
+    local cluster = exc.entity and exc.det and footprint(ctx, s, exc.det, exc) or locs
+    local members = members_of(ctx, s, cluster)
+    return incomplete(ctx, s, exc, locs, members)
+end
+
+local function reconcile(ctx, s)
+    for idx in pairs(st.records) do
+        local x = det_by_index(s, idx)
+        if not x or not incomplete_for(ctx, s, x) then st.records[idx] = nil end
+    end
+    for _, x in ipairs(s.exc) do
+        if not st.records[x.index] and not st.skipped[x.index] and incomplete_for(ctx, s, x) then
+            local locs = record_locs(x, s, ctx)
+            if #locs > 0 then
+                st.records[x.index] = { locs = locs }
+                core.log("Bot: Expedition rebuilt the detonation record of excavation " .. tostring(x.index) .. " (" .. #locs .. " explosives)")
+            end
+        end
+    end
+end
+
+local function relic_classifier(mc)
+    local always = set_of(split(mc.relic_always))
+    local preferred = set_of(split(mc.relic_preferred))
+    local black = set_of(split(mc.relic_blacklist))
+    return function(e)
+        local has_always, has_pref, has_black = false, false, false
+        local ok, mods = pcall(e.get_mods, e)
+        for _, m in ipairs(ok and type(mods) == "table" and mods or {}) do
+            local name = tostring(m.id or "")
+            if name:find("ExpeditionRelicUpside", 1, true) == 1 then
+                if always[name] then has_always = true elseif preferred[name] then has_pref = true end
+            elseif name:find("ExpeditionRelicDownside", 1, true) == 1 and black[name] then
+                has_black = true
+            end
+        end
+        if has_always then return "ALWAYS" end
+        if has_black then return "FORBIDDEN" end
+        if has_pref then return "PREFERRED" end
+        return "PLAIN"
+    end
+end
+
+local function linear(first, last)
+    return function(placed, max)
+        if max <= 1 then return first end
+        return first + (last - first) * (placed / (max - 1))
+    end
+end
+
+local function relic_value(cat, base)
+    if cat == "ALWAYS" then return linear(base * 2.5, base * 2.1) end
+    if cat == "PREFERRED" then return base end
+    if cat == "PLAIN" then return base * 0.5 end
+    return 0
+end
+
+local function rank_t(rank, total)
+    if rank == nil or total == nil or total <= 0 then return 0 end
+    if total == 1 then return 1 end
+    rank = math.max(1, math.min(total, rank))
+    return (total - rank) / (total - 1)
+end
+
+local function build_targets(ctx, s, det_pos, fp)
+    local mc = ctx.mcfg(M.id)
+    local targets, forbidden = {}, {}
+    local marker_total = 0
+    local marker_set = {}
+    for _, m in ipairs(s.markers) do
+        if m.type and marker_enabled(mc, m.type) and belongs(s, m.pos, det_pos) then
+            local v = MARKER_INFO[m.type].value
+            marker_total += v
+            marker_set[m.id] = true
+            targets[#targets + 1] = { kind = "marker", markerType = m.type, x = m.pos.x, y = m.pos.y, value = v, size = m.size }
+        end
+    end
+    local base = math.max(marker_total, REMNANT_BASE_VALUE)
+    local classify = relic_classifier(mc)
+    local sc = scan(ctx)
+    for _, t in ipairs(ACTOR_ORDER) do
+        if actor_enabled(mc, t) then
+            for _, a in ipairs(sc.actors) do
+                if a.type == t and belongs(s, a.pos, det_pos) then
+                    local value, cat
+                    if t == "ExpeditionRelic" then
+                        cat = classify(a.entity)
+                        value = relic_value(cat, base)
+                    else
+                        value = ACTOR_INFO[t].fn or ACTOR_INFO[t].value
+                    end
+                    targets[#targets + 1] = { kind = "actor", actorType = t, x = a.pos.x, y = a.pos.y, value = value, size = a.size }
+                    if cat == "FORBIDDEN" then forbidden[#forbidden + 1] = #targets end
+                end
+            end
+        end
+    end
+    if not skip_set(mc)[ENCASED_NAME] then
+        for _, m in ipairs(sc.encased) do
+            if belongs(s, m.pos, det_pos) then
+                targets[#targets + 1] = { kind = "monster", monsterType = "EncasedBossMonster", x = m.pos.x, y = m.pos.y, value = math.max(BOSS_FLOOR, BOSS_RATIO * base), size = m.size }
+            end
+        end
+    end
+    local pref = split(mc.preference)
+    local lookup, count = {}, 0
+    for _, id in ipairs(pref) do
+        if lookup[id] == nil then
+            count += 1
+            lookup[id] = count
+        end
+    end
+    local vmax = 0
+    local rows = {}
+    for _, r in ipairs(s.remnants) do
+        if not st.declined[r.id] and passes_slots(mc, r) and in_scope(ctx, r.pos, fp) then
+            local d = desired_for(ctx, mc, r)
+            if d then
+                rows[#rows + 1] = { r = r, d = d }
+                if lookup[d.recipe] == nil then vmax = math.max(vmax, recipe_value(ctx, d.recipe)) end
+            end
+        end
+    end
+    for _, row in ipairs(rows) do
+        local rank = lookup[row.d.recipe]
+        local value
+        if rank then
+            value = math.floor(base * PREF_MIN * (PREF_MAX / PREF_MIN) ^ rank_t(rank, count) + 0.5)
+        else
+            local prio = 0
+            if vmax > 0 and base > 0 then prio = math.min(0.5 * recipe_value(ctx, row.d.recipe) / vmax, 0.5 - 1 / base) end
+            value = math.floor(base * (1 + prio) + 0.5)
+        end
+        targets[#targets + 1] = { kind = "runeRemnant", id = row.r.id, x = row.r.pos.x, y = row.r.pos.y, value = value, size = row.r.size }
+    end
+    return targets, forbidden, marker_set
+end
+
+local function walkable_fn(ctx)
+    local ok, t = pcall(ctx.area.get_terrain, ctx.area)
+    if not ok or type(t) ~= "table" then return function() return true end end
+    return function(x, y)
+        local okW, w = pcall(t.is_walkable, math.floor(x), math.floor(y))
+        return okW and w == true
+    end
+end
+
+local function plan_params(ctx, s, det, exc, fp)
+    local targets, forbidden = build_targets(ctx, s, det.pos, fp)
+    local placed = {}
+    for _, p in ipairs(exc.deployed or {}) do placed[#placed + 1] = { x = p.x, y = p.y } end
+    return {
+        origin = placed[#placed] or { x = det.pos.x, y = det.pos.y }, targets = targets, forbiddenTargetIndices = forbidden,
+        placed = placed, placementRange = placement_range(ctx), explosionBaseRange = explosion_base(ctx),
+        explosionStatPercent = explosion_stat(ctx), explosionAreaStatPercent = explosion_area_stat(ctx),
+        explosivesLeft = exc.left or 0, gridSize = GRID_SIZE, isWalkable = walkable_fn(ctx), checkCells = check_cells,
+    }
+end
+
+local function plan_cursor(exc)
+    local p = st.plan
+    if not p then return nil end
+    p.max_seen = math.max(p.max_seen, #(exc.deployed or {}))
+    return math.max(1, p.max_seen - p.at_build + 1)
+end
+
+local function set_plan(plan, at_build, index)
+    local ids = {}
+    for _, t in ipairs(plan.targets or {}) do
+        if t.kind == "runeRemnant" and t.id then ids[t.id] = true end
+    end
+    st.plan = { plan = plan, at_build = at_build, max_seen = at_build, index = index, remnant_ids = ids }
+end
+
+local function placeable_detonator(ctx, d)
+    if not d.targetable or st.skipped[d.exc.index] then return false end
+    if detonation_started(d.entity) then return false end
+    return reachable(ctx, d.pos, 0)
+end
+
+local function objective_open()
+    local ok, list = pcall(core.league.get_objectives, { which = "all" })
+    for _, o in ipairs(ok and type(list) == "table" and list or {}) do
+        if o.id == "Expedition" and o.available then return not o.completed end
+    end
+    return false
+end
+
+local function leftover_position(ctx, s)
+    local best, bd = nil, math.huge
+    for _, x in ipairs(s.exc) do
+        if x.det and not excavation_done(x) and reachable(ctx, x.det, 0) then
+            local d = dist(ctx.pos, x.det)
+            if d < bd then best, bd = x.det, d end
+        end
+    end
+    return best
+end
+
+local function frontier(ctx)
+    if ctx.now - (st.frontier_at or -math.huge) > 1500 then
+        st.frontier_at = ctx.now
+        local ok, f = pcall(core.nav.find_frontier, "minimap", { from = { x = ctx.pos.x, y = ctx.pos.y }, links = true })
+        st.frontier = ok and type(f) == "table" and f.cell and f or nil
+    end
+    return st.frontier
+end
+
+local function classify_unprepared(ctx, s, fp)
+    for _, r in ipairs(s.remnants) do
+        if st.class[r.id] == nil and r.state == 5 then
+            local c = "Standalone"
+            if in_logbook(ctx) then
+                c = "Expedition"
+            elseif fp and in_scope(ctx, r.pos, fp) then
+                c = "Expedition"
+            elseif unfinished_owning(ctx, s, r.pos) then
+                c = "Expedition"
+            end
+            set_class(r.id, c)
+            mark_started(r.id)
+        end
+    end
+end
+
+local function refresh(ctx)
+    local mc = ctx.mcfg(M.id)
+    local s = snapshot(ctx)
+    local out = {}
+    local prio = ctx.priority("expedition")
+    reconcile(ctx, s)
+    local logbook = in_logbook(ctx)
+    for _, m in ipairs(s.markers) do
+        if m.type and marker_enabled(mc, m.type) then
+            st.closest[m.id] = math.min(st.closest[m.id] or math.huge, dist(ctx.pos, m.pos))
+        end
+    end
+    for _, d in ipairs(s.detonators) do
+        st.closest[d.id] = math.min(st.closest[d.id] or math.huge, d.distance)
+    end
+    if not logbook then
+        local best, bd = nil, math.huge
+        local function consider(id, p)
+            if (st.closest[id] or math.huge) <= SCOUT_DISTANCE then return end
+            if not reachable(ctx, p, 0) then return end
+            local d = dist(ctx.pos, p)
+            if d < bd then best, bd = { id = id, pos = p }, d end
+        end
+        for _, m in ipairs(s.markers) do
+            if m.type and marker_enabled(mc, m.type) then consider(m.id, m.pos) end
+        end
+        for _, d in ipairs(s.detonators) do consider(d.id, d.pos) end
+        if best then
+            out[#out + 1] = {
+                key = "exped_scout:" .. best.id, kind = "scout", label = "Scout expedition marker/detonator", cell = best.pos,
+                data = { id = best.id }, score = ctx.score(BASE, prio),
+            }
+            st.tasks = out
+            return
+        end
+    end
+    local geode = reachable_geode(ctx)
+    if geode then
+        out[#out + 1] = {
+            key = "exped_geode:" .. geode.id, kind = "geode", label = "Interacting with the Verisium Geode", entity_id = geode.id,
+            cell = geode.pos, score = ctx.score(BASE, prio),
+        }
+    else
+        for _, m in ipairs(scan(ctx).monsters) do
+            if alive(m.entity) and targetable(m.entity) then
+                out[#out + 1] = {
+                    key = "exped_mob:" .. m.id, kind = "monster", label = "Expedition Monster", entity_id = m.id, cell = m.pos,
+                    score = ctx.score(BASE, 1),
+                }
+            end
+        end
+    end
+    for _, c in ipairs(scan(ctx).chests) do
+        if targetable(c.entity) then
+            out[#out + 1] = {
+                key = "exped_chest:" .. c.id, kind = "chest", label = "Expedition Chest", entity_id = c.id, cell = c.pos,
+                score = ctx.score(BASE, prio),
+            }
+        end
+    end
+    local _, black = prefs(mc)
+    local primary
+    for _, d in ipairs(s.detonators) do
+        if placeable_detonator(ctx, d) then
+            primary = d
+            break
+        end
+    end
+    if not primary then
+        for _, x in ipairs(s.exc) do
+            local unfinished = x.state == "activated" or (#(x.deployed or {}) > 0 and (x.left or 0) > 0)
+            if unfinished and x.det and not st.skipped[x.index] and not (x.entity and detonation_started(x.entity)) then
+                out[#out + 1] = {
+                    key = "exped_return:" .. tostring(x.index), kind = "goto", label = "Returning to the expedition detonator",
+                    cell = x.det, data = { near = 15 }, interrupt = true, score = ctx.score(BASE * 2, prio),
+                }
+                break
+            end
+        end
+    end
+    local fp = primary and footprint(ctx, s, primary.pos, primary.exc) or nil
+    classify_unprepared(ctx, s, fp)
+    local nearest_unprepared, nud = nil, math.huge
+    for _, r in ipairs(s.remnants) do
+        if not st.declined[r.id] and passes_slots(mc, r) and st.class[r.id] == nil and r.state ~= 5 and actionable(r.state) then
+            local standalone = not unfinished_owning(ctx, s, r.pos) and (fp == nil or not within_action(ctx, r.pos, fp))
+            if standalone then
+                if remnant_blacklisted(r, black) and not wants_reroll(ctx, mc, r) then
+                    decline(r.id)
+                elseif reachable(ctx, r.pos, 8) and r.distance < nud then
+                    nearest_unprepared, nud = r, r.distance
+                end
+            end
+        end
+    end
+    if nearest_unprepared then
+        out[#out + 1] = {
+            key = "exped_prepare:" .. nearest_unprepared.id, kind = "prepare", label = "Prepare Runes of Aldur remnant",
+            entity_id = nearest_unprepared.id, cell = nearest_unprepared.pos, score = ctx.score(BASE, prio),
+        }
+    end
+    if primary and fp and st.plan and st.plan.index == primary.exc.index then
+        for _, r in ipairs(s.remnants) do
+            if not st.declined[r.id] and passes_slots(mc, r) and st.class[r.id] ~= "Standalone" and in_scope(ctx, r.pos, fp)
+                and desired_for(ctx, mc, r) and not st.plan.remnant_ids[r.id] then
+                core.log("Bot: Expedition plan cleared: new remnant " .. tostring(r.id) .. " in the footprint")
+                clear_plan()
+                break
+            end
+        end
+    end
+    local content = primary and fp and not st.skipped[primary.exc.index] and #(build_targets(ctx, s, primary.pos, fp)) > 0
+    local nearest_standalone, nsd = nil, math.huge
+    for _, r in ipairs(s.remnants) do
+        local lootable = r.state == 6 and r.targetable
+        if not st.declined[r.id] and (lootable or (passes_slots(mc, r) and st.class[r.id] == "Standalone" and actionable(r.state))) and reachable(ctx, r.pos, 0) and r.distance < nsd then
+            nearest_standalone, nsd = r, r.distance
+        end
+    end
+    if nearest_standalone then
+        out[#out + 1] = {
+            key = "exped_standalone:" .. nearest_standalone.id, kind = "standalone", label = "Runes of Aldur", entity_id = nearest_standalone.id,
+            cell = nearest_standalone.pos, score = ctx.score(BASE, prio),
+        }
+    end
+    if primary and content and not detonation_started(primary.entity) then
+        local okS, es = pcall(core.league.expedition.get_state)
+        local placing = okS and type(es) == "table" and (es.placing == true or (es.placed or 0) > 0)
+        out[#out + 1] = {
+            key = "exped_placement:" .. tostring(primary.exc.index), kind = "expedition", label = "Expedition", cell = primary.pos,
+            data = { index = primary.exc.index }, interrupt = placing, score = ctx.score(BASE, prio),
+        }
+    end
+    for idx, rec in pairs(st.records) do
+        local x = det_by_index(s, idx)
+        if x and incomplete_for(ctx, s, x) then
+            if x.entity == nil or not targetable(x.entity) or detonation_started(x.entity) then
+                local anchor = (x.entity and pos_of(x.entity)) or rec.locs[1] or x.det
+                if anchor then
+                    out[#out + 1] = {
+                        key = "exped_cleanup:" .. tostring(idx), kind = "cleanup", label = "Expedition cleanup", cell = anchor,
+                        data = { index = idx }, repeatable = true, interrupt = true, score = ctx.score(BASE, prio),
+                    }
+                end
+            end
+        else
+            st.records[idx] = nil
+        end
+    end
+    if not logbook and objective_open() and primary == nil then
+        local lp = leftover_position(ctx, s)
+        if lp then
+            out[#out + 1] = {
+                key = "exped_leftover", kind = "goto", label = "Going to leftover excavation", cell = lp, data = { near = SCOUT_DISTANCE },
+                repeatable = true, score = ctx.score(BASE, ctx.priority("expedition_leftover")),
+            }
+        else
+            local f = frontier(ctx)
+            if f and not ctx.tasks.blacklist["exped_explore:" .. tostring(f.id)] then
+                out[#out + 1] = {
+                    key = "exped_explore:" .. tostring(f.id), kind = "goto", label = "Exploring for leftover excavation", cell = f.cell,
+                    data = { near = 23 }, score = ctx.score(BASE, ctx.priority("expedition_leftover")),
+                }
+            end
+        end
+    end
+    st.tasks = out
+end
+
+local function logbook_empty(ctx)
+    if st.refresh_at == -math.huge or #st.tasks > 0 or next(st.records) ~= nil then return false end
+    local mc = ctx.mcfg(M.id)
+    local s = snapshot(ctx)
+    if #s.exc == 0 then return false end
+    local sc = scan(ctx)
+    if #sc.monsters > 0 or #sc.chests > 0 or #sc.geodes > 0 then return false end
+    for _, d in ipairs(s.detonators) do
+        if placeable_detonator(ctx, d) and #(build_targets(ctx, s, d.pos, nil)) > 0 then return false end
+    end
+    for _, r in ipairs(s.remnants) do
+        if not st.declined[r.id] then
+            if r.state == 6 and r.targetable then return false end
+            if actionable(r.state) and passes_slots(mc, r) and desired_for(ctx, mc, r) then return false end
+        end
+    end
+    return true
+end
+
+function M.want_exit(ctx)
+    if not in_logbook(ctx) or not ctx.enabled(M) then return nil end
+    if ctx.mcfg(M.id).leave_empty_logbook == false then return nil end
+    if st.leave_at and ctx.now - st.leave_at < REFRESH_MS then return st.leave end
+    st.leave_at = ctx.now
+    local ok, empty = pcall(logbook_empty, ctx)
+    local reason = ok and empty and "logbook has nothing wanted" or nil
+    if reason and not st.leave then core.log("Bot: Expedition logbook has nothing wanted, leaving") end
+    st.leave = reason
+    return reason
+end
+
+function M.propose(ctx, out)
+    if ctx.now - st.refresh_at >= REFRESH_MS then
+        st.refresh_at = ctx.now
+        local ok, err = pcall(refresh, ctx)
+        if not ok then
+            ctx.log_once("expedition refresh", "Bot: expedition refresh failed: " .. tostring(err))
+            st.tasks = {}
+        end
+    end
+    for _, t in ipairs(st.tasks) do
+        local c = {}
+        for k, v in pairs(t) do c[k] = v end
+        out[#out + 1] = c
+    end
+end
+
+local function fight(ctx, task, m, label)
+    local reach = math.max(4, ctx.pilot.reach() * 0.6)
+    local res, why = Move.to(ctx, m.pos, task.key .. ":fight:" .. tostring(m.id), { near = reach })
+    if res == "fail" then
+        ctx.bot.ignore(m.id)
+        return "running", label .. " (unreachable: " .. tostring(why) .. ")"
+    end
+    return "running", label
+end
+
+local function move(ctx, task, cell, suffix, label, near)
+    local res, why = Move.to(ctx, cell, task.key .. ":" .. suffix, { near = near or 6 })
+    if res == "fail" then return "fail", why end
+    return "running", label
+end
+
+local function interact(ctx, task, e, suffix, label)
+    local res, why = ctx.act.interact(ctx, e, task.key .. ":" .. suffix, { retry_ms = 1200 })
+    if res == "fail" then return "fail", why end
+    return "running", label
+end
+
+local function send_once(ctx, key, sig, fn)
+    local p = st.sends[key]
+    if p and p.sig == sig and ctx.now - p.at < SEND_SAFETY_MS then return false end
+    st.sends[key] = { sig = sig, at = ctx.now }
+    fn()
+    return true
+end
+
+local function clear_around(ctx, task, r)
+    local best, bd = nil, math.huge
+    for _, t in ipairs(core.combat.get_threats({ range = 250, limit = 60 }) or {}) do
+        if (t.health_percent == nil or t.health_percent > 0) and t.id and not ctx.bot.is_ignored(t.id) and not is_spirit(t.entity and path_of(t.entity)) then
+            local p = { x = t.x, y = t.y }
+            if dist(p, r.pos) <= CLEAR_RADIUS and reachable(ctx, p, 0) and t.distance < bd then best, bd = { id = t.id, pos = p }, t.distance end
+        end
+    end
+    if best then return fight(ctx, task, best, "Clearing mobs around expedition remnant") end
+    return move(ctx, task, r.pos, "return", "Returning to expedition remnant", 10)
+end
+
+local function blocking_mobs(r)
+    local n = 0
+    for _, t in ipairs(core.combat.get_threats({ range = 250, limit = 60 }) or {}) do
+        if (t.health_percent == nil or t.health_percent > 0) and dist({ x = t.x, y = t.y }, r.pos) <= CLEAR_RADIUS then n += 1 end
+    end
+    return n
+end
+
+local function presence(s)
+    local has_exp = #s.exc > 0
+    local has_alone = false
+    for _, r in ipairs(s.remnants) do
+        if st.class[r.id] == "Standalone" then has_alone = true end
+    end
+    return has_exp, has_alone
+end
+
+local function classify_resolved(ctx, s, r)
+    if st.class[r.id] then return st.class[r.id] end
+    if in_logbook(ctx) or r.state == 8 then return "Expedition" end
+    local has_exp, has_alone = presence(s)
+    if has_exp and not has_alone then return "Expedition" end
+    if has_alone and not has_exp then return "Standalone" end
+    return nil
+end
+
+local function classify_prepared(ctx, s, r)
+    if in_logbook(ctx) then return "Expedition" end
+    if unfinished_owning(ctx, s, r.pos) then return "Expedition" end
+    for _, d in ipairs(s.detonators) do
+        if placeable_detonator(ctx, d) and within_action(ctx, r.pos, footprint(ctx, s, d.pos, d.exc)) then return "Expedition" end
+    end
+    return "Standalone"
+end
+
+local function run_prepare(task, ctx, id, force)
+    local s = snapshot(ctx)
+    local r = s.by_id[id]
+    if not r then return "done", "remnant gone" end
+    local mc = ctx.mcfg(M.id)
+    local state = r.state
+    if not actionable(state) then return "done", "remnant not actionable" end
+    if not force and state == 5 and st.class[id] == nil then return "done", "encounter running" end
+    if not force and not passes_slots(mc, r) then return "done", "slot filter" end
+    local desired
+    if force then desired = choose_recipe(ctx, r, {}, {}) else desired = desired_for(ctx, mc, r) end
+    local panel = panel_open(r)
+    if not force and wants_reroll(ctx, mc, r) then
+        if dist(ctx.pos, r.pos) > 60 then return move(ctx, task, r.pos, "reroll", "Moving to the remnant to reroll", 40) end
+        send_once(ctx, "reroll:" .. id, "reroll", function()
+            local res, why = core.league.expedition.reroll(r.entity)
+            if res then
+                st.rerolled[id] = true
+                core.log("Bot: Expedition remnant " .. tostring(id) .. " rerolled with Liquid Verisium")
+            else
+                core.log("Bot: Expedition reroll refused: " .. tostring(why))
+                if why ~= "too_far" then st.rerolled[id] = true end
+            end
+        end)
+        return "running", "Rerolling expedition remnant recipes"
+    end
+    if desired == nil then
+        if panel then
+            close_panel()
+            return "running", "closing the remnant panel"
+        end
+        if not force then
+            decline(id)
+            return "done", "no wanted recipe"
+        end
+    end
+    local mobs = (state == 0 or state == 5) and blocking_mobs(r) or 0
+    mark_progress(ctx, id, string.format("%s|%s|%d|%s", tostring(state), tostring(r.chosen or ""), mobs, tostring(panel)))
+    if stalled(ctx, id, timeout_ms(ctx)) then
+        core.log("Bot: Expedition abandoning remnant " .. tostring(id) .. " (no progress)")
+        decline(id)
+        return "done", "abandoning expedition remnant (no progress)"
+    end
+    if state == 0 or state == 5 then return clear_around(ctx, task, r) end
+    if state == 6 then
+        local c = classify_resolved(ctx, s, r)
+        if c then
+            set_class(id, c)
+            if panel then
+                close_panel()
+                return "running", "closing the remnant panel"
+            end
+            return "done", "remnant classified as " .. c
+        end
+        return interact(ctx, task, r.entity, "redeem", "Redeeming expedition remnant")
+    end
+    if state ~= 1 and state ~= 2 then return "done", "remnant state " .. tostring(state) end
+    if desired == nil then
+        if not panel then return interact(ctx, task, r.entity, "open", "Opening expedition remnant panel") end
+        return "running", "Waiting for expedition remnant recipes"
+    end
+    if r.chosen ~= desired.recipe then
+        if not panel then return interact(ctx, task, r.entity, "open", "Opening expedition remnant panel") end
+        send_once(ctx, "recipe:" .. id, tostring(r.chosen) .. ">" .. desired.recipe, function()
+            local res, why = core.league.expedition.select_recipe(r.entity, desired.index)
+            if not res then core.log("Bot: Expedition select_recipe refused: " .. tostring(why)) end
+        end)
+        return "running", "Selecting expedition remnant recipe"
+    end
+    if not panel then return interact(ctx, task, r.entity, "open", "Opening expedition remnant panel") end
+    set_class(id, classify_prepared(ctx, s, r))
+    close_panel()
+    return "done", "remnant prepared"
+end
+
+local function run_standalone(task, ctx, id)
+    local s = snapshot(ctx)
+    local r = s.by_id[id]
+    if not r then return "done", "remnant gone" end
+    local lootable = r.state == 6 and r.targetable
+    if not lootable and (not actionable(r.state) or st.class[id] ~= "Standalone") then return "done", "not a standalone remnant" end
+    local state = r.state
+    local mobs = (state == 0 or state == 5) and blocking_mobs(r) or 0
+    mark_progress(ctx, id, string.format("%s|%d|%s", tostring(state), mobs, tostring(panel_open(r))))
+    if stalled(ctx, id, timeout_ms(ctx)) then
+        core.log("Bot: Expedition abandoning remnant " .. tostring(id) .. " (no progress)")
+        decline(id)
+        return "done", "abandoning expedition remnant (no progress)"
+    end
+    if state == 0 or state == 5 then
+        local mon = nearest_monster(ctx)
+        if mon then return fight(ctx, task, mon, "Clearing mobs around expedition remnant") end
+        return move(ctx, task, r.pos, "return", "Returning to expedition remnant", 10)
+    end
+    if state == 6 then return interact(ctx, task, r.entity, "loot", "Taking expedition remnant reward") end
+    if state == 1 or state == 2 then
+        if panel_open(r) then
+            close_panel()
+            return "running", "closing the remnant panel"
+        end
+        if dist(ctx.pos, r.pos) > 20 then
+            if not reachable(ctx, r.pos, 0) then return "done", "remnant unreachable" end
+            return move(ctx, task, r.pos, "approach", "Moving to expedition remnant for detonation", 15)
+        end
+        local p = st.prog[id]
+        if p and p.last_start and ctx.now - p.last_start < START_INTERVAL_MS then return "running", "Waiting to detonate expedition remnant" end
+        mark_started(id)
+        st.prog[id].last_start = ctx.now
+        local res, why = core.league.expedition.start_encounter(r.entity)
+        if not res then
+            core.log("Bot: Expedition start_encounter refused: " .. tostring(why))
+            local w = tostring(why)
+            if w:find("already_started", 1, true) then
+                set_class(id, "Expedition")
+                return "done", "remnant belongs to the expedition chain"
+            end
+            if w:find("finished", 1, true) or w:find("not_owner", 1, true) then
+                decline(id)
+                return "done", "remnant cannot be engraved (" .. w .. ")"
+            end
+        end
+        return "running", "Detonating expedition remnant"
+    end
+    return "done", "remnant state " .. tostring(state)
+end
+
+local function nearest_valid(ctx, exc, det_pos, planned, fm)
+    local last = exc.deployed and exc.deployed[#exc.deployed]
+    local head = last and { x = last.x, y = last.y } or det_pos
+    local range = placement_range(ctx)
+    local best, bd = nil, math.huge
+    local cells = {}
+    for x = planned.x - range, planned.x + range, GRID_SIZE do
+        for y = planned.y - range, planned.y + range, GRID_SIZE do
+            local cx, cy = math.floor(x + 0.5), math.floor(y + 0.5)
+            if dist({ x = cx, y = cy }, head) <= range and not (fm and fm.active and fm.reject(cx, cy, nil, nil)) then cells[#cells + 1] = { x = cx, y = cy } end
+        end
+    end
+    local okV, verdicts = pcall(core.league.expedition.check_placements, cells)
+    if okV and type(verdicts) == "table" and #cells > 0 then
+        for i, v in ipairs(verdicts) do
+            if type(v) == "table" and v.ok == true and v.lands ~= false then
+                local d = dist(cells[i], planned)
+                if d < bd then best, bd = cells[i], d end
+            end
+        end
+        return best
+    end
+    local set = P.reach_build(walkable_fn(ctx), head.x, head.y, range, P.REACH_GRID)
+    for x = planned.x - range, planned.x + range, GRID_SIZE do
+        for y = planned.y - range, planned.y + range, GRID_SIZE do
+            if P.reachable(set, x, y) then
+                local cx, cy = math.floor(x + 0.5), math.floor(y + 0.5)
+                local ok, can = pcall(core.league.expedition.can_place_at, cx, cy)
+                if ok and can == true and not (fm and fm.active and fm.reject(cx, cy, nil, nil)) then
+                    local d = dist({ x = cx, y = cy }, planned)
+                    if d < bd then best, bd = { x = cx, y = cy }, d end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function place_state(idx)
+    local ps = st.place[idx]
+    if not ps then
+        ps = {}
+        st.place[idx] = ps
+    end
+    return ps
+end
+
+local function begin_detonation(task, ctx, s, exc, members)
+    local ps = place_state(exc.index)
+    ps.placement_done = true
+    ps.reanchor = nil
+    local ids = {}
+    local cur = plan_cursor(exc)
+    if st.plan and st.plan.index == exc.index and cur then
+        for i = 1, math.min(cur - 1, #st.plan.plan.placements) do
+            for _, id in ipairs(st.plan.plan.placements[i].coveredTargetIds or {}) do ids[#ids + 1] = id end
+        end
+    end
+    ps.sweep, ps.swept = ids, {}
+    st.records[exc.index] = { locs = record_locs(exc, s, ctx) }
+    for _, m in ipairs(members) do mark_started(m.r.id) end
+end
+
+local function covered_needing_recipe(ctx, s, id)
+    if st.declined[id] then return nil end
+    local r = s.by_id[id]
+    if not r then return nil end
+    local mc = ctx.mcfg(M.id)
+    if not actionable(r.state) or r.state == 6 then return nil end
+    if r.state == 5 and st.class[id] == nil then return nil end
+    if not passes_slots(mc, r) then return nil end
+    local d = desired_for(ctx, mc, r)
+    if not d or r.chosen == d.recipe then return nil end
+    return r
+end
+
+local function set_recipe(ps, ctx, mc, r)
+    local d = desired_for(ctx, mc, r)
+    if not d then return false end
+    local last = ps.recipe
+    local same = last and last.id == r.id and last.recipe == d.recipe
+    local attempts = same and last.attempts or 0
+    if same then
+        if r.chosen ~= nil then return true end
+        if ctx.now - last.at < SEND_SAFETY_MS then return true end
+        if attempts >= 8 then return false end
+    end
+    local res, why = core.league.expedition.select_recipe(r.entity, d.index)
+    if not res then core.log("Bot: Expedition select_recipe refused: " .. tostring(why)) end
+    ps.recipe = { id = r.id, recipe = d.recipe, at = ctx.now, attempts = attempts + 1 }
+    return true
+end
+
+local function resume_plan(ps, ctx)
+    local job = ps.job
+    local started = os.clock()
+    while coroutine.status(job.co) ~= "dead" and os.clock() - started < PLAN_BUDGET_S do
+        local ok, res = coroutine.resume(job.co)
+        if not ok then
+            ps.job = nil
+            core.log_warning("Bot: Expedition planner failed: " .. tostring(res))
+            return "fail", "planner error"
+        end
+        if coroutine.status(job.co) == "dead" then
+            ps.job = nil
+            set_plan(res, job.at_build, job.index)
+            core.log(string.format("Bot: Expedition plan: %d explosives, value %.0f", #res.placements, res.totalValue or 0))
+            return "running", "plan ready"
+        end
+    end
+    return "running", "Planning expedition placement"
+end
+
+local function run_expedition(task, ctx)
+    local s = snapshot(ctx)
+    local mc = ctx.mcfg(M.id)
+    local exc = det_by_index(s, task.data.index)
+    local det = exc and exc.entity
+    local det_pos = det and pos_of(det)
+    if not det or not det_pos or not targetable(det) then return "done", "detonator used" end
+    if detonation_started(det) then return "done", "detonation started" end
+    local ps = place_state(exc.index)
+    local fp = footprint(ctx, s, det_pos, exc)
+    local members = members_of(ctx, s, fp)
+    local prep = remnant_to_prepare(ctx, members, exc.deployed or {})
+    if prep then
+        if set_recipe(ps, ctx, mc, prep) then return "running", "Selecting recipe" end
+        local res, note = run_prepare(task, ctx, prep.id, false)
+        return "running", "Preparing covered remnant before detonation (" .. tostring(note or res) .. ")"
+    end
+    local left = exc.left
+    if left == nil then return move(ctx, task, det_pos, "wait", "Waiting for expedition excavation data", 15) end
+    if not ps.placement_done then
+        if ps.job then return resume_plan(ps, ctx) end
+        local plan = st.plan and st.plan.index == exc.index and st.plan.plan or nil
+        if plan == nil and left > 0 then
+            local params = plan_params(ctx, s, { pos = det_pos }, exc, fp)
+            ps.job = {
+                co = coroutine.create(function() return P.solve_all(params) end),
+                at_build = #(exc.deployed or {}), index = exc.index,
+            }
+            return resume_plan(ps, ctx)
+        end
+        if plan then
+            if plan.blockedByRelicBlacklist then
+                st.skipped[exc.index] = true
+                return "done", "Expedition skipped: blacklist blocks all safe placements"
+            end
+            local cursor = plan_cursor(exc)
+            local ra = ps.reanchor
+            if ra and (ra.plan ~= plan or cursor > ra.cursor) then
+                ps.reanchor = nil
+                ra = nil
+            end
+            local placement = (ra and ra.cursor == cursor and ra.placement) or plan.placements[cursor]
+            if left > 0 and placement then
+                local okS, es = pcall(core.league.expedition.get_state)
+                es = okS and type(es) == "table" and es or {}
+                if es.placing ~= true and (es.placed or 0) > 0 then
+                    begin_detonation(task, ctx, s, exc, members)
+                    return "running", "placement mode ended with explosives down"
+                end
+                if es.placing ~= true then
+                    return interact(ctx, task, det, "placing", "Entering placement mode")
+                end
+                local count = #(exc.deployed or {})
+                local pend = ps.pending
+                if pend and count == pend.count and ctx.now - pend.at < SEND_SAFETY_MS then
+                    return "running", "Waiting for the explosive to land"
+                end
+                ps.pending = nil
+                local planned = { x = math.floor(placement.x + 0.5), y = math.floor(placement.y + 0.5) }
+                local loc = planned
+                if not placement_ok(planned.x, planned.y) then
+                    local fb = nearest_valid(ctx, exc, det_pos, planned, plan.forbiddenModel)
+                    if not fb then
+                        core.log(string.format("Bot: Expedition no valid placement near (%d, %d), detonating the placed chain", planned.x, planned.y))
+                        begin_detonation(task, ctx, s, exc, members)
+                        return "running", "no valid placement left"
+                    end
+                    loc = fb
+                end
+                if loc ~= planned then
+                    local nxt = plan.placements[cursor + 1]
+                    if nxt and dist(loc, nxt) > placement_range(ctx) then
+                        local placed = {}
+                        for _, p in ipairs(exc.deployed or {}) do placed[#placed + 1] = { x = p.x, y = p.y } end
+                        placed[#placed + 1] = { x = loc.x, y = loc.y }
+                        local params = plan_params(ctx, s, { pos = det_pos }, exc, fp)
+                        params.origin = { x = loc.x, y = loc.y }
+                        params.targets = plan.targets
+                        params.placed = placed
+                        params.explosivesLeft = left - 1
+                        params.forbiddenModel = plan.forbiddenModel
+                        params.forbiddenTargetIndices = nil
+                        local re = P.solve_next(params)
+                        if re then ps.reanchor = { plan = plan, cursor = cursor + 1, placement = re } end
+                    end
+                end
+                local fm = plan.forbiddenModel
+                if fm and fm.active and fm.reject(loc.x, loc.y, nil, nil) then
+                    core.log("Bot: Expedition refusing forbidden placement")
+                    return "done", "forbidden placement refused"
+                end
+                if dist(ctx.pos, loc) > placement_range(ctx) then
+                    return move(ctx, task, loc, "toward", "Moving into placement range", placement_range(ctx) - 10)
+                end
+                local res, why = core.league.expedition.place(loc.x, loc.y)
+                if res and res.sent then
+                    ps.pending = { count = count, at = ctx.now }
+                elseif why == "not_placing" then
+                    if count > 0 then
+                        begin_detonation(task, ctx, s, exc, members)
+                        return "running", "placement mode ended with explosives down"
+                    end
+                    return interact(ctx, task, det, "placing", "Entering placement mode")
+                elseif why == "bad_cell" then
+                    core.log(string.format("Bot: Expedition cell (%d, %d) refused by the client", loc.x, loc.y))
+                end
+                return "running", "Placing expedition explosive (" .. tostring(left) .. " left)"
+            end
+        end
+        begin_detonation(task, ctx, s, exc, members)
+        return "running", "placement done"
+    end
+    local sweep = ps.sweep or {}
+    for _, id in ipairs(sweep) do
+        if not ps.swept[id] then
+            local r = covered_needing_recipe(ctx, s, id)
+            if r then
+                local res, note = run_prepare(task, ctx, id, false)
+                if res == "done" then ps.swept[id] = true end
+                return "running", "Setting plan-covered remnant before detonation (" .. tostring(note) .. ")"
+            end
+            ps.swept[id] = true
+        end
+    end
+    if #(exc.deployed or {}) == 0 then
+        st.skipped[exc.index] = true
+        st.records[exc.index] = nil
+        return "done", "nothing worth placing"
+    end
+    return interact(ctx, task, det, "detonate", "Detonating expedition")
+end
+
+local function finish_cleanup(idx, members)
+    for _, m in ipairs(members) do decline(m.r.id) end
+    st.records[idx] = nil
+    clear_progress("cleanup:" .. tostring(idx))
+    st.skipped[idx] = true
+end
+
+local function run_cleanup(task, ctx)
+    local s = snapshot(ctx)
+    local idx = task.data.index
+    local rec = st.records[idx]
+    local exc = det_by_index(s, idx)
+    if not rec or not exc then return "done", "no detonation record" end
+    local det = exc.entity
+    if det and targetable(det) and not detonation_started(det) then return "done", "detonator not used yet" end
+    local cluster = det and exc.det and footprint(ctx, s, exc.det, exc) or rec.locs
+    local members = members_of(ctx, s, cluster)
+    local anchor = (det and pos_of(det)) or rec.locs[1] or (members[1] and members[1].r.pos)
+    local geode = reachable_geode(ctx)
+    if geode then return interact(ctx, task, geode.entity, "geode", "Interacting with the Verisium Geode") end
+    local reason, target = incomplete(ctx, s, exc, rec.locs, members)
+    if reason == nil then
+        finish_cleanup(idx, members)
+        return "done", "expedition finished"
+    end
+    local pkey = "cleanup:" .. tostring(idx)
+    mark_progress(ctx, pkey, string.format("cleanup|%s|%d", reason, #members))
+    if stalled(ctx, pkey, timeout_ms(ctx)) then
+        core.log("Bot: Expedition abandoning cleanup of excavation " .. tostring(idx) .. " (stalled on " .. reason .. ")")
+        finish_cleanup(idx, members)
+        return "done", "cleanup abandoned"
+    end
+    local mon = nearest_monster(ctx)
+    if mon then return fight(ctx, task, mon, "Clearing expedition monsters") end
+    for _, m in ipairs(members) do
+        local state = m.r.state
+        if m.r.targetable and state ~= 0 and state ~= 1 and state ~= 2 and state ~= 5 then
+            return interact(ctx, task, m.r.entity, "loot:" .. m.r.id, "Taking expedition remnant reward")
+        end
+    end
+    local list = live_explosives(s, exc.det, exc, placement_range(ctx))
+    local fr = chain_frontier(list)
+    if fr then
+        local ap = approach_point(ctx, fr.pos, CHAIN_STANDOFF)
+        if ap then return move(ctx, task, ap, "chain", "Following expedition chain frontier", 8) end
+        return "running", "At the expedition chain frontier"
+    end
+    if reason == "unreachable_remnant" and target then return move(ctx, task, target.pos, "remnant", "Moving to expedition remnants", 10) end
+    if reason == "lootable_remnant" and target then return interact(ctx, task, target.entity, "loot2:" .. target.id, "Taking expedition remnant reward") end
+    if #members > 0 then return move(ctx, task, members[1].r.pos, "members", "Moving to expedition remnants", 10) end
+    if anchor then return move(ctx, task, anchor, "anchor", "Moving to expedition anchor", 10) end
+    return "running", "waiting on " .. reason
+end
+
+function M.run(task, ctx)
+    if task.kind == "scout" then
+        if (st.closest[task.data.id] or math.huge) <= SCOUT_DISTANCE then return "done", "scouted" end
+        local res, why = Move.to(ctx, task.cell, task.key, { near = 10 })
+        if res == "fail" then return "fail", why end
+        if res == "arrived" then st.closest[task.data.id] = 0 end
+        return "running", "scouting"
+    end
+    if task.kind == "goto" then
+        local res, why = Move.to(ctx, task.cell, task.key, { near = task.data and task.data.near or 10 })
+        if res == "fail" then return "fail", why end
+        if res == "arrived" then return "done", "reached" end
+        return "running", task.label
+    end
+    if task.kind == "prepare" then return run_prepare(task, ctx, task.entity_id, false) end
+    if task.kind == "standalone" then return run_standalone(task, ctx, task.entity_id) end
+    if task.kind == "expedition" then return run_expedition(task, ctx) end
+    if task.kind == "cleanup" then return run_cleanup(task, ctx) end
+    local e = core.object_manager.get_entity(task.entity_id)
+    if not e then return "done", "gone" end
+    if task.kind == "monster" then
+        if not alive(e) then return "done", "killed" end
+        local p = pos_of(e)
+        if not p then return "done", "gone" end
+        return fight(ctx, task, { id = task.entity_id, pos = p }, "Expedition Monster")
+    end
+    if task.kind == "chest" then
+        local okO, opened = pcall(e.is_opened, e)
+        if (okO and opened == true) or not targetable(e) then return "done", "opened" end
+    elseif task.kind == "geode" then
+        if not targetable(e) then return "done", "used" end
+    end
+    return interact(ctx, task, e, "use", task.label)
+end
+
+local function auto_fill(mc)
+    local ok, rows = pcall(core.data.sql, "SELECT Id FROM gd_Expedition2Recipes")
+    if not ok or type(rows) ~= "table" then return 0, 0 end
+    local ctx = { now = core.get_update_time() }
+    local pmin, bmax = tonumber(mc.auto_pref_min) or 0, tonumber(mc.auto_black_max) or 0
+    local pref, black = {}, {}
+    for _, row in ipairs(rows) do
+        local id = row.Id
+        if type(id) == "string" and id ~= "" then
+            local v = recipe_value(ctx, id)
+            if pmin > 0 and v >= pmin then pref[#pref + 1] = { id = id, v = v } end
+            if bmax > 0 and v > 0 and v <= bmax then black[#black + 1] = id end
+        end
+    end
+    table.sort(pref, function(a, b) return a.v > b.v end)
+    local ids = {}
+    for i, p in ipairs(pref) do ids[i] = p.id end
+    if pmin > 0 then mc.preference = table.concat(ids, ", ") end
+    if bmax > 0 then mc.blacklist = table.concat(black, ", ") end
+    Store.touch()
+    return #ids, #black
+end
+
+local fill_note = nil
+
+function M.settings(mc, W)
+    W.number(mc, "auto_pref_min", "Auto-fill: preferred from", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at least this go to the preferred list; 0 = leave it alone" })
+    W.number(mc, "auto_black_max", "Auto-fill: blacklist up to", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at most this go to the blacklist; 0 = leave it alone" })
+    if core.ui.kit.button("Auto-fill", { kind = "secondary" }) then
+        local np, nb = auto_fill(mc)
+        fill_note = string.format("%d preferred, %d blacklisted (prices still loading count as 0 - press again later)", np, nb)
+    end
+    if fill_note then core.ui.kit.text(fill_note, { muted = true }) end
+    W.text(mc, "preference", "Preferred recipes", "Expedition2Recipes Ids in order of preference, comma separated")
+    W.text(mc, "blacklist", "Blacklisted recipes", "Expedition2Recipes Ids never to engrave, comma separated")
+    W.toggle(mc, "reroll", "Reroll weak remnants", "Uses one Liquid Verisium per remnant when no preferred recipe is offered")
+    if mc.reroll then
+        W.number(mc, "reroll_below", "Reroll below", { min = 0, max = 1000, unit = "ex", detail = "Also reroll when the best recipe is worth less; 0 = off" })
+    end
+    W.number(mc, "min_slots", "Minimum sockets", { min = 0, max = 10, detail = "0 = off" })
+    W.number(mc, "max_slots", "Maximum sockets", { min = 0, max = 10, detail = "0 = off" })
+    W.toggle(mc, "leave_empty_logbook", "Leave logbooks with nothing wanted", "In an Expedition logbook, leaves the area once no wanted remnant, marker or object is left")
+    W.number(mc, "remnant_timeout", "Remnant timeout", { min = 30, max = 900, unit = "s", detail = "Give up a remnant or a cleanup without progress after this long" })
+    W.set(mc, "skip_targets", "Skip these targets", M.TARGET_NAMES, "The planner ignores these markers and objects")
+    W.text(mc, "relic_always", "Relics: always take upsides", "Mod Ids (ExpeditionRelicUpside...), comma separated")
+    W.text(mc, "relic_preferred", "Relics: preferred upsides", "Mod Ids (ExpeditionRelicUpside...), comma separated")
+    W.text(mc, "relic_blacklist", "Relics: blacklisted downsides", "Mod Ids (ExpeditionRelicDownside...); explosions never touch these relics")
+end
+
+return M

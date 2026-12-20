@@ -4,6 +4,7 @@ local KNOWN_RADIUS = 25
 local QUIET_MS = 10000
 
 local known = { spots = {}, last = -math.huge }
+local logged_arena = {}
 
 local function near_known(p)
     for _, k in ipairs(known.spots) do
@@ -35,18 +36,35 @@ local M = Pickup.module({
     defaults = { enabled = true, radius = 60 },
     scan = function(ctx, mc)
         local out = {}
-        if ctx.now - known.last < QUIET_MS then return out end
+        local quiet = ctx.now - known.last < QUIET_MS
         local clear = ctx.bot.by_id.clear
-        if clear and clear.floor_open() then return out end
+        local floor_open = clear and clear.floor_open()
+        local boss_alive = clear and clear.boss_state and clear.boss_state() ~= "dead"
+        if boss_alive and clear.boss_spot then
+            local spot = clear.boss_spot()
+            if spot then
+                local okR, r = pcall(core.nav.is_reachable, { x = spot.x, y = spot.y }, 25)
+                if okR and r == true then boss_alive = false end
+            end
+        end
         local area_id = ctx.area:get_id()
-        for _, e in ipairs(core.object_manager.get_entities({ max_distance = mc.radius }) or {}) do
+        for _, e in ipairs(core.object_manager.get_entities({ max_distance = math.max(mc.radius or 120, 150) }) or {}) do
             local kind = e:get_kind()
             if kind ~= "monster" and kind ~= "item" and kind ~= "chest" and kind ~= "player" and kind ~= "npc" then
+                local path = tostring(e:get_path() or "")
+                local okA, raw = pcall(e.get_area_transition, e)
+                local name = tostring(e:get_name() or (okA and raw and raw.label) or "")
+                local arena = (name:lower():find("arena", 1, true) or path:lower():find("arena", 1, true)) and boss_alive
                 local t = local_transition(e, area_id)
                 local p = e:get_position()
-                if t and not t.lands and p and not near_known(p) then
-                    local name = e:get_name() or t.label or "Stairs"
-                    out[#out + 1] = Pickup.entity_row(e, "Take " .. tostring(name), 120)
+                if okA and raw and arena and not t and not logged_arena[path] then
+                    logged_arena[path] = true
+                    core.log("Bot: arena transition is not local: " .. path .. " kind=" .. tostring(raw.kind) .. " area=" .. tostring(raw.area) .. " ready=" .. tostring(raw.ready))
+                end
+                if t and p and (arena or (not quiet and not floor_open and not t.lands and not near_known(p))) and not path:find("BossElevatorTransitionUp", 1, true) then
+                    local row = Pickup.entity_row(e, "Take " .. (name ~= "" and name or "Stairs"), arena and 300 or 120)
+                    if row and arena then row.interrupt = true end
+                    out[#out + 1] = row
                 end
             end
         end

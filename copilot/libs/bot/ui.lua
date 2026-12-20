@@ -5,6 +5,8 @@ local Move = require("bot.move")
 local Rules = require("bot.rules")
 local Items = require("bot.items")
 local W = require("bot.widgets")
+local Atlas = require("bot.atlas")
+local Progression = require("bot.progression")
 
 local UI = {}
 
@@ -60,12 +62,14 @@ end
 
 local function header(theme)
     local c = Store.cfg()
-    kit.grid(4, function(i)
+    kit.grid(5, function(i)
         if i == 1 then
-            kit.stat("Bot", Bot.running and "RUNNING" or "STOPPED")
+            kit.stat("Bot", Bot.running and "RUNNING" or "STOPPED", { unit = Bot.phase })
         elseif i == 2 then
-            kit.stat("Phase", Bot.phase)
+            kit.stat("Clearing", tostring(c.strategy or "-"))
         elseif i == 3 then
+            kit.stat("Atlas", tostring(Store.module("device").strategy or "Default"))
+        elseif i == 4 then
             local m = Bot.map
             kit.stat("Map", m and tostring(m.name) or "-", { unit = m and W.fmt_time((core.get_update_time() - m.started) / 1000) or nil })
         else
@@ -134,7 +138,7 @@ local function strategy_row()
         names[i] = st.name
         if st.name == c.strategy then index = i end
     end
-    kit.field("Strategy", function()
+    kit.field("Clearing strategy", function()
         local ch, i = kit.dropdown("bot_strategy", names, index)
         if ch then Bot.apply_strategy(names[i]) end
     end, { detail = Bot.STRATEGIES[index] and Bot.STRATEGIES[index].text or nil })
@@ -144,7 +148,7 @@ local function draw_home(theme)
     local c = Store.cfg()
     kit.columns({ 1, 1 }, function(col)
         if col == 1 then
-            kit.card("Profile and strategy", function()
+            kit.card("Profile and clearing strategy", function()
                 profile_row()
                 strategy_row()
             end)
@@ -157,9 +161,12 @@ local function draw_home(theme)
                 W.toggle(cl, "kill_rares", "Kill all rares seen")
                 W.toggle(cl, "kill_nearby", "Kill monsters nearby")
                 W.number(cl, "nearby_distance", "Nearby means within", { min = 5, max = 150, unit = "cells" })
+                W.number(cl, "mob_limit", "Limit number of mobs", { min = 0, max = 500, detail = "How many nearby monsters are targeted at once; 0 = no limit" })
+                W.number(cl, "fight_distance", "Fight distance", { min = 0, max = 80, unit = "cells", detail = "How close to walk to a target before fighting; 0 = the range of your skills" })
                 W.number(cl, "wake_radius", "Circle around a sleeping boss", { min = 8, max = 80, unit = "cells", detail = "Radius to walk around a boss that has not woken up yet" })
                 W.number(cl, "max_deaths", "Leave after deaths", { min = 1, max = 10 })
                 W.toggle(cl, "leave_when_full", "Leave when the inventory is full")
+                W.toggle(cl, "town_when_full", "Come back after stashing (town run)")
             end)
         else
             kit.card("Current map", function()
@@ -214,14 +221,67 @@ local function module_card(m)
     core.imgui.pop_id()
 end
 
-local function draw_modules()
+local selected_module = nil
+
+local MODULE_ICONS = {
+    abyss = { "layers" },
+    breach = { "radar" },
+    breakables = { "sword" },
+    checkpoints = { "map-pin" },
+    chests = { "package" },
+    delirium = { "brain" },
+    doors = { "key" },
+    essence = { "gem" },
+    exiles = { "user" },
+    expedition = { "rocket" },
+    monoliths = { "library" },
+    remnants = { "flask-conical" },
+    revive = { "heart-pulse" },
+    ritual = { "skull" },
+    shrines = { "sparkles" },
+    specials = { "puzzle" },
+    strongbox = { "lock" },
+    transitions = { "move" },
+    vaal = { "blocks" },
+    waypoints = { "compass" },
+    wildwood = { "wand-sparkles" },
+}
+
+local function module_icon(m)
+    for _, name in ipairs(MODULE_ICONS[m.id] or {}) do
+        local v = W.icon(name)
+        if v then return v end
+    end
+    return W.icon(m.icon) or W.icon("sparkles")
+end
+
+local function draw_modules(theme)
     local list = {}
     for _, m in ipairs(Bot.modules) do
         if m.scope == "map" and m.id ~= "loot" and m.id ~= "clear" then list[#list + 1] = m end
     end
-    kit.columns({ 1, 1 }, function(col)
-        for i, m in ipairs(list) do
-            if (i % 2 == 1) == (col == 1) then module_card(m) end
+    if #list == 0 then return end
+    table.sort(list, function(a, b) return tostring(a.name) < tostring(b.name) end)
+    local current = list[1]
+    for _, m in ipairs(list) do
+        if m.id == selected_module then current = m end
+    end
+    selected_module = current.id
+    kit.columns({ 1, 2 }, function(col)
+        if col == 1 then
+            kit.card("Modules", function()
+                for _, m in ipairs(list) do
+                    local on = Bot.enabled(m)
+                    if kit.item("modtab_" .. m.id, m.name, {
+                        icon = module_icon(m), selected = m.id == current.id,
+                        dot = on and theme.success or theme.muted, detail = on and "on" or "off",
+                    }) then
+                        selected_module = m.id
+                    end
+                end
+            end)
+        else
+            module_card(current)
         end
     end)
 end
@@ -411,6 +471,10 @@ local function rule_body(id, rule, opts)
         local tch, t = W.tab_picker("tabs", rule.tabs or "", "Dump tabs")
         if tch then rule.tabs = t; Store.touch() end
     end
+    if opts and opts.extra then
+        kit.space(6)
+        opts.extra(rule)
+    end
     kit.space(6)
     core.imgui.pop_id()
 end
@@ -467,9 +531,11 @@ local function draw_loot()
         kit.grid(2, function(i)
             if i == 1 then
                 W.toggle(mc, "enabled", "Pick up loot")
-                W.toggle(mc, "apply_filter", "Take what the loot filter shows", "Your in-game item filter, on top of the rules")
+                W.toggle(mc, "apply_filter", "Take what the loot filter shows", "Only items your in-game filter shows AND the rules accept")
                 W.toggle(mc, "overlay", "Mark wanted items on the ground")
             else
+                W.toggle(mc, "gold_pickup", "Pick up gold")
+                W.toggle(mc, "uniques_all", "Pick up all uniques")
                 W.number(mc, "gold", "Gold piles from", { min = 0, max = 100000, step = 50 })
                 W.number(mc, "min_value", "Anything worth at least", { min = 0, max = 1000, decimals = 2, step = 0.05, unit = "div", detail = "Market price; 0 = off" })
                 W.number(mc, "radius", "Search radius", { min = 10, max = 200, unit = "cells" })
@@ -492,7 +558,7 @@ end
 local function draw_stash()
     local sm = Store.module("stash")
     local vm = Store.module("vendor")
-    local ch, i = kit.segmented("stash_view", { "Stashing", "Vendoring" }, view.stash)
+    local ch, i = kit.segmented("stash_view", { "Stashing", "Vendoring", "Merchant", "Exchange", "Guild", "Reforge" }, view.stash)
     if ch then view.stash = i end
     kit.space(4)
     if view.stash == 1 then
@@ -516,6 +582,34 @@ local function draw_stash()
             kit.text("The first matching rule decides the tab. Items without a rule go to the dump tabs.", { muted = true })
             rules_list("stash_rules", sm.rules, "Send to a tab when", { tabs = true })
         end)
+    elseif view.stash == 3 then
+        local mm = Store.module("merchant")
+        if Bot.by_id.merchant then module_card(Bot.by_id.merchant) end
+        kit.card("Merchant rules", function()
+            kit.text("Items matching a rule are taken from the stash and listed in your Merchant's Tab. Only in your own hideout.", { muted = true })
+            local mch, v = kit.segmented("merchant_view", { "List (" .. #mm.rules .. ")", "Never list (" .. #mm.ignore .. ")" }, view.merchant or 1)
+            if mch then view.merchant = v end
+            if (view.merchant or 1) == 1 then
+                rules_list("merchant_rules", mm.rules, "List when", { extra = function(rule)
+                    kit.text("PRICE", { muted = true })
+                    W.number(rule, "price", "Price", { min = 0, max = 100000, decimals = 2, step = 1 })
+                    W.segmented(rule, "currency", "Currency", { "divine", "exalted", "chaos", "annul" })
+                    W.toggle(rule, "fixed", "Fixed price (never reprice)")
+                    W.toggle(rule, "any_stash", "Take from any stash tab")
+                    if not rule.any_stash then W.tabs(rule, "stash_tabs", "From stash tabs", nil, "None") end
+                    W.toggle(rule, "any_merchant", "Any merchant tab")
+                    if not rule.any_merchant then W.text(rule, "merchant_tabs", "Merchant tabs", "Comma separated tab names") end
+                end })
+            else
+                rules_list("merchant_ignore", mm.ignore, "Never list when")
+            end
+        end)
+    elseif view.stash == 4 then
+        if Bot.by_id.exchange then module_card(Bot.by_id.exchange) end
+    elseif view.stash == 5 then
+        if Bot.by_id.guildrestock then module_card(Bot.by_id.guildrestock) end
+    elseif view.stash == 6 then
+        if Bot.by_id.reforge then module_card(Bot.by_id.reforge) end
     else
         kit.card("Vendoring", function()
             kit.callout("warning", "Every item that matches a sell rule is sold, also from your main inventory. Check your rules.")
@@ -533,6 +627,45 @@ local function draw_stash()
     end
 end
 
+local prog_view = { group = nil }
+
+local function draw_progression(dm)
+    local p = Progression.settings(dm)
+    kit.card("Atlas Progression", function()
+        local names, problems = {}, 0
+        for _, g in ipairs(Progression.GROUPS) do
+            for _, s in ipairs(g.states) do
+                if Progression.enabled(p, g, s) and not s.disabled and not s.done() and Progression.errors(s) then problems += 1 end
+            end
+            names[#names + 1] = g.name
+        end
+        if problems > 0 then
+            kit.callout("warning", "Some progression steps need other settings and will not finish until those are changed. Check the steps marked below.")
+        end
+        prog_view.group = prog_view.group or names[1]
+        W.choice(prog_view, "group", "Group", names)
+        for _, g in ipairs(Progression.GROUPS) do
+            if g.name == prog_view.group then
+                core.imgui.push_id("prog_" .. g.name)
+                W.toggle(p.groups, g.name, "Run " .. g.name)
+                local cur = Progression.current(g)
+                for _, s in ipairs(g.states) do
+                    local errs = Progression.errors(s)
+                    if s.disabled then
+                        kit.kv(s.name, s.done() and "done" or ("not supported" .. (s.reason and (": " .. s.reason) or "")))
+                    else
+                        local status = s.done() and "done" or (p.states[g.name][s.name] ~= true and "skipped" or (s == cur and "next" or "open"))
+                        local detail = status
+                        if errs and not s.done() then detail = status .. ", " .. table.concat(errs, "; ") end
+                        W.toggle(p.states[g.name], s.name, s.name, detail)
+                    end
+                end
+                core.imgui.pop_id()
+            end
+        end
+    end)
+end
+
 local function draw_atlas()
     local dm = Store.module("device")
     local Device = Bot.by_id.device
@@ -540,17 +673,55 @@ local function draw_atlas()
         if col == 1 then
             kit.card("Map device", function()
                 W.toggle(dm, "enabled", "Open the next map by itself")
+                W.choice(dm, "strategy", "Atlas strategy", Atlas.STRATEGIES, Atlas.TEXT[dm.strategy or "Default"])
+                if dm.strategy == "Biome Farmer" then
+                    W.text(dm, "biomes", "Biomes", "Comma separated biome names, e.g. Forest, Desert, Swamp")
+                end
+                if dm.strategy == "Biome Farmer" or dm.strategy == "Cleansed Farmer" then
+                    W.number(dm, "cost_limit", "Walk at most", { min = 1, max = 20, unit = "maps" })
+                    W.toggle(dm, "skip_attempted", "Skip target maps already tried")
+                end
+                if dm.strategy == "Deliriousness Farmer" then
+                    W.number(dm, "max_delirium", "Deliriousness up to", { min = 0, max = 500 })
+                end
+                if dm.strategy == "Jade Isles Rusher" then
+                    W.toggle(dm, "jade_only_unlock", "Only unlock The Jade Isles", "Walks to The Jade Isles until they are open, but does not run them")
+                end
+                if dm.strategy == "Jade Isles Rusher" or dm.strategy == "Atlas Progression" then
+                    W.number(dm, "attempted_cost", "Attempted map cost", { min = 1, max = 10, step = 0.1, decimals = 2, detail = "Path cost of maps already tried. A normal map costs 1.00" })
+                end
+                if dm.strategy == "Manual Map Clearer" then
+                    kit.callout("info", "This mode only clears the map for you when inside. It never starts maps: you juice and open the map, the bot walks into your portal.")
+                    W.toggle(dm, "manual_exit", "Exit the map when done", "Off = waits in the map until you leave it yourself")
+                end
                 W.toggle(dm, "prefer_unattempted", "Prefer maps not tried yet")
                 W.toggle(dm, "avoid_corrupted", "Skip corrupted nodes")
+                W.text(dm, "map_filter", "Map filter", "Map names never to run, comma separated (e.g. Ghetto, Sun Temple)")
+                W.toggle(dm, "prefer_points", "Prefer passive point maps", "Favours nodes whose boss grants an Atlas passive point (any sub tree that is not full)")
+                W.toggle(dm, "sacred_bloom", "Apply Sacred Bloom", "Uses a Sacred Bloom from the inventory on an Atlas node with wisps, once per node")
+                W.number(dm, "atlas_load_limit_s", "Atlas load time limit", { min = 5, max = 120, unit = "s", detail = "How long to wait for more Atlas nodes to load" })
+                W.number(dm, "atlas_node_limit", "Atlas node limit", { min = 100, max = 20000, detail = "At most this many nodes are loaded and considered, nearest first" })
+                W.toggle(dm, "allow_unique", "Allow unique maps on the way")
+                W.toggle(dm, "allow_citadels", "Allow Citadels on the way")
                 W.text(dm, "prefer_content", "Prefer content", "Comma separated, e.g. Breach, Ritual, Boss")
                 W.tabs(dm, "waystone_tabs", "Waystone stash tabs", "None picked = every map tab", "Every map tab")
+                W.text(dm, "global_blacklist", "Never run maps with", "Comma separated mod words, checked on every waystone")
+                W.toggle(dm, "stash_currency", "Take crafting currency from the stash")
+                W.toggle(dm, "vendor_unmatched", "Vendor waystones no spec matches")
+                W.toggle(dm, "vendor_blacklisted", "Vendor waystones with blacklisted mods")
+                W.toggle(dm, "preroll_stash", "Pre-roll waystones in the stash")
+                if dm.preroll_stash then
+                    W.number(dm, "preroll_cap", "Pre-roll at most", { min = 1, max = 60, unit = "waystones" })
+                end
                 if Device then
                     local step, note, node = Device.status()
                     kit.kv("Step", tostring(step) .. (note and ("  (" .. note .. ")") or ""))
                     kit.kv("Next map", node and node.name or "-")
                 end
             end)
+            if dm.strategy == "Atlas Progression" then draw_progression(dm) end
             kit.card("Tablets", function()
+                W.segmented(dm, "tablet_exalt", "Exalt tablets", { "off", "matching", "potential" }, "potential = also tablets that can still reach the wanted mods")
                 for i, t in ipairs(dm.tablets) do
                     core.imgui.push_id("tablet" .. i)
                     kit.field("Slot " .. i, function()
@@ -560,32 +731,60 @@ local function draw_atlas()
                         local tch, s = kit.input("tab_txt_" .. i, t.contains or "", { hint = "name or mod contains (empty = any)" })
                         if tch then t.contains = s; Store.touch() end
                     end)
+                    if t.enabled then
+                        W.text(t, "type", "Tablet type", "Any, or a word of the base name, e.g. Breach, Ritual, Delirium")
+                        W.text(t, "blacklist", "Blacklisted mods", "Comma separated words")
+                        W.toggle(t, "optional", "Optional (run the map without it)")
+                        W.toggle(t, "roll", "Roll it with currency")
+                        W.segmented(t, "regal", "Regal", { "off", "match", "complete" })
+                    end
                     core.imgui.pop_id()
                 end
             end)
         else
             kit.card("Waystone specs (tried from top to bottom)", function()
+                local Ways = require("bot.waystones")
+                W.segmented(dm, "spec_list", "Spec list", { "Normal", "Attempted" }, "Attempted is used for Atlas nodes already tried; when it has no enabled spec, Normal is used")
+                local attempted = dm.spec_list == "Attempted"
+                local list = attempted and Ways.attempted_list(dm) or dm.specs
+                if attempted and #list == 0 then
+                    kit.callout("info", "No attempted specs: attempted nodes use the Normal list.")
+                end
                 local remove = nil
-                for i, sp in ipairs(dm.specs) do
-                    core.imgui.push_id("spec" .. i)
+                for i, sp in ipairs(list) do
+                    core.imgui.push_id((attempted and "aspec" or "spec") .. i)
                     kit.section(i .. ". " .. tostring(sp.name))
                     W.text(sp, "name", "Name")
                     W.text(sp, "tiers", "Tiers", "e.g. 5-16 or 1,2,3")
                     W.segmented(sp, "rarity", "Target rarity", { "normal", "magic", "rare" })
                     W.toggle(sp, "preroll", "Pre-roll to the target rarity", "Transmutation / Alchemy / Regal")
-                    W.toggle(sp, "exalt", "Exalt rare ones up to 6 mods")
+                    W.toggle(sp, "keep", "Keep", "Waystones matching this spec are never vendored")
+                    W.toggle(sp, "exalt", "Exalt rare ones")
+                    if sp.exalt then
+                        W.number(sp, "exalt_max", "Exalt up to", { min = 4, max = 6, unit = "mods" })
+                    end
+                    W.toggle(sp, "vaal", "Corrupt with a Vaal Orb")
+                    W.toggle(sp, "omen_rolling", "Reroll bad mods with Chaos + omens")
+                    if sp.omen_rolling then
+                        W.text(sp, "omens", "Omens", "Comma separated omen names")
+                    end
                     W.segmented(sp, "prefer", "Prefer", { "highest", "lowest" })
+                    W.number(sp, "min_item_rarity", "Min item rarity", { min = 0, max = 300, unit = "%" })
+                    W.number(sp, "min_monster_rarity", "Min monster rarity", { min = 0, max = 300, unit = "%" })
+                    W.number(sp, "min_pack_size", "Min pack size", { min = 0, max = 300, unit = "%" })
+                    W.number(sp, "min_monster_effectiveness", "Min monster effectiveness", { min = 0, max = 300, unit = "%" })
+                    W.number(sp, "min_waystone_drop", "Min waystone drop chance", { min = 0, max = 1000, unit = "%" })
                     W.text(sp, "required", "Required mods", "Comma separated words the mods must contain")
                     W.text(sp, "blacklist", "Blacklisted mods", "Comma separated words the mods must not contain")
                     if kit.button("Remove spec " .. i, { kind = "ghost", icon = W.icon("trash-2") }) then remove = i end
                     core.imgui.pop_id()
                 end
                 if remove then
-                    table.remove(dm.specs, remove)
+                    table.remove(list, remove)
                     Store.touch()
                 end
                 if kit.button("Add spec", { kind = "secondary", icon = W.icon("plus") }) then
-                    dm.specs[#dm.specs + 1] = { name = "New spec", tiers = "1-16", rarity = "rare", required = "", blacklist = "", preroll = false, exalt = false, prefer = "highest" }
+                    list[#list + 1] = { name = "New spec", tiers = "1-16", rarity = "rare", required = "", blacklist = "", preroll = false, exalt = false, prefer = "highest", keep = false }
                     Store.touch()
                 end
             end)
@@ -602,11 +801,17 @@ local function draw_combat()
                 local before = e.enabled
                 W.toggle(e, "enabled", "Evade danger", "Steps out of ground effects, slams and projectiles")
                 W.number(e, "distance", "Keep away from monsters", { min = 0, max = 80, unit = "cells" })
-                W.toggle(e, "white", "Evade white monsters")
-                W.toggle(e, "magic", "Evade magic monsters")
-                W.toggle(e, "rare", "Evade rare monsters")
-                W.toggle(e, "unique", "Evade unique monsters")
                 W.toggle(e, "melee", "Evade melee attacks")
+                for _, r in ipairs({ "white", "magic", "rare", "unique" }) do
+                    W.toggle(e, r, "Evade " .. r .. " monsters")
+                    if e[r] then
+                        if e["distance_" .. r] == nil then e["distance_" .. r] = e.distance or 25 end
+                        if e["melee_" .. r] == nil then e["melee_" .. r] = e.melee ~= false end
+                        W.number(e, "distance_" .. r, "  Distance from " .. r, { min = 0, max = 80, unit = "cells" })
+                        W.toggle(e, "melee_" .. r, "  Evade " .. r .. " melee attacks")
+                    end
+                end
+                W.toggle(e, "stay_in_range", "Stay in skill range", "Only step to safe cells within reach of the target unless the danger is high")
                 W.toggle(e, "on_death", "Evade on-death effects")
                 W.toggle(e, "volatile", "Evade volatile monsters")
                 W.toggle(e, "projectiles", "Evade projectiles")
@@ -614,8 +819,19 @@ local function draw_combat()
                 W.toggle(e, "ground", "Evade ground effects")
                 W.toggle(e, "beams", "Evade beams")
                 W.toggle(e, "predict", "Predict monster movement")
+                W.toggle(e, "boss_patterns", "Evade boss patterns", "Telegraphed boss attacks from the reference bot (" .. tostring(Bot.patterns and Bot.patterns.patterns or 0) .. " patterns)")
+                W.toggle(e, "effect_patterns", "Evade exploding orbs and volatiles")
+                W.toggle(e, "sanctum_patterns", "Evade Sanctum traps")
+                W.toggle(e, "ultimatum_patterns", "Evade Ultimatum mechanics")
+                W.toggle(e, "void_fog", "Evade Amanamu's void fog")
+                W.number(e, "void_fog_radius", "Void fog distance", { min = 10, max = 100, unit = "cells" })
+                W.toggle(e, "void_fog_high", "Void fog is high danger", "Lets the bot dodge roll out of the fog")
                 W.toggle(e, "dodge", "Dodge roll")
                 W.toggle(e, "dodge_high_only", "Dodge roll only in high danger")
+                W.toggle(e, "dodge_boss_only", "Dodge roll only against bosses")
+                W.toggle(e, "dodge_low_near_boss", "Dodge roll in low danger near bosses")
+                W.toggle(e, "roll_travel", "Travel by dodge rolling", "Rolls along the path whenever the roll is ready and the way ahead is clear")
+                W.toggle(e, "ignore_fog_targets", "Ignore targets in Amanamu's void fog")
                 if kit.button("Apply evade settings", { kind = "secondary", icon = W.icon("check") }) or before ~= e.enabled then Bot.configure_evade() end
             end)
         else
@@ -743,7 +959,7 @@ function UI.workspace()
     tab = t
     kit.space(4)
     if tab == 1 then draw_home(theme)
-    elseif tab == 2 then draw_modules()
+    elseif tab == 2 then draw_modules(theme)
     elseif tab == 3 then draw_loot()
     elseif tab == 4 then draw_stash()
     elseif tab == 5 then draw_atlas()

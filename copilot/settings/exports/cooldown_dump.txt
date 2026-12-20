@@ -1,0 +1,44 @@
+t=7015081
+skill_book.get_cooldowns:
+  instance_id=64 max_uses=2 on_cooldown=false remaining_ms=828.3869251663151 skill=dodge_roll total_ms=5217.391412515048 uses=1 uses_left=1
+  instance_id=65 max_uses=2 on_cooldown=false remaining_ms=828.3869251663151 skill=dodge_roll total_ms=5217.391412515048 uses=1 uses_left=1
+entity:get_cooldowns:
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=1 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=64 total_ms=6000 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=1 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=6000 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=1 name=Frost Bomb on_cooldown=true remaining_ms=3173.0930322790773 skill=frost_bomb skill_id=64 total_ms=7826.087118772572 uses_left=0
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=1 name=Frost Bomb on_cooldown=true remaining_ms=3173.0930322790773 skill=frost_bomb skill_id=65 total_ms=7826.087118772572 uses_left=0
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=4 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=3000 uses_left=4
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=3 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=64 total_ms=5217.391412515048 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=3 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=5217.391412515048 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=2 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=64 total_ms=5217.391412515048 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=2 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=5217.391412515048 uses_left=1
+
+t=7015618
+skill_book.get_cooldowns:
+  instance_id=64 max_uses=2 on_cooldown=false remaining_ms=300.3870725711962 skill=dodge_roll total_ms=5217.391412515048 uses=1 uses_left=1
+  instance_id=65 max_uses=2 on_cooldown=false remaining_ms=300.3870725711962 skill=dodge_roll total_ms=5217.391412515048 uses=1 uses_left=1
+entity:get_cooldowns:
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=1 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=64 total_ms=6000 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=1 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=6000 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=1 name=Frost Bomb on_cooldown=true remaining_ms=2645.0924799772447 skill=frost_bomb skill_id=64 total_ms=7826.087118772572 uses_left=0
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=1 name=Frost Bomb on_cooldown=true remaining_ms=2645.0924799772447 skill=frost_bomb skill_id=65 total_ms=7826.087118772572 uses_left=0
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=4 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=3000 uses_left=4
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=3 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=64 total_ms=5217.391412515048 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=3 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=5217.391412515048 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=2 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=64 total_ms=5217.391412515048 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=2 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=5217.391412515048 uses_left=1
+
+t=7016121
+skill_book.get_cooldowns:
+  instance_id=64 max_uses=2 on_cooldown=false remaining_ms=0 skill=dodge_roll total_ms=6000 uses=0 uses_left=2
+  instance_id=65 max_uses=2 on_cooldown=false remaining_ms=0 skill=dodge_roll total_ms=6000 uses=0 uses_left=2
+entity:get_cooldowns:
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=1 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=64 total_ms=6000 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=1 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=6000 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=1 name=Frost Bomb on_cooldown=true remaining_ms=2117.0919276754116 skill=frost_bomb skill_id=64 total_ms=7826.087118772572 uses_left=0
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=1 name=Frost Bomb on_cooldown=true remaining_ms=2117.0919276754116 skill=frost_bomb skill_id=65 total_ms=7826.087118772572 uses_left=0
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=4 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=3000 uses_left=4
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=3 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=64 total_ms=5217.391412515048 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=3 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=5217.391412515048 uses_left=1
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=64 max_uses=2 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=64 total_ms=6000 uses_left=2
+  active_skill_id=frost_bomb granted_effect=FrostBombPlayer id=frost_bomb instance_id=65 max_uses=2 name=Frost Bomb on_cooldown=false remaining_ms=0 skill=frost_bomb skill_id=65 total_ms=6000 uses_left=2

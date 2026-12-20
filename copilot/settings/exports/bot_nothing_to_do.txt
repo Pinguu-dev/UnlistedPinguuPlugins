@@ -1,0 +1,31 @@
+pos = 693,1356
+clearing = require_completed=true kill_bosses=true kill_rares=false kill_nearby=true nearby=15 mob_limit=0 explore_pct=0
+map complete = false (flag MapComplete=false, DefeatedBoss=false, objectives open=1)
+boss.dead = false
+boss.names = Viper Napuatzi
+requests = completion=0 rares=0 nearby=0 hints=0 explore=true
+hint tiles = 0
+frontier = 6286 at 690,1173
+explored = 0.051470588235294115
+tiles explored = 70 / 1360
+floor = 1 open=true
+objective = MapBoss completed=false
+objective = CorruptedNexus completed=false
+objective = Checkpoints completed=false
+objective = RareMonsters completed=false
+objective = Breach completed=false
+objective = Expedition completed=false
+objective = Delirium completed=false
+objective = Ritual completed=false
+objective = Abyss completed=false
+objective = AbyssDepths completed=false
+objective = Shrines completed=false
+objective = Strongboxes completed=false
+objective = Essences completed=false
+objective = RogueExiles completed=false
+objective = AzmeriSpirits completed=false
+objective = StoneCircles completed=false
+objective = Incursion completed=false
+objective = Expedition2 completed=false
+objective = Breach2 completed=false
+objective = Conquerors completed=false
