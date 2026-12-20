@@ -2,8 +2,8 @@ local PANEL = "Expedition Planner"
 
 local s = {
     show = core.ui.checkbox({ id = "show", label = "Draw the plan in the world", panel = PANEL, default = true }),
-    chain = core.ui.slider_int({ id = "chain", label = "Max distance between explosives (cells)", panel = PANEL, default = 70, min = 20, max = 180,
-        tooltip = "How far the next explosive may be from the detonator or the previous explosive" }),
+    chain = core.ui.slider_int({ id = "chain_override", label = "Placement range override (cells, 0 = from the map)", panel = PANEL, default = 0, min = 0, max = 200,
+        tooltip = "0 reads the range from the map: 90 cells (108 in special areas) scaled by the map's placement distance modifier" }),
     spacing = core.ui.slider_int({ id = "spacing", label = "Min spacing between explosives (cells)", panel = PANEL, default = 21, min = 10, max = 60 }),
     w_chest = core.ui.slider_int({ id = "w_chest", label = "Value of a marked chest", panel = PANEL, default = 20, min = 0, max = 500 }),
     w_rare = core.ui.slider_int({ id = "w_rare", label = "Value of a rare monster", panel = PANEL, default = 15, min = 0, max = 500 }),
@@ -229,6 +229,26 @@ local function plan(targets, start, count, radius, step, spacing, existing)
     return out, total
 end
 
+local function area_numbers()
+    local area = core.object_manager.get_current_area()
+    local stats = {}
+    local special = false
+    if area then
+        local okS, st = pcall(area.get_stats, area)
+        stats = okS and type(st) == "table" and st or {}
+        local okI, id = pcall(area.get_id, area)
+        local okT, at = pcall(area.get_area_type, area)
+        special = (okI and id == "G4_13") or (okT and (at == 39 or at == 28))
+    end
+    local place_pct = tonumber(stats["map_expedition_maximum_placement_distance_+%"]) or 0
+    local radius_pct = tonumber(stats["map_expedition_explosion_radius_+%"]) or 0
+    local area_pct = tonumber(stats["map_expedition_explosion_area_of_effect_+%"]) or 0
+    local place = math.floor((special and 108 or 90) * (place_pct + 100) / 100)
+    local area_factor = math.floor(math.sqrt(100 * math.max(0, 100 + area_pct)))
+    local radius = math.min(255, math.floor(area_factor * math.max(0, (100 + radius_pct) / 100) / 100 * (special and 37 or 30)))
+    return place, radius, place_pct, radius_pct, area_pct
+end
+
 local function current_site()
     local list = core.league.expedition.get_excavations() or {}
     for _, e in ipairs(list) do
@@ -248,8 +268,10 @@ function on_tick(stage)
         state.targets, state.plan, state.recipes = {}, {}, {}
         return
     end
-    local rad = core.league.expedition.get_radius()
-    state.radius = (rad and rad.radius) or 30
+    local place, radius, place_pct, radius_pct, area_pct = area_numbers()
+    state.place_range = s.chain:get() > 0 and s.chain:get() or place
+    state.radius = radius
+    state.mods = { place = place_pct, radius = radius_pct, area = area_pct }
     local site = current_site()
     local me = core.object_manager.get_local_player()
     local start = (site and site.detonator) or (st.detonator and pos_of(st.detonator)) or (me and me:get_position())
@@ -272,7 +294,7 @@ function on_tick(stage)
     local existing = (site and site.deployed) or st.placed_at or {}
     local top = {}
     for i = 1, math.min(#targets, 30) do top[i] = targets[i] end
-    local okP, result, total = pcall(plan, top, start, count, state.radius, s.chain:get(), s.spacing:get(), existing)
+    local okP, result, total = pcall(plan, top, start, count, state.radius, state.place_range, s.spacing:get(), existing)
     if okP then
         state.plan, state.covered = result, total
     else
@@ -312,6 +334,10 @@ function on_render()
             end
         end
     end
+    if state.start and state.place_range then
+        local w0 = world(state.start)
+        if w0 then wp:ring(w0.x, w0.y, state.place_range * k, { width = 2, glow = 4, color = { 120, 200, 255, 140 } }) end
+    end
     if #state.plan == 0 or not state.start then return end
     local pts = {}
     local sw = world(state.start)
@@ -342,7 +368,7 @@ function on_workspace()
     end
     kit.grid(4, function(i)
         if i == 1 then kit.stat("Explosives left", tostring(st.left or "?") .. " / " .. tostring(st.max or "?"))
-        elseif i == 2 then kit.stat("Blast radius", string.format("%d cells", state.radius))
+        elseif i == 2 then kit.stat("Blast radius / range", string.format("%d / %d cells", state.radius, state.place_range or 0))
         elseif i == 3 then kit.stat("Planned bombs", tostring(#state.plan))
         else kit.stat("Value covered", string.format("%.0f / %.0f", state.covered, state.total)) end
     end, { min = 160 })
