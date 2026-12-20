@@ -1,0 +1,14 @@
+id = "marketassistant"
+name = "Market Assistant"
+version = "2.0.0"
+author = "Pinguu"
+description = "Bookmarks for market searches: one-click searches, folders, trade-link import and a panel right in the market window."
+icon = "store"
+entry = "main.lua"
+sdk = "8"
+default_enabled = true
+screens = ["in_game"]
+tick_ms = 250
+
+[permissions]
+hosts = ["www.pathofexile.com"]
