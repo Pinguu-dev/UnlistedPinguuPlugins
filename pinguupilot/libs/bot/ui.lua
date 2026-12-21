@@ -7,6 +7,8 @@ local Items = require("bot.items")
 local W = require("bot.widgets")
 local Atlas = require("bot.atlas")
 local Progression = require("bot.progression")
+local okEF, EF = pcall(require, "bot.expfarmer")
+if not okEF then EF = nil end
 
 local UI = {}
 
@@ -694,7 +696,39 @@ local function draw_atlas()
                 if dm.strategy == "Jade Isles Rusher" then
                     W.toggle(dm, "jade_only_unlock", "Only unlock The Jade Isles", "Walks to The Jade Isles until they are open, but does not run them")
                 end
-                if dm.strategy == "Jade Isles Rusher" or dm.strategy == "Atlas Progression" then
+                if dm.strategy == "Expedition Farmer" and EF then
+                    W.choice(dm, "exp_mode", "Farming mode", EF.MODES, "Logbook Farming targets Expedition Logbook Atlas nodes. Expedition Boss Farming targets Expedition subarea boss nodes")
+                    if dm.exp_mode ~= EF.MODES[2] then
+                        W.choice(dm, "exp_subarea_policy", "Subarea policy", EF.POLICIES, "Actively Run: farm boss subareas as targets too. Run If Needed: only enter boss subareas when pathing toward a logbook. Blacklist: never run boss subareas, even if they block a path")
+                    end
+                    W.toggle(dm, "exp_auto_quest", "Progress the quest line", "Advances the Expedition quest line until the ocean is unlocked before farming logbooks. Off = farms logbooks right away")
+                    W.toggle(dm, "exp_load_until_found", "Stop loading when a target is found", "Stops loading the Atlas once a runnable Expedition target is found")
+                    W.toggle(dm, "exp_use_time_limit", "Time limit in Expedition areas", "Leaves logbooks, Expedition subareas and Kingsmarch after the time limit")
+                    if dm.exp_use_time_limit then
+                        W.number(dm, "exp_time_limit", "Expedition time limit", { min = 1, max = 60, unit = "min" })
+                    end
+                    W.toggle(dm, "exp_logbook_any", "Logbooks from any stash tab")
+                    if not dm.exp_logbook_any then
+                        W.tabs(dm, "exp_logbook_tabs", "Logbook stash tabs", "Tabs to withdraw Expedition Logbooks from when expanding the ocean")
+                    end
+                    W.text(dm, "exp_sagas", "Sagas to use", "Comma separated Saga names, withdrawn and activated before a logbook is used on the ocean")
+                    if (dm.exp_sagas or "") ~= "" then
+                        W.toggle(dm, "exp_saga_any", "Sagas from any stash tab")
+                        if not dm.exp_saga_any then
+                            W.tabs(dm, "exp_saga_tabs", "Saga stash tabs", "Tabs to withdraw Sagas from")
+                        end
+                        W.toggle(dm, "exp_sagas_optional", "Sagas are optional", "Off = stops the bot when a Saga is missing or cannot be activated")
+                    end
+                    W.toggle(dm, "exp_force_extend", "Extend the ocean next time", "Uses a logbook on the ocean at the next map choice, then turns itself off")
+                    local okS, es = pcall(EF.status)
+                    if okS and type(es) == "table" then
+                        kit.kv("Expedition stage", tostring(es.stage or "-"))
+                        kit.kv("Quest state", es.quest_order ~= nil and (tostring(es.quest_order) .. (es.quest_complete and " (complete)" or "") .. "  " .. tostring(es.quest_text or "")) or "not started")
+                        if es.why then kit.kv("Last choice", tostring(es.why)) end
+                        if es.kingsmarch then kit.kv("Kingsmarch", tostring(es.kingsmarch)) end
+                    end
+                end
+                if dm.strategy == "Jade Isles Rusher" or dm.strategy == "Atlas Progression" or dm.strategy == "Expedition Farmer" then
                     W.number(dm, "attempted_cost", "Attempted map cost", { min = 1, max = 10, step = 0.1, decimals = 2, detail = "Path cost of maps already tried. A normal map costs 1.00" })
                 end
                 if dm.strategy == "Manual Map Clearer" then
@@ -980,6 +1014,14 @@ end
 local hud = nil
 
 function UI.render(theme)
+    local exped = Bot.by_id.expedition
+    if exped and exped.overlay then
+        local ok, err = pcall(exped.overlay, theme)
+        if not ok and exped.overlay_error ~= tostring(err) then
+            exped.overlay_error = tostring(err)
+            core.log_warning("Bot: expedition overlay: " .. tostring(err))
+        end
+    end
     if not Bot.running then return end
     hud = hud or core.hud.panel({ id = "copilot_bot", title = "Map Bot", x = 24, y = 120, width = 260 })
     hud:value("Status", Bot.status)

@@ -21,6 +21,9 @@ local anchor = nil
 local stuck_level = 0
 local last_pos = nil
 local rolls = nil
+local last_call = -math.huge
+local CALL_GAP_MS = 250
+local NEW_LEG = 25
 
 Move.status = "idle"
 Move.path = nil
@@ -108,9 +111,9 @@ function Move.release_all()
     if key then core.combat.release_skill(key, { queued = true }) end
 end
 
-function Move.reset()
+function Move.reset(keep_job)
     Move.move_logged = false
-    if job then pcall(job.cancel, job) end
+    if job and not keep_job then pcall(job.cancel, job) end
     goal, path, job, waypoint, ticket = nil, nil, nil, nil, nil
     Move.wait_since = nil
     issued_at = -math.huge
@@ -386,6 +389,11 @@ function Move.to(ctx, cell, key, opts)
     local pos = ctx.pos
     local near = opts.near or 4
     local now = ctx.now
+    if now - last_call > CALL_GAP_MS then
+        anchor = nil
+        stuck_level = 0
+    end
+    last_call = now
     if dist(pos, cell) <= near then
         Move.status = "arrived"
         return "arrived"
@@ -426,6 +434,7 @@ function Move.to(ctx, cell, key, opts)
         return "fail", "no path (" .. tostring(why) .. ")"
     end
     if not path then
+        if anchor then anchor.at = now end
         Move.wait_since = Move.wait_since or now
         if now - Move.wait_since > 8000 then
             Move.reset()
@@ -497,9 +506,22 @@ function Move.to(ctx, cell, key, opts)
         return "moving"
     end
     local ev = ctx.cfg and ctx.cfg.evade
-    if ev and ev.roll_travel and dist(pos, target) > 12 and dist(pos, cell) > 15 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
+    if ev and ev.roll_travel and Move.rolling then
+        local okA, now_roll = pcall(core.movement.get_dodge_roll)
+        if okA and type(now_roll) == "table" and now_roll.active and now - Move.rolling < 1500 then
+            Move.status = "dodge rolling"
+            return "moving"
+        end
+        if now - Move.rolling > 150 then
+            Move.rolling = nil
+            waypoint = nil
+        end
+    end
+    if ev and ev.roll_travel and dist(pos, target) > 7 and dist(pos, cell) > 12 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
         local okD, dr = pcall(core.movement.get_dodge_roll)
         if okD and type(dr) == "table" and dr.ready and clear_line(pos, target) and Move.roll(ctx, target, 350, true) then
+            Move.rolling = now
+            Move.travel_rolls = (Move.travel_rolls or 0) + 1
             Move.status = "dodge rolling"
             return "moving"
         end
@@ -507,7 +529,9 @@ function Move.to(ctx, cell, key, opts)
     local moving = last_pos ~= nil and dist(pos, last_pos) > 0.15
     last_pos = { x = pos.x, y = pos.y }
     local to_goal = dist(pos, cell)
-    if not rolls or rolls.key ~= key then rolls = { key = key, n = 0, best = to_goal } end
+    if not rolls or rolls.key ~= key or dist(rolls.cell, cell) > NEW_LEG or (rolls.pos and dist(rolls.pos, pos) > NEW_LEG) then
+        rolls = { key = key, n = 0, best = to_goal, cell = { x = cell.x, y = cell.y } }
+    end
     if to_goal < rolls.best - 6 then
         rolls.best = to_goal
         rolls.n = 0
@@ -521,6 +545,7 @@ function Move.to(ctx, cell, key, opts)
         end
         if Move.roll(ctx, target) then
             rolls.n = rolls.n + 1
+            rolls.pos = { x = pos.x, y = pos.y }
             Move.status = "dodge rolling through"
             return "moving"
         end

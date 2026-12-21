@@ -129,24 +129,31 @@ local function find(list, key)
     return nil
 end
 
+local MIN_HOLD_MS = 4000
+
 function Tasks.choose(list)
+    local now = core.get_update_time()
     local cur = Tasks.current
     local best = list[1]
     if cur then
         local fresh = find(list, cur.key)
         if not fresh then
+            if best then best.chosen_at = now end
             Tasks.current = best
             return best
         end
         for k, v in pairs(fresh) do
-            if k ~= "state" then cur[k] = v end
+            if k ~= "state" and k ~= "chosen_at" then cur[k] = v end
         end
-        if best and best.key ~= cur.key and (best.interrupt and not cur.interrupt or best.score > cur.score * SWITCH_MARGIN) then
+        local held = now - (cur.chosen_at or 0) < MIN_HOLD_MS
+        if best and best.key ~= cur.key and ((best.interrupt and not cur.interrupt) or (not held and best.score > cur.score * SWITCH_MARGIN)) then
+            best.chosen_at = now
             Tasks.current = best
             return best
         end
         return cur
     end
+    if best then best.chosen_at = now end
     Tasks.current = best
     return best
 end

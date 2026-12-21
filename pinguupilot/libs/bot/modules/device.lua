@@ -1,8 +1,11 @@
+local Trace = require("bot.trace")
 local Items = require("bot.items")
 local Store = require("bot.store")
 local Stash = require("bot.modules.stash")
 local Atlas = require("bot.atlas")
 local W = require("bot.waystones")
+local okEF, EF = pcall(require, "bot.expfarmer")
+if not okEF then EF = nil end
 
 local M = {
     id = "device",
@@ -25,6 +28,19 @@ local M = {
         attempted_cost = 1.5,
         max_delirium = 200,
         jade_only_unlock = false,
+        exp_mode = "Logbook Farming",
+        exp_subarea_policy = "Run If Needed",
+        exp_auto_quest = true,
+        exp_load_until_found = true,
+        exp_logbook_tabs = "",
+        exp_logbook_any = false,
+        exp_sagas = "",
+        exp_saga_tabs = "",
+        exp_saga_any = false,
+        exp_sagas_optional = false,
+        exp_use_time_limit = true,
+        exp_time_limit = 10,
+        exp_force_extend = false,
         manual_exit = true,
         progression = {},
         allow_unique = false,
@@ -78,6 +94,7 @@ local stuck = {}
 local omen_toggled = {}
 local rows_cache = { at = nil, rows = nil }
 local bloomed = {}
+local dead_portals = {}
 local bloom_tries = {}
 
 function M.on_area(area)
@@ -511,7 +528,10 @@ local function node_score(mc, n, here, maxed)
 end
 
 local function choose_node(mc, tier)
+    Trace.log("device choose get_nodes")
     local nodes = core.endgame.get_nodes()
+    Trace.log("device choose nodes " .. tostring(nodes and #nodes))
+    if #nodes == 0 or core.endgame.is_open() ~= true then return nil, nil, 0, "the Atlas is not open yet", "wait" end
     if not nodes then return nil, nil, 0, "no Atlas pins yet" end
     local counts = { total = #nodes, available = 0, too_high = 0 }
     local here = core.endgame.get_current_node()
@@ -530,16 +550,28 @@ local function choose_node(mc, tier)
         end
         considered = kept
     end
+    local okS, sd = pcall(function() return require("bot.stats").data() end)
+    local last = okS and type(sd) == "table" and type(sd.maps) == "table" and sd.maps[1] or nil
+    if last and last.reason ~= "map done" and os.time() - (tonumber(last.at) or 0) < 1800 then
+        local bad = tostring(last.name):lower()
+        local kept = {}
+        for _, n in ipairs(considered) do
+            if tostring(n.area_name or n.area or ""):lower() ~= bad then kept[#kept + 1] = n end
+        end
+        if #kept > 0 then considered = kept end
+    end
     local index_of = {}
     for i, n in ipairs(nodes) do index_of[n.id] = i end
     if mc.strategy and mc.strategy ~= "Default" then
+        Trace.log("device choose strategy")
         local okA, pick, why, mode = pcall(Atlas.choose, mc, considered, tier, blacklist)
+        Trace.log("device choose strategy done")
         if not okA then
             core.log_warning("Bot: atlas strategy error: " .. tostring(pick))
         elseif pick then
             local i = index_of[pick.id]
             if i then return nodes[i], i, #nodes, tostring(why) end
-        elseif mode == "wait" or mode == "stop" then
+        elseif mode == "wait" or mode == "stop" or mode == "ocean" then
             return nil, nil, #nodes, tostring(why), mode
         elseif why then
             core.log("Bot: " .. tostring(why) .. ", using the default choice")
@@ -950,8 +982,21 @@ local function map_inv_empty()
     return true
 end
 
+local D = {
+    open_stash = function(ctx) return ctx.act.open_stash(ctx) end,
+    ensure_tabs = ensure_tabs,
+    loaded_rows = loaded_rows,
+    withdraw_from = withdraw_from,
+    all_tab_names = all_tab_names,
+    list_of = Stash.list_of,
+    main_rows = main_rows,
+    base_of = base_of,
+    stash_open = stash_open,
+}
+
 function M.run(ctx)
     local mc = ctx.mcfg(M.id)
+    Trace.log("device step " .. tostring(st.step))
     if st.step == "waystone" then
         if not st.old_portals then
             st.old_portals = {}
@@ -962,9 +1007,13 @@ function M.run(ctx)
             end
             for _, e in ipairs(portals(ctx)) do
                 st.old_portals[e:get_id()] = true
+                if dead_portals[e:get_id()] then continue end
                 local name = tostring(e:get_name() or "")
                 local last = ctx.bot.stats.data().maps[1]
-                local finished_here = last and last.reason == "map done" and name:lower():find(tostring(last.name):lower(), 1, true)
+                local recent = last and os.time() - (tonumber(last.at) or 0) < 3600
+                local generic = name:lower():find("map portal", 1, true) ~= nil
+                local finished_here = recent and (name:lower():find(tostring(last.name):lower(), 1, true) or (generic and os.time() - (tonumber(last.at) or 0) < 600))
+                if EF and name:lower():find("kingsmarch", 1, true) and EF.kingsmarch_done() then finished_here = true end
                 if resume then
                     local path = tostring(e:get_path() or "")
                     local okO, owner = pcall(e.get_portal_owner, e)
@@ -1023,6 +1072,18 @@ function M.run(ctx)
         end
     end
     if st.step == "node" then
+        local curN = core.cursor.get()
+        if curN and curN.empty == false then
+            if ctx.act.every("device_cursor_back", 1200, ctx.now) then
+                local okS, cell = pcall(core.inventory.find_space, tonumber(curN.w) or 1, tonumber(curN.h) or 1, "main")
+                if okS and type(cell) == "table" then
+                    core.inventory.place("main", cell.x, cell.y)
+                else
+                    ctx.log_once("cursor back", "Bot: no room to put the held item back")
+                end
+            end
+            return "running", "putting the held item back"
+        end
         local okB, errB = pcall(apply_bloom, ctx, mc)
         if not okB then ctx.log_once("bloom error", "Bot: Sacred Bloom error: " .. tostring(errB)) end
         if not st.node then
@@ -1030,6 +1091,11 @@ function M.run(ctx)
             local node, index, count, info, mode = choose_node(mc, st.waystone and st.waystone.tier or 16)
             if not node and mode == "wait" then return "running", tostring(info) end
             if not node and mode == "stop" then return "fail", tostring(info) end
+            if not node and mode == "ocean" and EF then
+                EF.ocean_begin(ctx.now)
+                step("ocean", tostring(info))
+                return "running", tostring(info)
+            end
             if not node then
                 if (count or 0) < Atlas.node_limit() then pcall(core.endgame.load_tiles) end
                 if not timed_out(ctx, 10000) then return "running", "reading the Atlas (" .. tostring(info) .. ")" end
@@ -1040,6 +1106,7 @@ function M.run(ctx)
                 id = node.id, x = node.x, y = node.y, name = node.area_name or node.area or tostring(node.id), index = index, count = count,
                 biome_id = node.biome_id, tablet_slots = node.tablet_slots, simulacrum = ns.simulacrum == true, nexus = ns.nexus == true,
                 required_tier = node.required_tier, attempted = W.node_attempted(node),
+                no_waystone = EF ~= nil and EF.no_waystone(mc, node) or nil,
             }
             if st.node.attempted and W.active_specs(mc, node) ~= (mc.specs or {}) then
                 local alt = best_of(W.active_specs(mc, node), main_rows(ctx), nil, global_words(mc), nil, nil)
@@ -1112,6 +1179,7 @@ function M.run(ctx)
             return "running", "selecting " .. st.node.name .. (st.note and (" (" .. st.note .. ")") or "")
         end
     end
+    if st.step == "prep" and st.node and st.node.no_waystone then step("activate", "no waystone needed") end
     if st.step == "prep" then
         if timed_out(ctx, 60000) then return retry(ctx, "could not prepare the node") end
         if st.node.nexus then
@@ -1142,33 +1210,84 @@ function M.run(ctx)
         end
         if res == "fail" then return "fail", note end
         if res then return res, note end
-        if core.endgame.activate_map and not st.map_fallback then step("activate_map") else step("insert") end
+        step("activate_map")
     end
     if st.step == "activate_map" then
-        if timed_out(ctx, 30000) then
-            st.map_fallback = true
-            ctx.event("activate_map did not finish, using the step by step way")
-            step("insert")
-            return "running", "putting the waystone in"
-        end
+        if timed_out(ctx, 120000) then return retry(ctx, "activate_map did not finish") end
         if not ctx.act.every("device_activate_map", 400, ctx.now) then return "running", "opening " .. tostring(st.node.name) end
         local row = nil
         for _, r in ipairs(Items.main()) do
             if st.waystone and r.item_id ~= nil and r.item_id == st.waystone.item_id then row = r end
         end
         if not row and not (st.waystone and st.waystone.item_id) then row = pick_waystone(mc, main_rows(ctx)) end
-        local in_device = 0
+        local in_device, extra = 0, nil
         for _, it in ipairs(core.inventory.get_items("Map1") or {}) do
-            if it.class == "Map" then in_device = in_device + 1 end
+            if it.class == "Map" then
+                in_device = in_device + 1
+                if in_device > 1 then extra = it end
+            end
         end
-        if in_device > 1 then
-            st.map_fallback = true
-            step("insert")
+        if extra then
+            local rx, wx = core.inventory.transfer("map_device", extra, "main")
+            if not rx and wx == "inventory_panel_closed" then pcall(core.game_ui.open, "inventory", { direct = true }) end
             return "running", "taking a second waystone out of the device"
         end
         local opts = {}
         if in_device == 0 then
-            if row then opts.waystone = row.item_id elseif st.waystone and st.waystone.item_id then opts.waystone = st.waystone.item_id end
+            if not row then
+                row = pick_waystone(mc, main_rows(ctx))
+                if not row then
+                    for _, r2 in ipairs(Items.main()) do
+                        if tostring(r2.class or "") == "Map" then row = r2 break end
+                    end
+                end
+                local cur = core.cursor.get()
+                local holding = cur and cur.empty == false
+                if not row and not holding then return "fail", "no waystone left in the inventory" end
+                if row then
+                    st.waystone = st.waystone or {}
+                    st.waystone.item_id = row.item_id
+                end
+                if holding and core.game_ui.is_open("map_device") == true and ctx.act.every("device_ws_place", 1500, ctx.now) then
+                    core.inventory.place("Map1", 0, 0)
+                    return "running", "putting the waystone in"
+                end
+                if not row then return "running", "putting the waystone in" end
+            end
+            local popup = core.game_ui.is_open("map_device") == true
+            if popup and ctx.act.every("device_ws_transfer", 1500, ctx.now) then
+                local pick = row
+                local okD, d = pcall(core.inventory.transfer, "main", row, "map_device", { dry_run = true })
+                if not (okD and d) then
+                    pick = nil
+                    for _, r2 in ipairs(Items.main()) do
+                        if tostring(r2.class or "") == "Map" and r2.item_id ~= row.item_id then
+                            local okE, e2 = pcall(core.inventory.transfer, "main", r2, "map_device", { dry_run = true })
+                            if okE and e2 then pick = r2 break end
+                        end
+                    end
+                    if pick then
+                        ctx.log_once("ws swap " .. tostring(pick.item_id), "Bot: the chosen waystone is refused by the device, using " .. tostring(pick.name) .. " #" .. tostring(pick.item_id))
+                        st.waystone = st.waystone or {}
+                        st.waystone.item_id = pick.item_id
+                    end
+                end
+                if pick then
+                    local rt, wt = core.inventory.transfer("main", pick, "map_device")
+                    if not rt then ctx.log_once("ws transfer " .. tostring(wt), "Bot: waystone transfer refused: " .. tostring(wt)) end
+                else
+                    local cur = core.cursor.get()
+                    if cur and cur.empty == false then
+                        local rp, wp = core.inventory.place("Map1", 0, 0)
+                        if not rp then ctx.log_once("ws place " .. tostring(wp), "Bot: placing the waystone in the device refused: " .. tostring(wp)) end
+                    else
+                        ctx.log_once("ws lift", "Bot: the device check refuses every waystone, lifting one in by hand")
+                        local rl, wl = core.inventory.lift("main", row)
+                        if not rl then ctx.log_once("ws lift " .. tostring(wl), "Bot: lifting the waystone refused: " .. tostring(wl)) end
+                    end
+                end
+            end
+            if popup then return "running", "putting the waystone in" end
         end
         local plan, usable = st.tablet_plan or {}, st.usable or {}
         local tablets = {}
@@ -1194,11 +1313,6 @@ function M.run(ctx)
         end
         st.note = tostring(why)
         ctx.log_once("activate_map " .. tostring(why), "Bot: activate_map refused: " .. tostring(why))
-        local popup_bug = tostring(why):find("popup_disabled", 1, true) and core.game_ui.is_open("map_device") == true
-        if popup_bug or tostring(why):find("unbound", 1, true) or tostring(why):find("no_item", 1, true) or tostring(why):find("wrong_slot", 1, true) then
-            st.map_fallback = true
-            step("insert")
-        end
         return "running", "opening " .. tostring(st.node.name) .. " (" .. tostring(why) .. ")"
     end
     if st.step == "nexus_stash" then
@@ -1348,8 +1462,35 @@ function M.run(ctx)
             end
             return "running", "waiting for the portal"
         end
+        st.portal_since = st.portal_since or ctx.now
+        if ctx.now - st.portal_since > 25000 then
+            st.portal_since = nil
+            local pid = p:get_id()
+            if pid then dead_portals[pid] = true end
+            if st.reuse_id then
+                st.reuse_id = nil
+                if ctx.bot.map then ctx.bot.map.resume = false end
+                ctx.event("the open map portal does not take me in, opening a new map")
+                step("waystone")
+                return "running", "the open map portal does not work"
+            end
+            return retry(ctx, "the map portal does not take me in")
+        end
         ctx.act.interact(ctx, p, "map_portal", { retry_ms = 1500, force = true })
         return "running", "entering " .. tostring(st.node and st.node.name or "the map")
+    end
+    if st.step == "ocean" then
+        if not EF then return "fail", "Expedition Farmer failed to load" end
+        if timed_out(ctx, 120000) then return retry(ctx, "the ocean action did not finish") end
+        local res, note = EF.ocean_step(ctx, mc, D)
+        if res == "done" then
+            reset_node_state()
+            step("open", tostring(note))
+            return "running", tostring(note)
+        end
+        if res == "fail" then return "fail", tostring(note) end
+        st.note = note
+        return "running", note
     end
     return "running", st.note
 end

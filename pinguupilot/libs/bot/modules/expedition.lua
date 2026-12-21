@@ -1,6 +1,9 @@
 local Move = require("bot.move")
 local P = require("bot.expedition.planner")
+local S = require("bot.expedition.solve")
 local Store = require("bot.store")
+local okEF, EF = pcall(require, "bot.expfarmer")
+if not okEF then EF = nil end
 
 local M = {
     id = "expedition",
@@ -12,6 +15,7 @@ local M = {
         enabled = true, min_slots = 0, max_slots = 0, remnant_timeout = 180, leave_empty_logbook = true,
         reroll = false, reroll_below = 0, auto_pref_min = 0, auto_black_max = 0,
         preference = "", blacklist = "", relic_always = "", relic_preferred = "", relic_blacklist = "", skip_targets = {},
+        show_plan = true, sublevels = false, chain_wait = 3, algorithm = P.DEFAULT_ALGORITHM,
     },
     priorities = {
         { key = "expedition", label = "Runes of Aldur", default = 1.4 },
@@ -115,10 +119,10 @@ M.TARGET_NAMES[#M.TARGET_NAMES + 1] = ENCASED_NAME
 
 local function fresh()
     return {
-        declined = {}, skipped = {}, class = {}, prog = {}, records = {}, closest = {}, reach = {},
+        declined = {}, skipped = {}, fired = {}, class = {}, prog = {}, records = {}, closest = {}, reach = {},
         det_pos = {},
         plan = nil, snap = nil, snap_at = -math.huge, scan = nil, scan_at = -math.huge, tasks = {}, refresh_at = -math.huge,
-        recipe_values = {}, sends = {}, place = {}, rerolled = {},
+        recipe_values = {}, counts = {}, visited = {}, view = nil, sends = {}, place = {}, rerolled = {}, chain = {}, chain_checked = {}, orbit = nil, sub = nil,
     }
 end
 
@@ -293,6 +297,7 @@ local function actor_enabled(mc, t)
     local info = ACTOR_INFO[t]
     if not info then return false end
     if info.always then return true end
+    if t == "SubareaEntrance" and mc.sublevels ~= true then return false end
     return not skip_set(mc)[info.name]
 end
 
@@ -673,9 +678,16 @@ local function excavation_done(x)
     return false
 end
 
+local function awaiting(ctx, x)
+    if not x.det or st.skipped[x.index] or st.fired[x.index] then return false end
+    if x.entity then return targetable(x.entity) and not detonation_started(x.entity) end
+    return #x.deployed > 0 or (in_logbook(ctx) and (x.left or 0) > 0)
+end
+
 local function unfinished_owning(ctx, s, loc)
     local own = owning_excavation(s, loc)
     if not own or excavation_done(own) then return false end
+    if awaiting(ctx, own) then return true end
     for _, d in ipairs(s.detonators) do
         if d.targetable and dist(d.pos, own.det) <= MATCH_RADIUS then return true end
     end
@@ -785,6 +797,60 @@ local function chain_frontier(list)
     return list[1]
 end
 
+local CHAIN_KEY = "exped_chain"
+
+local function chain_save(ctx, c)
+    local first = c.cells[1]
+    pcall(core.storage.set, CHAIN_KEY, { area = ctx.area:get_id(), x = first.x, y = first.y, n = #c.cells, i = c.i })
+end
+
+local function chain_start(ctx, idx, cells, i)
+    if #cells == 0 then return nil end
+    local copy = {}
+    for k, p in ipairs(cells) do copy[k] = { x = p.x, y = p.y } end
+    local c = { cells = copy, i = i, fails = 0 }
+    st.chain[idx] = c
+    chain_save(ctx, c)
+    return c
+end
+
+local function chain_live(s, cell)
+    for _, x in ipairs(s.explosives) do
+        if dist(x.pos, cell) <= 12 then
+            local a = states_of(x.entity).activated
+            if a == nil or a == 0 then return true end
+        end
+    end
+    return false
+end
+
+local function chain_of(ctx, s, exc)
+    local c = st.chain[exc.index]
+    if c then return c end
+    local cells = exc.deployed or {}
+    if #cells == 0 then return nil end
+    if not st.chain_checked[exc.index] then
+        st.chain_checked[exc.index] = true
+        local ok, v = pcall(core.storage.get, CHAIN_KEY)
+        if ok and type(v) == "table" and v.area == ctx.area:get_id() and v.n == #cells and v.x == cells[1].x and v.y == cells[1].y then
+            st.fired[exc.index] = true
+            core.log("Bot: Expedition chain resumed at explosion " .. tostring(v.i) .. " of " .. #cells)
+            return chain_start(ctx, exc.index, cells, v.i)
+        end
+    end
+    if not st.fired[exc.index] then return nil end
+    for i, cell in ipairs(cells) do
+        if chain_live(s, cell) then return chain_start(ctx, exc.index, cells, i) end
+    end
+    return nil
+end
+
+local function chain_pending(idx)
+    local c = st.chain[idx]
+    if c and c.i <= #c.cells then return c end
+    return nil
+end
+
 local function approach_point(ctx, target, standoff)
     local d = dist(ctx.pos, target)
     if d <= standoff then return nil end
@@ -802,6 +868,7 @@ local function incomplete(ctx, s, exc, locs, members)
     local det = exc and exc.entity
     local done = det == nil or not targetable(det) or detonation_started(det)
     if det and not done and (exc.left == nil or exc.left > 0) then return "detonator_active", { entity = det, pos = pos_of(det) } end
+    if done and exc and chain_pending(exc.index) then return "chain", nil end
     local mon = nearest_monster(ctx)
     if mon then return "expedition_monster", mon end
     local list = live_explosives(s, exc and exc.det, exc, placement_range(ctx))
@@ -829,6 +896,7 @@ end
 
 local function incomplete_for(ctx, s, exc)
     if st.skipped[exc.index] then return nil end
+    chain_of(ctx, s, exc)
     local locs = record_locs(exc, s, ctx)
     local cluster = exc.entity and exc.det and footprint(ctx, s, exc.det, exc) or locs
     local members = members_of(ctx, s, cluster)
@@ -845,6 +913,7 @@ local function reconcile(ctx, s)
             local locs = record_locs(x, s, ctx)
             if #locs > 0 then
                 st.records[x.index] = { locs = locs }
+                chain_of(ctx, s, x)
                 core.log("Bot: Expedition rebuilt the detonation record of excavation " .. tostring(x.index) .. " (" .. #locs .. " explosives)")
             end
         end
@@ -956,14 +1025,16 @@ local function build_targets(ctx, s, det_pos, fp)
     for _, row in ipairs(rows) do
         local rank = lookup[row.d.recipe]
         local value
+        local ex = recipe_value(ctx, row.d.recipe)
         if rank then
+            ex = math.max(vmax, 10) * PREF_MIN * (PREF_MAX / PREF_MIN) ^ rank_t(rank, count)
             value = math.floor(base * PREF_MIN * (PREF_MAX / PREF_MIN) ^ rank_t(rank, count) + 0.5)
         else
             local prio = 0
             if vmax > 0 and base > 0 then prio = math.min(0.5 * recipe_value(ctx, row.d.recipe) / vmax, 0.5 - 1 / base) end
             value = math.floor(base * (1 + prio) + 0.5)
         end
-        targets[#targets + 1] = { kind = "runeRemnant", id = row.r.id, x = row.r.pos.x, y = row.r.pos.y, value = value, size = row.r.size }
+        targets[#targets + 1] = { kind = "runeRemnant", id = row.r.id, x = row.r.pos.x, y = row.r.pos.y, value = value, ex = ex, size = row.r.size }
     end
     return targets, forbidden, marker_set
 end
@@ -982,10 +1053,12 @@ local function plan_params(ctx, s, det, exc, fp)
     local placed = {}
     for _, p in ipairs(exc.deployed or {}) do placed[#placed + 1] = { x = p.x, y = p.y } end
     return {
+        detonator = { x = det.pos.x, y = det.pos.y }, spacing = tonumber(radius_info().spacing),
         origin = placed[#placed] or { x = det.pos.x, y = det.pos.y }, targets = targets, forbiddenTargetIndices = forbidden,
         placed = placed, placementRange = placement_range(ctx), explosionBaseRange = explosion_base(ctx),
         explosionStatPercent = explosion_stat(ctx), explosionAreaStatPercent = explosion_area_stat(ctx),
         explosivesLeft = exc.left or 0, gridSize = GRID_SIZE, isWalkable = walkable_fn(ctx), checkCells = check_cells,
+        explosionRange = explosion_range(ctx), algorithm = P.resolve_algorithm(ctx.mcfg(M.id).algorithm),
     }
 end
 
@@ -1002,6 +1075,18 @@ local function set_plan(plan, at_build, index)
         if t.kind == "runeRemnant" and t.id then ids[t.id] = true end
     end
     st.plan = { plan = plan, at_build = at_build, max_seen = at_build, index = index, remnant_ids = ids }
+    local old = st.view and st.view.index == index and st.view or nil
+    local v = { index = index, planned = {}, placed = old and old.placed or {}, runes = {}, value = plan.totalValue or 0, at = -math.huge }
+    for i = 1, at_build do v.planned[i] = old and old.planned[i] or false end
+    local hit = {}
+    for i, p in ipairs(plan.placements) do
+        v.planned[at_build + i] = { x = p.x, y = p.y }
+        for _, id in ipairs(p.coveredTargetIds or {}) do hit[id] = true end
+    end
+    for _, t in ipairs(plan.targets or {}) do
+        if t.kind == "runeRemnant" then v.runes[#v.runes + 1] = { x = t.x, y = t.y, id = t.id, ex = t.ex or 0, planned = hit[t.id] == true } end
+    end
+    st.view = v
 end
 
 local function placeable_detonator(ctx, d)
@@ -1123,24 +1208,37 @@ local function refresh(ctx)
             break
         end
     end
-    if not primary then
-        for _, x in ipairs(s.exc) do
-            local unfinished = x.state == "activated" or (#(x.deployed or {}) > 0 and (x.left or 0) > 0)
-            if unfinished and x.det and not st.skipped[x.index] and not (x.entity and detonation_started(x.entity)) then
-                out[#out + 1] = {
-                    key = "exped_return:" .. tostring(x.index), kind = "goto", label = "Returning to the expedition detonator",
-                    cell = x.det, data = { near = 15 }, interrupt = true, score = ctx.score(BASE * 2, prio),
-                }
-                break
-            end
+    local resumed = nil
+    if logbook and #s.exc == 1 and #s.exc[1].deployed > 0 and not s.exc[1].entity then
+        for _, r in ipairs(s.remnants) do
+            if r.state == 3 or r.state == 4 or r.state == 6 or r.state == 7 then st.fired[s.exc[1].index] = true end
         end
     end
+    for _, x in ipairs(s.exc) do
+        local before = st.counts[x.index] or 0
+        st.counts[x.index] = #x.deployed
+        if #x.deployed < before and x.entity and targetable(x.entity) and not detonation_started(x.entity) then
+            core.log(string.format("Bot: Expedition explosives taken back (%d -> %d), planning again", before, #x.deployed))
+            local job = st.place[x.index] and st.place[x.index].solve
+            if job then pcall(job.handle.cancel, job.handle) end
+            st.place[x.index], st.records[x.index], st.skipped[x.index], st.fired[x.index] = nil, nil, nil, nil
+            st.view = nil
+            st.chain[x.index] = nil
+            clear_plan()
+        end
+        if x.entity then
+            if #x.deployed > 0 and (detonation_started(x.entity) or not targetable(x.entity)) then st.fired[x.index] = true end
+        elseif awaiting(ctx, x) then
+            resumed = resumed or { pos = x.det, exc = x }
+        end
+    end
+    if resumed then primary = resumed end
     local fp = primary and footprint(ctx, s, primary.pos, primary.exc) or nil
     classify_unprepared(ctx, s, fp)
     local nearest_unprepared, nud = nil, math.huge
     for _, r in ipairs(s.remnants) do
         if not st.declined[r.id] and passes_slots(mc, r) and st.class[r.id] == nil and r.state ~= 5 and actionable(r.state) then
-            local standalone = not unfinished_owning(ctx, s, r.pos) and (fp == nil or not within_action(ctx, r.pos, fp))
+            local standalone = not logbook and not unfinished_owning(ctx, s, r.pos) and (fp == nil or not within_action(ctx, r.pos, fp))
             if standalone then
                 if remnant_blacklisted(r, black) and not wants_reroll(ctx, mc, r) then
                     decline(r.id)
@@ -1180,23 +1278,30 @@ local function refresh(ctx)
             cell = nearest_standalone.pos, score = ctx.score(BASE, prio),
         }
     end
-    if primary and content and not detonation_started(primary.entity) then
-        local okS, es = pcall(core.league.expedition.get_state)
-        local placing = okS and type(es) == "table" and (es.placing == true or (es.placed or 0) > 0)
+    if primary and (resumed or (content and not detonation_started(primary.entity))) then
+        local placing = #(primary.exc.deployed or {}) > 0
+        if not placing then
+            local okS, es = pcall(core.league.expedition.get_state)
+            placing = okS and type(es) == "table" and es.placing == true
+        end
         out[#out + 1] = {
             key = "exped_placement:" .. tostring(primary.exc.index), kind = "expedition", label = "Expedition", cell = primary.pos,
-            data = { index = primary.exc.index }, interrupt = placing, score = ctx.score(BASE, prio),
+            data = { index = primary.exc.index }, interrupt = placing, repeatable = true, max_fails = placing and math.huge or nil, score = placing and 40000 or ctx.score(BASE, prio),
         }
     end
     for idx, rec in pairs(st.records) do
         local x = det_by_index(s, idx)
-        if x and incomplete_for(ctx, s, x) then
+        if resumed and resumed.exc.index == idx then
+            continue
+        elseif x and incomplete_for(ctx, s, x) then
             if x.entity == nil or not targetable(x.entity) or detonation_started(x.entity) then
                 local anchor = (x.entity and pos_of(x.entity)) or rec.locs[1] or x.det
+                local chain = chain_pending(idx)
+                if chain then anchor = chain.cells[chain.i] end
                 if anchor then
                     out[#out + 1] = {
                         key = "exped_cleanup:" .. tostring(idx), kind = "cleanup", label = "Expedition cleanup", cell = anchor,
-                        data = { index = idx }, repeatable = true, interrupt = true, score = ctx.score(BASE, prio),
+                        data = { index = idx }, repeatable = true, interrupt = true, max_fails = chain and math.huge or nil, score = ctx.score(BASE, chain and prio * 2 or prio),
                     }
                 end
             end
@@ -1244,12 +1349,16 @@ local function logbook_empty(ctx)
 end
 
 function M.want_exit(ctx)
+    if EF then
+        local okF, fr = pcall(EF.want_exit, ctx)
+        if okF and fr then return fr end
+    end
     if not in_logbook(ctx) or not ctx.enabled(M) then return nil end
     if ctx.mcfg(M.id).leave_empty_logbook == false then return nil end
     if st.leave_at and ctx.now - st.leave_at < REFRESH_MS then return st.leave end
     st.leave_at = ctx.now
     local ok, empty = pcall(logbook_empty, ctx)
-    local reason = ok and empty and "logbook has nothing wanted" or nil
+    local reason = ok and empty and "map done" or nil
     if reason and not st.leave then core.log("Bot: Expedition logbook has nothing wanted, leaving") end
     st.leave = reason
     return reason
@@ -1534,6 +1643,8 @@ local function begin_detonation(task, ctx, s, exc, members)
     end
     ps.sweep, ps.swept = ids, {}
     st.records[exc.index] = { locs = record_locs(exc, s, ctx) }
+    st.chain_checked[exc.index] = true
+    chain_start(ctx, exc.index, st.records[exc.index].locs, 1)
     for _, m in ipairs(members) do mark_started(m.r.id) end
 end
 
@@ -1550,20 +1661,23 @@ local function covered_needing_recipe(ctx, s, id)
     return r
 end
 
+local RECIPE_TRIES = 4
+
 local function set_recipe(ps, ctx, mc, r)
     local d = desired_for(ctx, mc, r)
-    if not d then return false end
-    local last = ps.recipe
-    local same = last and last.id == r.id and last.recipe == d.recipe
-    local attempts = same and last.attempts or 0
-    if same then
-        if r.chosen ~= nil then return true end
-        if ctx.now - last.at < SEND_SAFETY_MS then return true end
-        if attempts >= 8 then return false end
+    if not d or r.chosen == d.recipe then return false end
+    ps.recipes = ps.recipes or {}
+    local last = ps.recipes[r.id]
+    if not last or last.recipe ~= d.recipe then
+        last = { recipe = d.recipe, tries = 0, at = -math.huge }
+        ps.recipes[r.id] = last
     end
+    if ctx.now - last.at < SEND_SAFETY_MS then return true end
+    if last.tries >= RECIPE_TRIES then return false end
+    last.tries = last.tries + 1
+    last.at = ctx.now
     local res, why = core.league.expedition.select_recipe(r.entity, d.index)
-    if not res then core.log("Bot: Expedition select_recipe refused: " .. tostring(why)) end
-    ps.recipe = { id = r.id, recipe = d.recipe, at = ctx.now, attempts = attempts + 1 }
+    core.log(string.format("Bot: Expedition recipe %s for remnant %s: %s", d.recipe, tostring(r.id), res and "sent" or ("refused, " .. tostring(why))))
     return true
 end
 
@@ -1580,11 +1694,34 @@ local function resume_plan(ps, ctx)
         if coroutine.status(job.co) == "dead" then
             ps.job = nil
             set_plan(res, job.at_build, job.index)
-            core.log(string.format("Bot: Expedition plan: %d explosives, value %.0f", #res.placements, res.totalValue or 0))
+            core.log(string.format("Bot: Expedition plan (%s): %d explosives, value %.0f", P.algorithm_name(res.algorithm), #res.placements, res.totalValue or 0))
             return "running", "plan ready"
         end
     end
-    return "running", "Planning expedition placement"
+    local pct = math.floor(math.min(1, job.counter.progress or 0) * 10) * 10
+    return "running", string.format("Planning expedition placement (%s %d%%)", P.algorithm_name(job.algorithm), pct)
+end
+
+local function resume_solve(ps)
+    local job = ps.solve
+    local ok, r = pcall(job.handle.poll, job.handle)
+    if not ok or type(r) ~= "table" or r.error then
+        ps.solve = nil
+        ps.no_solve = true
+        core.log_warning("Bot: Expedition solve failed: " .. tostring(ok and type(r) == "table" and r.error or r))
+        return
+    end
+    if not r.done then return end
+    ps.solve = nil
+    local plan = S.plan(r.best or {}, job.params)
+    if #plan.placements == 0 then
+        ps.no_solve = true
+        core.log_warning("Bot: Expedition solve found no route")
+        return
+    end
+    set_plan(plan, job.at_build, job.index)
+    core.log(string.format("Bot: Expedition plan (solve): %d explosives, %d remnants, value %.1f of at most %.1f ex%s", #plan.placements, plan.runes,
+        plan.totalValue, r.bound or 0, r.optimal and ", optimal" or ""))
 end
 
 local function run_expedition(task, ctx)
@@ -1592,10 +1729,24 @@ local function run_expedition(task, ctx)
     local mc = ctx.mcfg(M.id)
     local exc = det_by_index(s, task.data.index)
     local det = exc and exc.entity
-    local det_pos = det and pos_of(det)
-    if not det or not det_pos or not targetable(det) then return "done", "detonator used" end
-    if detonation_started(det) then return "done", "detonation started" end
+    local det_pos = (det and pos_of(det)) or (exc and awaiting(ctx, exc) and exc.det) or nil
+    if not det_pos or (det and not targetable(det)) then return "done", "detonator used" end
+    if det and detonation_started(det) then return "done", "detonation started" end
     local ps = place_state(exc.index)
+    local function use_detonator(suffix, label)
+        if det then
+            ps.gone_at = nil
+            return interact(ctx, task, det, suffix, label)
+        end
+        if dist(ctx.pos, det_pos) < 20 then
+            ps.gone_at = ps.gone_at or ctx.now
+            if ctx.now - ps.gone_at > 3000 then
+                st.fired[exc.index] = true
+                return "done", "the detonator is gone"
+            end
+        end
+        return move(ctx, task, det_pos, "back", "Walking back to the detonator", 10)
+    end
     local fp = footprint(ctx, s, det_pos, exc)
     local members = members_of(ctx, s, fp)
     local prep = remnant_to_prepare(ctx, members, exc.deployed or {})
@@ -1608,12 +1759,28 @@ local function run_expedition(task, ctx)
     if left == nil then return move(ctx, task, det_pos, "wait", "Waiting for expedition excavation data", 15) end
     if not ps.placement_done then
         if ps.job then return resume_plan(ps, ctx) end
+        if ps.solve then
+            resume_solve(ps)
+            if #(exc.deployed or {}) == 0 then return move(ctx, task, det_pos, "plan", "Solving the best explosive route", 15) end
+            return "running", "Solving the best explosive route"
+        end
         local plan = st.plan and st.plan.index == exc.index and st.plan.plan or nil
         if plan == nil and left > 0 then
             local params = plan_params(ctx, s, { pos = det_pos }, exc, fp)
+            if not ps.no_solve then
+                local handle, why = S.start(params)
+                if handle then
+                    ps.solve = { handle = handle, params = params, at_build = #(exc.deployed or {}), index = exc.index }
+                    return "running", "Solving the best explosive route"
+                end
+                if tostring(why):lower():find("busy", 1, true) then return "running", "Waiting for the route solver" end
+                ps.no_solve = true
+                core.log("Bot: Expedition solve not usable (" .. tostring(why) .. "), using the built-in planner")
+            end
+            params.yieldCounter = { value = 0, slice = os.clock() }
             ps.job = {
                 co = coroutine.create(function() return P.solve_all(params) end),
-                at_build = #(exc.deployed or {}), index = exc.index,
+                at_build = #(exc.deployed or {}), index = exc.index, counter = params.yieldCounter, algorithm = params.algorithm,
             }
             return resume_plan(ps, ctx)
         end
@@ -1637,7 +1804,7 @@ local function run_expedition(task, ctx)
                     return "running", "placement mode ended with explosives down"
                 end
                 if es.placing ~= true then
-                    return interact(ctx, task, det, "placing", "Entering placement mode")
+                    return use_detonator("placing", "Entering placement mode")
                 end
                 local count = #(exc.deployed or {})
                 local pend = ps.pending
@@ -1679,7 +1846,16 @@ local function run_expedition(task, ctx)
                     return "done", "forbidden placement refused"
                 end
                 if dist(ctx.pos, loc) > placement_range(ctx) then
-                    return move(ctx, task, loc, "toward", "Moving into placement range", placement_range(ctx) - 10)
+                    local res, note = move(ctx, task, loc, "toward:" .. tostring(cursor), "Moving into placement range", placement_range(ctx) - 10)
+                    if res ~= "fail" then return res, note end
+                    if ps.fail_count ~= count then ps.fail_count, ps.fails = count, 0 end
+                    ps.fails = ps.fails + 1
+                    core.log(string.format("Bot: Expedition way to explosive %d at (%d, %d) failed (%s), try %d", count + 1, loc.x, loc.y, tostring(note), ps.fails))
+                    if ps.fails < 4 then return "running", "Finding another way to the next explosive" end
+                    if count == 0 then return "fail", note end
+                    core.log("Bot: Expedition next explosive cannot be reached, detonating the placed chain")
+                    begin_detonation(task, ctx, s, exc, members)
+                    return "running", "next explosive unreachable"
                 end
                 local res, why = core.league.expedition.place(loc.x, loc.y)
                 if res and res.sent then
@@ -1689,7 +1865,7 @@ local function run_expedition(task, ctx)
                         begin_detonation(task, ctx, s, exc, members)
                         return "running", "placement mode ended with explosives down"
                     end
-                    return interact(ctx, task, det, "placing", "Entering placement mode")
+                    return use_detonator("placing", "Entering placement mode")
                 elseif why == "bad_cell" then
                     core.log(string.format("Bot: Expedition cell (%d, %d) refused by the client", loc.x, loc.y))
                 end
@@ -1704,6 +1880,11 @@ local function run_expedition(task, ctx)
         if not ps.swept[id] then
             local r = covered_needing_recipe(ctx, s, id)
             if r then
+                if set_recipe(ps, ctx, mc, r) then return "running", "Selecting recipe" end
+                if r.chosen ~= nil then
+                    ps.swept[id] = true
+                    continue
+                end
                 local res, note = run_prepare(task, ctx, id, false)
                 if res == "done" then ps.swept[id] = true end
                 return "running", "Setting plan-covered remnant before detonation (" .. tostring(note) .. ")"
@@ -1716,7 +1897,7 @@ local function run_expedition(task, ctx)
         st.records[exc.index] = nil
         return "done", "nothing worth placing"
     end
-    return interact(ctx, task, det, "detonate", "Detonating expedition")
+    return use_detonator("detonate", "Detonating expedition")
 end
 
 local function finish_cleanup(idx, members)
@@ -1724,6 +1905,98 @@ local function finish_cleanup(idx, members)
     st.records[idx] = nil
     clear_progress("cleanup:" .. tostring(idx))
     st.skipped[idx] = true
+end
+
+local ORBIT_RADIUS = 10
+local HOLD_RADIUS = 25
+local HOLD_REMNANT = 45
+
+local function orbit(ctx, task, center, label)
+    local o = st.orbit
+    if not o or dist(o.center, center) > 1 then
+        o = { center = { x = center.x, y = center.y }, angle = math.atan2(ctx.pos.y - center.y, ctx.pos.x - center.x), n = 0 }
+        st.orbit = o
+    end
+    if o.cell then
+        local res = Move.to(ctx, o.cell, task.key .. ":orbit:" .. o.n, { near = 4 })
+        if res ~= "arrived" and res ~= "fail" then return "running", label end
+        o.cell = nil
+    end
+    for _ = 1, 6 do
+        o.angle = o.angle + math.pi / 3
+        local c = core.nav.find_walkable_cell(math.floor(center.x + math.cos(o.angle) * ORBIT_RADIUS), math.floor(center.y + math.sin(o.angle) * ORBIT_RADIUS), 6, { reachable = true })
+        if c and dist(c, ctx.pos) > 4 then
+            o.cell = { x = c.x, y = c.y }
+            o.n = o.n + 1
+            break
+        end
+    end
+    return "running", label
+end
+
+local function chain_advance(ctx, c)
+    c.i = c.i + 1
+    c.hold, c.fails, c.near_live = nil, 0, nil
+    chain_save(ctx, c)
+end
+
+local function follow_chain(ctx, task, s, c)
+    local cell = c.cells[c.i]
+    local d = dist(ctx.pos, cell)
+    local tag = c.i .. "/" .. #c.cells
+    if not c.hold then
+        local live = chain_live(s, cell)
+        local near = live and CHAIN_STANDOFF or HOLD_RADIUS - 8
+        if d > near + 6 then
+            local target = live and approach_point(ctx, cell, CHAIN_STANDOFF) or cell
+            local res, note = move(ctx, task, target, "chain:" .. c.i, "Going to explosion " .. tag, live and 6 or near)
+            if res == "fail" then
+                c.fails = c.fails + 1
+                core.log("Bot: Expedition way to explosion " .. tag .. " failed (" .. tostring(note) .. "), try " .. c.fails)
+                if c.fails >= 4 then chain_advance(ctx, c) end
+            end
+            return "running", "Going to explosion " .. tag
+        end
+        if live then
+            c.near_live = c.near_live or { x = ctx.pos.x, y = ctx.pos.y }
+            return orbit(ctx, task, c.near_live, "Waiting for explosion " .. tag)
+        end
+        c.hold = { at = ctx.now }
+    end
+    local wait = (tonumber(ctx.mcfg(M.id).chain_wait) or 3) * 1000
+    for _, r in ipairs(s.remnants) do
+        if (r.state == 3 or r.state == 4) and dist(r.pos, cell) <= HOLD_REMNANT then
+            wait = wait * 3
+            break
+        end
+    end
+    if ctx.now - c.hold.at < wait then return orbit(ctx, task, cell, "Holding explosion " .. tag) end
+    core.log(string.format("Bot: Expedition explosion %s cleared after %.1f s", tag, (ctx.now - c.hold.at) / 1000))
+    chain_advance(ctx, c)
+    return "running", "Explosion " .. tag .. " done"
+end
+
+function M.sublevels(ctx)
+    return ctx.mcfg(M.id).sublevels == true
+end
+
+function M.holding()
+    for idx in pairs(st.records) do
+        local c = chain_pending(idx)
+        if c and (c.hold or c.near_live) then return true end
+    end
+    return false
+end
+
+function M.in_sublevel(ctx)
+    if not in_logbook(ctx) then return false end
+    if st.sub and ctx.now - st.sub.at < 1000 then return st.sub.v end
+    local v = false
+    for _, p in pairs(st.det_pos) do
+        v = dist(p, ctx.pos) > 1500
+    end
+    st.sub = { at = ctx.now, v = v }
+    return v
 end
 
 local function run_cleanup(task, ctx)
@@ -1745,20 +2018,26 @@ local function run_cleanup(task, ctx)
         return "done", "expedition finished"
     end
     local pkey = "cleanup:" .. tostring(idx)
-    mark_progress(ctx, pkey, string.format("cleanup|%s|%d", reason, #members))
+    local chain = chain_pending(idx)
+    mark_progress(ctx, pkey, string.format("cleanup|%s|%d|%d", reason, #members, chain and chain.i or 0))
     if stalled(ctx, pkey, timeout_ms(ctx)) then
         core.log("Bot: Expedition abandoning cleanup of excavation " .. tostring(idx) .. " (stalled on " .. reason .. ")")
         finish_cleanup(idx, members)
         return "done", "cleanup abandoned"
     end
     local mon = nearest_monster(ctx)
-    if mon then return fight(ctx, task, mon, "Clearing expedition monsters") end
+    if mon and chain and dist(mon.pos, ctx.pos) > CLEAR_RADIUS then mon = nil end
+    if mon then
+        if chain and chain.hold then chain.hold.at = math.max(chain.hold.at, ctx.now - 1000) end
+        return fight(ctx, task, mon, "Clearing expedition monsters")
+    end
     for _, m in ipairs(members) do
         local state = m.r.state
         if m.r.targetable and state ~= 0 and state ~= 1 and state ~= 2 and state ~= 5 then
             return interact(ctx, task, m.r.entity, "loot:" .. m.r.id, "Taking expedition remnant reward")
         end
     end
+    if chain then return follow_chain(ctx, task, s, chain) end
     local list = live_explosives(s, exc.det, exc, placement_range(ctx))
     local fr = chain_frontier(list)
     if fr then
@@ -1808,6 +2087,125 @@ function M.run(task, ctx)
     return interact(ctx, task, e, "use", task.label)
 end
 
+local CELL_WORLD = 250 / 23
+
+function M.preview(ctx)
+    st = fresh()
+    local s = snapshot(ctx)
+    for _, x in ipairs(s.exc) do
+        if x.det and (x.left or 0) > 0 then
+            local params = plan_params(ctx, s, { pos = x.det }, x, footprint(ctx, s, x.det, x))
+            local handle, why = S.start(params)
+            if not handle then return false, tostring(why) end
+            local ps = place_state(x.index)
+            ps.solve = { handle = handle, params = params, at_build = #x.deployed, index = x.index }
+            st.preview = ps
+            return true
+        end
+    end
+    return false, "no excavation with explosives left"
+end
+
+function M.overlay(theme)
+    if st.preview then
+        if st.preview.solve then resume_solve(st.preview) else st.preview = nil end
+    end
+    local v = st.view
+    if not v or Store.module(M.id).show_plan == false then return end
+    local now = core.get_update_time()
+    if now - v.at > 400 then
+        v.at = now
+        local area = core.object_manager.get_current_area()
+        local id = area and area:get_id()
+        v.area = v.area or id
+        v.shown = id ~= nil and id == v.area
+        if not v.shown then return end
+        local ok, list = pcall(core.league.expedition.get_excavations)
+        for _, x in ipairs(ok and type(list) == "table" and list or {}) do
+            if x.index == v.index and (#(x.deployed or {}) > 0 or not st.fired[v.index]) then v.placed = x.deployed or {} end
+        end
+        local okR, r = pcall(core.league.expedition.get_radius)
+        v.radius = okR and type(r) == "table" and tonumber(r.base_radius or r.radius) or v.radius or 30
+        local function world(c)
+            if not c then return false end
+            local w = core.nav.grid_to_world(c.x, c.y)
+            return w and { x = w.x, y = w.y, z = w.z or 0 } or false
+        end
+        v.wplan, v.wput, v.wrune = {}, {}, {}
+        for i, c in ipairs(v.planned) do v.wplan[i] = world(c) end
+        for i, c in ipairs(v.placed) do v.wput[i] = world(c) end
+        for i, c in ipairs(v.runes) do v.wrune[i] = world(c) end
+    end
+    if not v.shown or not v.wplan then return end
+    local plan_color, put_color, miss_color = theme.accent, { 80, 220, 120, 255 }, { 150, 150, 150, 220 }
+    local wp = core.render.world()
+    if wp then
+        local radius = v.radius * CELL_WORLD
+        for i, w in ipairs(v.wplan) do
+            if w and not v.wput[i] then
+                wp:ring(w.x, w.y, radius, { width = 4, glow = 8, color = plan_color })
+                wp:text(w.x, w.y, "Plan " .. i, { size = 15, font = "semibold", color = plan_color })
+            end
+        end
+        for i, w in ipairs(v.wput) do
+            if w then
+                wp:ring(w.x, w.y, radius, { width = 5, glow = 10, color = put_color })
+                wp:text(w.x, w.y, "Placed " .. i, { size = 15, font = "semibold", color = put_color })
+            end
+        end
+    end
+    local okV, view = pcall(core.map.get_view)
+    if not okV or not view then return end
+    local p = core.render.painter()
+    if not p then return end
+    local function chain(points, color, thickness)
+        local px, py
+        for _, w in ipairs(points) do
+            local x, y
+            if w then x, y = view:project(w.x, w.y, w.z) end
+            if type(x) == "number" and type(y) == "number" then
+                if px then
+                    local a, b, c, d = view:clip_line(px, py, x, y)
+                    if type(a) == "number" and d then p:line(a, b, c, d, { thickness = thickness, color = color }) end
+                end
+                px, py = x, y
+            else
+                px, py = nil, nil
+            end
+        end
+    end
+    local function dots(points, color, r, ring)
+        for i, w in ipairs(points) do
+            if w then
+                local x, y, inside = view:project(w.x, w.y, w.z)
+                if type(x) == "number" and inside then
+                    if ring then
+                        p:circle(x, y, r, { color = { 0, 0, 0, 90 }, border = color, border_width = 2 })
+                    else
+                        p:circle(x, y, r, { color = color })
+                    end
+                    p:text(x, y - r - 14, tostring(i), { size = 12, font = "bold", color = color, align = "center", outline = { 0, 0, 0, 220 } })
+                end
+            end
+        end
+    end
+    chain(v.wplan, plan_color, 2)
+    chain(v.wput, put_color, 3)
+    dots(v.wplan, plan_color, 7, true)
+    dots(v.wput, put_color, 4, false)
+    for i, w in ipairs(v.wrune) do
+        local r = v.runes[i]
+        if w then
+            local x, y, inside = view:project(w.x, w.y, w.z)
+            if type(x) == "number" and inside then
+                p:text(x, y + 8, r.ex > 0 and string.format("%.0f ex", r.ex) or "no price", {
+                    size = 12, font = "semibold", color = r.planned and plan_color or miss_color, align = "center", outline = { 0, 0, 0, 220 },
+                })
+            end
+        end
+    end
+end
+
 local function auto_fill(mc)
     local ok, rows = pcall(core.data.sql, "SELECT Id FROM gd_Expedition2Recipes")
     if not ok or type(rows) ~= "table" then return 0, 0 end
@@ -1832,8 +2230,16 @@ local function auto_fill(mc)
 end
 
 local fill_note = nil
-
+local preview_note = nil
 function M.settings(mc, W)
+    W.toggle(mc, "show_plan", "Show the explosive plan", "Draws the planned route (accent colour) and the explosives really placed (green) on the map and in the world")
+    if not require("bot.init").running and core.ui.kit.button("Preview route", { kind = "secondary" }) then
+        local ok, why = require("bot.init").preview_expedition()
+        preview_note = ok and "Planning, the route shows up on the map in a few seconds" or ("Not possible: " .. tostring(why))
+    end
+    if preview_note then core.ui.kit.text(preview_note, { muted = true }) end
+    W.number(mc, "chain_wait", "Wait after an explosion", { min = 1, max = 15, unit = "s", detail = "Circles the crater this long for monsters before going to the next one; three times as long while a rune remnant there is still armed" })
+    W.toggle(mc, "sublevels", "Enter Expedition sub-levels", "Sulphur Mines, Gilded Deposit and the like. Off: never enters them and the planner spends no explosives on their entrances")
     W.number(mc, "auto_pref_min", "Auto-fill: preferred from", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at least this go to the preferred list; 0 = leave it alone" })
     W.number(mc, "auto_black_max", "Auto-fill: blacklist up to", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at most this go to the blacklist; 0 = leave it alone" })
     if core.ui.kit.button("Auto-fill", { kind = "secondary" }) then

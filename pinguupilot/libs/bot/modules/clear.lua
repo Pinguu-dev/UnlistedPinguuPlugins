@@ -1,5 +1,7 @@
 local Trace = require("bot.trace")
 local Move = require("bot.move")
+local okEF, EF = pcall(require, "bot.expfarmer")
+if not okEF then EF = nil end
 
 local M = {
     id = "clear",
@@ -239,7 +241,7 @@ local function scan_entities(ctx)
     local monoliths = {}
     for _, m in ipairs(core.object_manager.get_entities({ path_contains = "Monolith", sleeping = true }) or {}) do
         local p = m:get_position()
-        if p then monoliths[#monoliths + 1] = p end
+        if p and m:is_targetable() == true and tostring(m:get_path() or ""):find("MiscellaneousObjects/Monolith", 1, true) then monoliths[#monoliths + 1] = p end
     end
     local seen = {}
     for _, e in ipairs(list) do
@@ -273,10 +275,8 @@ local function scan_entities(ctx)
                         r.x, r.y, r.alive = p.x, p.y, true
                         r.attackable = e:is_targetable() == true and e:cannot_be_damaged() ~= true
                         r.encased = false
-                        if not r.attackable then
-                            for _, mp in ipairs(monoliths) do
-                                if Move.dist(mp, p) <= 3 then r.encased = true break end
-                            end
+                        for _, mp in ipairs(monoliths) do
+                            if Move.dist(mp, p) <= 15 then r.encased = true break end
                         end
                     end
                 end
@@ -299,7 +299,8 @@ end
 
 local function scan_boss(ctx)
     local info = nil
-    if not st.boss then
+    if not st.boss and (st.boss_try_at == nil or ctx.now - st.boss_try_at >= 2000) then
+        st.boss_try_at = ctx.now
         Trace.log("clear get_boss")
         info = ctx.area:get_boss()
         if info then
@@ -402,7 +403,7 @@ end
 local function request_rares(ctx)
     local out = {}
     for id, r in pairs(st.rares) do
-        if r.alive and not r.skip and not r.child and not (r.encased and not r.attackable) and not ctx.bot.is_ignored(id) then
+        if r.alive and not r.skip and not r.child and not r.encased and not ctx.bot.is_ignored(id) then
             local cell, ok = closest_reachable(r, 3)
             if ok then out[#out + 1] = { id = id, cell = cell, label = "Kill rare " .. tostring(r.name) } end
         end
@@ -501,8 +502,21 @@ local function find_explore(ctx)
     return fr.cell and fr or nil
 end
 
+local EXPLORE_AREAS = {
+    ExpeditionSubArea_MedvedBoss = true,
+    ExpeditionSubArea_VoranaBoss = true,
+    ExpeditionSubArea_UhtredBoss = true,
+    ExpeditionSubArea_OlrothBoss = true,
+}
+
 local function rebuild(ctx)
     local c = ctx.cfg.clearing
+    if EXPLORE_AREAS[ctx.area:get_id()] then
+        local req = { completion = request_completion_mobs(ctx), rares = c.kill_rares and request_rares(ctx) or {}, nearby = st.req.nearby or {}, hints = {}, explore = nil }
+        if not map_complete(ctx) then req.explore = find_explore(ctx) end
+        st.req = req
+        return
+    end
     local req = { completion = {}, rares = {}, nearby = st.req.nearby or {}, hints = {}, explore = nil }
     local completion, completion_ok = nil, false
     local hints, hints_ok = nil, false
@@ -590,6 +604,7 @@ end
 
 function M.complete(ctx)
     local c = ctx.cfg.clearing
+    if EF and EF.no_clearing(ctx.area:get_id()) then return false, {} end
     local list = {}
     if c.require_completed then
         local o = objectives(ctx)
@@ -671,6 +686,11 @@ end
 function M.propose(ctx, out)
     local c = ctx.cfg.clearing
     update_explored(ctx)
+    local exped = ctx.bot.by_id.expedition
+    if EF and EF.no_clearing(ctx.area:get_id()) and not (exped and exped.in_sublevel(ctx)) then
+        st.req = { completion = {}, rares = {}, nearby = {}, hints = {}, explore = nil }
+        return
+    end
     objectives(ctx)
     scan_boss(ctx)
     scan_entities(ctx)
@@ -686,12 +706,28 @@ function M.propose(ctx, out)
         seen[key] = true
         emit_fight(ctx, out, r, pri)
     end
+    local bar_fight = false
+    local okBB, bb = pcall(core.game_ui.get_boss_bar)
+    if okBB and type(bb) == "table" and bb.visible == true and type(bb.bars) == "table" then
+        for _, b in ipairs(bb.bars) do
+            local e = b.entity
+            if e and b.shown ~= false then
+                local okP, p = pcall(e.get_position, e)
+                local okI, id = pcall(e.get_id, e)
+                if okP and type(p) == "table" and okI and id then
+                    local cell = closest_reachable({ x = p.x, y = p.y }, 80)
+                    add({ id = id, cell = cell, label = "Kill " .. tostring(b.name or "the boss") .. " (boss bar)", boss = true }, "clear_boss")
+                    bar_fight = true
+                end
+            end
+        end
+    end
     for _, r in ipairs(st.req.completion) do add(r, "clear_boss") end
     for _, r in ipairs(st.req.rares) do add(r, "clear_rares") end
     if c.kill_nearby then
         for _, r in ipairs(st.req.nearby) do add(r, "clear_nearby") end
     end
-    for _, h in ipairs(st.req.hints) do
+    for _, h in ipairs(bar_fight and {} or st.req.hints) do
         if h.spot then
             out[#out + 1] = {
                 key = "boss_spot", kind = "boss", label = "Go to " .. tostring(st.boss and st.boss.names[1] or "the boss"), cell = h.cell, spot = h.spot,
@@ -704,7 +740,7 @@ function M.propose(ctx, out)
             }
         end
     end
-    local fr = st.req.explore
+    local fr = not bar_fight and st.req.explore or nil
     if fr and fr.cell and not st.tiles_done[fr.id] then
         out[#out + 1] = {
             key = "explore:" .. tostring(fr.id), kind = "explore", label = "Explore", cell = fr.cell, tile_id = fr.id,
@@ -793,9 +829,51 @@ local function run_fight(task, ctx)
     local d = Move.dist(ctx.pos, p)
     local reach = ctx.pilot.reach()
     local fighting = ctx.pilot.target_id() ~= nil
+    local ds = task.state.dest
+    if not ds or ctx.now - ds.at > 2000 or Move.dist(ds.p, p) > 6 then
+        local c, ok = closest_reachable(p, 80)
+        ds = { at = ctx.now, p = { x = p.x, y = p.y }, cell = ok and c or nil, direct = ok and Move.dist(c, p) < 3 }
+        task.state.dest = ds
+    end
+    local dest = ds.cell or p
     local okT, targetable = pcall(e.is_targetable, e)
     local dormant = okT and targetable == false
     local bossish = task.boss or e:get_rarity() == "unique" or (st.boss and st.boss.ids[id])
+    if not ds.cell and bossish then
+        local fr = task.state.front
+        if not fr or Move.dist(fr.boss, p) > 15 or (not fr.spot and ctx.now - fr.at > 2000) then
+            local okT, t = pcall(ctx.area.get_terrain, ctx.area)
+            local spot, sd = nil, math.huge
+            local bad = (fr and fr.bad) or {}
+            if okT and type(t) == "table" then
+                for r = 8, 80, 4 do
+                    for a = 0, 345, 15 do
+                        local x = math.floor(p.x + math.cos(math.rad(a)) * r)
+                        local y = math.floor(p.y + math.sin(math.rad(a)) * r)
+                        local okW, w = pcall(t.is_walkable, x, y)
+                        if okW and w == true and not bad[x .. ":" .. y] then
+                            local d = Move.dist({ x = x, y = y }, ctx.pos)
+                            if d < sd then spot, sd = { x = x, y = y }, d end
+                        end
+                    end
+                    if spot then break end
+                end
+            end
+            fr = { boss = { x = p.x, y = p.y }, spot = spot, at = ctx.now, bad = bad }
+            task.state.front = fr
+        end
+        if fr.spot and Move.dist(ctx.pos, fr.spot) > 8 then
+            local res = Move.to(ctx, fr.spot, task.key .. ":front:" .. fr.spot.x .. ":" .. fr.spot.y, { near = 6, urgent = true })
+            if res == "fail" then
+                fr.bad[fr.spot.x .. ":" .. fr.spot.y] = true
+                fr.spot, fr.at = nil, 0
+            else
+                ctx.bot.hold_combat_until = ctx.now + 500
+            end
+            return "running", "walking in front of the boss"
+        end
+        return "running", "fighting the boss from in front of it"
+    end
     if fighting and not dormant then
         task.state.idle_since = nil
         task.state.wander = nil
@@ -839,15 +917,15 @@ local function run_fight(task, ctx)
     local hidden = okR and type(ray) == "table" and ray.blocked == true
     local no_damage = fighting and task.state.hp_at and ctx.now - task.state.hp_at > 2500
     if d > 10 and (hidden or no_damage) then
-        local res, why = Move.to(ctx, p, task.key .. ":los", { near = 8, urgent = true })
+        local res, why = Move.to(ctx, dest, task.key .. ":los", { near = 8, urgent = true })
         if res == "fail" then return "fail", why end
         if res == "arrived" then task.state.hp_at = ctx.now end
         return "running", hidden and "moving into line of sight" or "moving closer, no damage dealt"
     end
     local fd = tonumber(ctx.cfg.clearing.fight_distance) or 0
     if fd > 0 then reach = math.min(reach, fd / 0.8) end
-    if d > reach * 0.8 or (not fighting and d > reach * 0.4) then
-        local res, why = Move.to(ctx, p, task.key, { near = math.max(4, reach * 0.4) })
+    if (d > reach * 0.8 or (not fighting and d > reach * 0.4)) and (ds.direct or Move.dist(ctx.pos, dest) > 6) then
+        local res, why = Move.to(ctx, dest, task.key, { near = ds.direct and math.max(4, reach * 0.4) or 4 })
         if res == "fail" then return "fail", why end
         return "running", "closing in"
     end

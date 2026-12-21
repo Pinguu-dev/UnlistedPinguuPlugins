@@ -65,7 +65,8 @@ local altar_cache = { at = -math.huge, ok = false, r = nil }
 
 local function altar_info()
     local now = core.get_update_time()
-    if now - altar_cache.at > 250 then
+    local empty = not altar_cache.ok or type(altar_cache.r) ~= "table" or type(altar_cache.r.records) ~= "table" or #altar_cache.r.records == 0
+    if now - altar_cache.at > (empty and 2000 or 250) then
         altar_cache.ok, altar_cache.r = pcall(core.league.ritual.get_altars)
         altar_cache.at = now
     end
@@ -395,6 +396,18 @@ local function clear_ritual(task, ctx)
         if res == "fail" then
             ctx.bot.ignore(s.mob.id)
             s.mob = nil
+        elseif res == "arrived" then
+            local e = core.object_manager.get_entity(s.mob.id)
+            local okH, hp = pcall(function() return e and e:get_health() end)
+            local cur = okH and tonumber(hp) or nil
+            local pr = s.progress
+            if not pr or pr.id ~= s.mob.id or (cur and pr.hp and cur < pr.hp) then
+                s.progress = { id = s.mob.id, hp = cur, at = ctx.now }
+            elseif ctx.now - pr.at > 4000 then
+                core.log("Bot: Ritual mob " .. tostring(s.mob.id) .. " takes no damage, skipping it")
+                ctx.bot.ignore(s.mob.id)
+                s.mob, s.progress = nil, nil
+            end
         end
         return "running", "clearing mobs around Ritual altar"
     end

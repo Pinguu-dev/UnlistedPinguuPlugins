@@ -1,37 +1,33 @@
 local Move = require("bot.move")
+local okEF, EF = pcall(require, "bot.expfarmer")
+if not okEF then EF = nil end
 
 local M = {
     id = "specials",
     name = "Map Mechanics",
     icon = "key-round",
     scope = "map",
-    text = "Pulls boss levers, chain anchors, ballista buttons and tower switches, walks onto boss triggers and revisits boss arenas whose force field changed.",
-    defaults = { enabled = true },
+    text = "Pulls boss levers, chain anchors, ballista buttons and tower switches, walks onto boss triggers, revisits boss arenas whose force field changed and runs the per-map scripts (citadels, Gateway, towers, Simulacrum, Twisted Domain, Expedition bosses).",
+    defaults = { enabled = true, sim_first = "Apex Predators", sim_second = "Escalating Threats" },
     priorities = { { key = "specials", label = "Map Mechanics", default = 1.5 } },
 }
 
 local SCAN_MS = 500
 local RANGE = 150
 local SEND_LIMIT = 6
+local LEVER_SAFETY_RADIUS = 150
+local SIM_PATROL_RADIUS = 300
+local SIM_PORTAL_RANGE = 50
 
 local INTERACT = {
-    { path = "MudBurrower/Objects/MapTriggerObject" },
     { path = "Act2/2_2/Objects/BossChainAnchor_" },
     { path = "Maps/Augury/Objects/DoorLever" },
-    { path = "3_9/Objects/FlowingMetal_StartButton", state = "lever_pull" },
-    { path = "VaalForgeMasterSluceLever", state = "lever_pulled" },
-    { path = "Endgame/TowerCompletion", state = "active", done_value = 1 },
     { path = "Crypt/Objects/CryptSecretDoorSwitch" },
     { path = "PrisonBossDoorLever" },
     { path = "Objects/PrisonLever" },
     { path = "Castaway/PirateMarker" },
     { path = "UniqueLake/MirrorKalandra" },
     { path = "MiscellaneousObjects/AtlasPointDoodad" },
-    { path = "UniqueReactor_02/Objects/BossPlatformLever" },
-    { path = "DoryaniEndgameSarcophagus" },
-    { path = "Arenas/Holodeck/HolodeckTransitionReturn" },
-    { path = "UniqueReactor_02/Objects/SummonDoryani" },
-    { path = "UniqueReactor_01/Objects/Lifts/LiftLower_Transition" },
     { path = "Endgame/AnomalyObject", after_complete = true },
 }
 
@@ -40,13 +36,79 @@ local WALK = {
     { path = "UniqueReactor_01/Objects/EntranceDoor", blockage_closed = true },
     { path = "Islands/Precursor/StairButton", tstate = 1 },
     { path = "ArenaRisingPlatform_", min_closest = 30 },
-    { path = "VaalSunWorshipper/SunWorshipper", state = "first_aggro", state_value = 0 },
-    { path = "Act1/1_15/Objects/StoneCircle", state = "smashed", state_value = 0 },
 }
 
 local FORCE_FIELD = "BossForceFieldDoor"
 local BALLISTA = "PrisonerBossArenaBallistaButton"
 local KNEEL_BOSSES = { "PrisonerMonsterBoss", "PrisonerBoss/PrisonerBoss" }
+
+local SIM_CHOICES = { "None", "Escalating Threats", "Apex Predators", "Pure Emotions" }
+local SIM_SHARDS = {
+    ["Escalating Threats"] = "Metadata/Terrain/Gallows/Leagues/Delirium/Objects/SimulacrumEscalationShardMods",
+    ["Apex Predators"] = "Metadata/Terrain/Gallows/Leagues/Delirium/Objects/SimulacrumEscalationShardBoss",
+    ["Pure Emotions"] = "Metadata/Terrain/Gallows/Leagues/Delirium/Objects/SimulacrumEscalationShardElite",
+}
+
+local AREAS = {
+    MapVaalCity = "VaalCity",
+    MapVaalFoundry = "VaalFoundry",
+    MapWetlands = "Wetlands",
+    MapSandspit = "Sandspit",
+    MapSinkhole = "Sinkhole",
+    MapSunTemple = "SunTemple",
+    MapExcavation = "Digsite",
+    MapRugosa = "Rugosa",
+    MapUniqueInitialTower = "InitialTower",
+    MapUniqueReactor_01 = "Gateway",
+    MapUniqueReactor_02 = "Gateway",
+    MapUniqueReactor_03 = "Gateway",
+    MapHideoutFelled_Claimable = "ClaimableHideout",
+    MapHideoutLimestone_Claimable = "ClaimableHideout",
+    MapHideoutShrine_Claimable = "ClaimableHideout",
+    MapHideoutCanal_Claimable = "ClaimableHideout",
+    MapUberBoss_IronCitadel = "IronCitadel",
+    MapUberBoss_IronCitadel_Quest = "IronCitadel",
+    MapUberBoss_CopperCitadel = "CopperCitadel",
+    MapUberBoss_CopperCitadel_Quest = "CopperCitadel",
+    MapUberBoss_StoneCitadel = "StoneCitadel",
+    MapUberBoss_StoneCitadel_Quest = "StoneCitadel",
+    MapUberBoss_JadeCitadel = "TheJadeIsles",
+    MapCavernCity = "SacredReservoir",
+    Delirium_Act1Town = "Simulacrum",
+    Delirium_Act1Town_Quest = "Simulacrum",
+    BreachDomain_01 = "TwistedDomain",
+    ChayulaLeague_Tower = "HiveFortress",
+    RitualLeagueBoss = "CruxOfNothingness",
+    ExpeditionLeagueBoss = "KalguuranTomb",
+    ExpeditionSubArea_MedvedBoss = "ExpeditionMedved",
+    ExpeditionSubArea_VoranaBoss = "ExpeditionVorana",
+    ExpeditionSubArea_UhtredBoss = "ExpeditionUhtred",
+    ExpeditionSubArea_OlrothBoss = "ExpeditionOlroth",
+    MapUberBoss_FallenStar = "Kingsmarch",
+    ExpeditionLogBook_Atoll = "ExpeditionLogBook",
+    ExpeditionLogBook_Basin = "ExpeditionLogBook",
+    ExpeditionLogBook_Digsite = "ExpeditionLogBook",
+    ExpeditionLogBook_Gully = "ExpeditionLogBook",
+    ExpeditionLogBook_Peninsula = "ExpeditionLogBook",
+    ExpeditionLogBook_Prairie = "ExpeditionLogBook",
+    ExpeditionLogBook_Reef = "ExpeditionLogBook",
+    ExpeditionLogBook_Tropical = "ExpeditionLogBook",
+    ExpeditionLogBook_Tundra = "ExpeditionLogBook",
+    ExpeditionLogBook_Wastes = "ExpeditionLogBook",
+    MapAlpineRidge = "Tower",
+    MapBluff = "Tower",
+    MapLostTowers = "Tower",
+    MapMesa = "Tower",
+    MapPrecursorTowerSwamp = "Tower",
+    MapPrecursorTowerMountain = "Tower",
+    MapPrecursorTowerForest = "Tower",
+    MapPrecursorTowerDesert = "Tower",
+    MapPrecursorTowerGrass = "Tower",
+    MapSwampTower = "Tower",
+    MapUniqueMerchant03_Beach = "NamelessSeer",
+    MapUniqueMerchant03_Tropical = "NamelessSeer",
+    MapUniqueMerchant03_Raft = "NamelessSeer",
+}
 
 local function boss_kneeling()
     for _, pattern in ipairs(KNEEL_BOSSES) do
@@ -61,12 +123,28 @@ local function boss_kneeling()
 end
 
 local st = { at = -math.huge, list = {}, used = {}, sends = {}, fields = {} }
+local forge = { seen = false, wait_until = nil, triggered = false, limit = 6800 }
+local logbook = { start = nil, chunks = nil, done = false }
+local sim = { patrol = nil }
+local seer = { done = false, tries = 0 }
 
 M.keep_on_resume = true
 
 function M.on_area()
     st = { at = -math.huge, list = {}, used = {}, sends = {}, fields = {} }
     forge = { seen = false, wait_until = nil, triggered = false, limit = 6800 }
+    logbook = { start = nil, chunks = nil, done = false }
+    sim = { patrol = nil }
+    seer = { done = false, tries = 0 }
+end
+
+function M.want_exit()
+    return seer.done and "map done" or nil
+end
+
+function M.settings(mc, W)
+    W.choice(mc, "sim_first", "Simulacrum: first shard", SIM_CHOICES, "Escalation shard activated between waves")
+    W.choice(mc, "sim_second", "Simulacrum: second shard", SIM_CHOICES)
 end
 
 local function state_of(e, key)
@@ -149,19 +227,1059 @@ local function live(out, key, p, label, near, extra)
     out[#out + 1] = t
 end
 
-local function animated(needle)
-    for _, e in ipairs(core.object_manager.get_entities({ ao_contains = needle, max_distance = 200 }) or {}) do
-        return e
-    end
-    return nil
-end
-
 local function anim_name(e)
     local ok, an = pcall(e.get_animation, e)
     return ok and type(an) == "table" and an.name or nil
 end
 
-local forge = { seen = false, wait_until = nil, triggered = false, limit = 6800 }
+local function anim_of(e)
+    local ok, an = pcall(e.get_animation, e)
+    if ok and type(an) == "table" then return an.name, an.position_s end
+    return nil, nil
+end
+
+local function ents(opts)
+    local list = core.object_manager.get_entities(opts)
+    return type(list) == "table" and list or {}
+end
+
+local function by_path(path, opts)
+    opts = opts or {}
+    return ents({ path_contains = path, kind = opts.kind, max_distance = opts.range or 400 })
+end
+
+local function by_ao(ao, opts)
+    opts = opts or {}
+    return ents({ ao_path = ao, kind = opts.kind, max_distance = opts.range or 400 })
+end
+
+local function dist_of(ctx, e)
+    local p = e:get_position()
+    return p and Move.dist(ctx.pos, p) or math.huge
+end
+
+local function nav_of(e)
+    local p = e:get_position()
+    if not p then return nil end
+    return walkable_near(p.x, p.y, 15) or p
+end
+
+local function facing(e)
+    local ok, f = pcall(e.get_facing, e)
+    if ok and type(f) == "table" and f.x and f.y then return f end
+    return nil
+end
+
+local function flag(name)
+    local ok, v = pcall(core.quests.is_flag_set, name)
+    return ok and v == true
+end
+
+local function is_complete()
+    return flag("MapComplete") or map_complete()
+end
+
+local function targetable(e)
+    local ok, v = pcall(e.is_targetable, e)
+    return ok and v == true
+end
+
+local quest_marks = nil
+
+local function has_quest(e)
+    local okN, n = pcall(e.get_npc, e)
+    if okN and type(n) == "table" and n.has_quest == true then return true end
+    if quest_marks == nil then
+        quest_marks = {}
+        local okM, marks = pcall(core.quests.get_markers)
+        for _, m in ipairs(okM and type(marks) == "table" and marks or {}) do
+            if m.entity_id and not m.hidden then quest_marks[m.entity_id] = true end
+        end
+    end
+    return quest_marks[e:get_id()] == true
+end
+
+local function use(out, e, label, extra)
+    local p = e:get_position()
+    if not p then return end
+    local t = { id = e:get_id(), x = p.x, y = p.y, kind = "interact", label = label, recheck = true }
+    for k, v in pairs(extra or {}) do t[k] = v end
+    out[#out + 1] = t
+end
+
+local function fight(ctx, out, key, e, label, extra, near)
+    live(out, key, e:get_position(), label, near or math.max(6, ctx.pilot.reach() * 0.6), extra)
+end
+
+local function hold(ctx, out, key, label, extra)
+    live(out, key, { x = ctx.pos.x, y = ctx.pos.y }, label, 1000000, extra)
+end
+
+local function threat_ok(ctx, r)
+    return (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id)
+end
+
+local function nearest_threat(ctx, range, check)
+    for _, r in ipairs(core.combat.get_threats({ range = range, limit = 60 }) or {}) do
+        if threat_ok(ctx, r) and (not check or check(r)) then return r end
+    end
+    return nil
+end
+
+local function boss_of(aos)
+    local any = nil
+    for _, ao in ipairs(aos) do
+        for _, e in ipairs(by_ao(ao, { kind = "monster" })) do
+            local b = e
+            local okP, par = pcall(e.get_parent, e)
+            if okP and par and par:get_kind() == "monster" then b = par end
+            if b:is_alive() then return b end
+            any = any or b
+        end
+    end
+    return any
+end
+
+local function boss_near(ctx, aos, range)
+    for _, ao in ipairs(aos) do
+        for _, e in ipairs(by_ao(ao)) do
+            if dist_of(ctx, e) < range and e:is_alive() then return true end
+        end
+    end
+    return false
+end
+
+local function boss_alive(b)
+    return b ~= nil and b:is_alive() and state_num(b, "dead") ~= 1
+end
+
+local function safe_lever(ctx, out, lever, label)
+    local lp = lever:get_position()
+    if not lp then return end
+    local mob = nearest_threat(ctx, 300, function(r)
+        local dx, dy = r.x - lp.x, r.y - lp.y
+        return dx * dx + dy * dy < LEVER_SAFETY_RADIUS * LEVER_SAFETY_RADIUS and reachable(r, 3)
+    end)
+    if mob then
+        live(out, "lever_mob" .. tostring(lever:get_id()), { x = mob.x, y = mob.y }, "Clearing mobs around the lever", math.max(4, ctx.pilot.reach() * 0.6))
+    else
+        use(out, lever, label)
+    end
+end
+
+local function lerp(a, b, t)
+    local x, y = a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t
+    return walkable_near(x, y, 10) or { x = x, y = y }
+end
+
+local function first_pos(path)
+    for _, e in ipairs(by_path(path)) do
+        local p = e:get_position()
+        if p then return p end
+    end
+    return nil
+end
+
+local function holodeck(out)
+    for _, tr in ipairs(by_path("Metadata/Terrain/Maps/Arenas/Holodeck/HolodeckTransitionReturn")) do
+        if targetable(tr) then
+            use(out, tr, "Return to the Ancient Enigma")
+            return
+        end
+    end
+end
+
+local function hit_point(from, to)
+    local ok, r = pcall(core.nav.raycast, { x = from.x, y = from.y }, { x = to.x, y = to.y }, { layer = "walk" })
+    if ok and type(r) == "table" and r.blocked then return r.last_free or r.hit or to end
+    return to
+end
+
+local MAP = {}
+
+local KING_AOS = { "Metadata/Monsters/VoodooKing/VoodooKingBoss3.ao", "Metadata/Monsters/VoodooKing/VoodooKingBoss2.ao", "Metadata/Monsters/VoodooKing/VoodooKingBoss.ao" }
+
+function MAP.CruxOfNothingness(ctx, out)
+    if math.floor(ctx.pos.x / 23) >= 22 then
+        for _, portal in ipairs(by_path("Metadata/MiscellaneousObjects/PortalToggleableReverseVoodooKing")) do
+            local pp = portal:get_position()
+            if pp and reachable(pp, 3) then
+                out[#out + 1] = { id = portal:get_id(), x = pp.x, y = pp.y, kind = "interact", label = "Take the maze portal", urgent = true, recheck = true }
+                return
+            end
+        end
+        live(out, "crux_portal", { x = 908, y = 540 }, "Walk to the maze portal", 8, { urgent = true })
+        return
+    end
+    local boss = boss_of(KING_AOS)
+    if boss_alive(boss) then
+        local bp = boss:get_position()
+        if bp and reachable(bp, 3) then live(out, "king_fight", bp, "Fighting the King in the Mists", 6, { urgent = true }) end
+    end
+end
+
+function MAP.StoneCitadel(ctx, out)
+    for _, d in ipairs(by_ao("Metadata/Monsters/Doryani/TrueDoryani/TrueDoryani.ao")) do
+        if state_num(d, "first_aggro") == 0 and dist_of(ctx, d) < 100 then
+            live(out, "doryani_start", nav_of(d), "Walk to Doryani to start the fight", 8, { urgent = true })
+            return
+        end
+    end
+    holodeck(out)
+end
+
+function MAP.IronCitadel(ctx, out)
+    for _, fog in ipairs(by_ao("Metadata/Effects/Spells/monsters_effects/Act1_FOUR/Baron/fog_border.ao")) do
+        local name = anim_name(fog)
+        if name == "fadein" or name == "idle" then
+            live(out, "fog_center", fog:get_position(), "Move to the fog center", 6, { urgent = true })
+            return
+        end
+    end
+    for _, circle in ipairs(by_path("Metadata/Terrain/Gallows/Act1/1_15/Objects/StoneCircle")) do
+        if state_num(circle, "smashed") == 0 then
+            live(out, "stone_circle" .. tostring(circle:get_id()), circle:get_position(), "Walk into the circle to start the boss fight", 3)
+        end
+    end
+    holodeck(out)
+end
+
+function MAP.Sinkhole(ctx, out)
+    for _, clone in ipairs(by_ao("Metadata/Characters/Str/StrFour.ao")) do
+        if anim_name(clone) == "idle_unarmed_01" then
+            live(out, "strfour", clone:get_position(), "Walk to the clone", 4, { urgent = true })
+            return
+        end
+    end
+end
+
+function MAP.Rugosa(ctx, out)
+    for _, boss in ipairs(by_ao("Metadata/Monsters/SirenMonster/SirenBossMap.ao")) do
+        if boss:is_alive() then
+            live(out, "syvora", boss:get_position(), "Fighting Syvora, Daughter of the Deep", 40)
+            return
+        end
+    end
+end
+
+function MAP.VaalCity(ctx, out)
+    for _, boss in ipairs(by_ao("Metadata/Monsters/VaalMonsters/ViperNapuatzi/ViperNapuatzi.ao")) do
+        if boss:is_alive() and not targetable(boss) and dist_of(ctx, boss) < 100 then
+            local p = boss:get_position()
+            local f = facing(boss)
+            if p and f then
+                local x, y = p.x + f.x * 50, p.y + f.y * 50
+                live(out, "viper_start", walkable_near(x, y, 20) or { x = x, y = y }, "Moving to boss activation", 6, { urgent = true })
+                return
+            end
+        end
+    end
+end
+
+function MAP.Sandspit(ctx, out)
+    for _, boss in ipairs(by_ao("Metadata/Monsters/GreatWhiteOne/GreatWhiteOneMAP.ao")) do
+        if boss:is_alive() and dist_of(ctx, boss) < 200 and boss:has_buff("hidden_monster") == true then
+            for _, mid in ipairs(by_path("Metadata/Terrain/Gallows/Act4/4_3_1/Objects/SharkBossArenaMiddle")) do
+                local p = mid:get_position()
+                local f = facing(mid)
+                if p and f then
+                    local dest = hit_point(p, { x = math.floor(p.x + f.x * 200 + 0.5), y = math.floor(p.y + f.y * 200 + 0.5) })
+                    live(out, "shark_start", walkable_near(dest.x, dest.y, 20) or dest, "Moving to boss", 6, { urgent = true })
+                    return
+                end
+            end
+        end
+    end
+end
+
+function MAP.SunTemple(ctx, out)
+    for _, boss in ipairs(by_ao("Metadata/Monsters/VaalSunWorshipper/SunWorshipper.ao")) do
+        if boss:is_alive() and dist_of(ctx, boss) < 200 and state_of(boss, "first_aggro") == 0 then
+            local p = nav_of(boss)
+            if p and reachable(p, 0) then
+                live(out, "sun_start", p, "Moving to boss", 4, { urgent = true })
+                return
+            end
+        end
+    end
+end
+
+function MAP.Wetlands(ctx, out)
+    local boss = false
+    for _, b in ipairs(by_ao("Metadata/Monsters/MudBurrower/MudBurrowerHead.ao", { kind = "monster" })) do
+        if b:is_alive() then boss = true end
+    end
+    if not boss then return end
+    for _, trigger in ipairs(by_path("Metadata/Monsters/MudBurrower/Objects/MapTriggerObject")) do
+        if targetable(trigger) then
+            use(out, trigger, "Interacting with boss trigger")
+            return
+        end
+    end
+end
+
+function MAP.VaalFoundry(ctx, out)
+    local blocked = false
+    for _, b in ipairs(by_path("Metadata/Terrain/Gallows/Act3/3_9/Objects/FlowBlocker")) do
+        local ok, bl = pcall(b.get_blockage, b)
+        if ok and type(bl) == "table" and bl.enabled then blocked = true end
+    end
+    if blocked then
+        for _, lever in ipairs(by_path("Metadata/Terrain/Gallows/Act3/3_9/Objects/FlowingMetal_StartButton")) do
+            if targetable(lever) and state_of(lever, "lever_pull") ~= 2 then safe_lever(ctx, out, lever, "Pull the flowing metal lever") end
+        end
+    end
+    for _, lever in ipairs(by_path("Metadata/Monsters/VaalForgeMaster/Objects/VaalForgeMasterSluceLever")) do
+        if targetable(lever) and state_of(lever, "lever_pulled") ~= 2 then safe_lever(ctx, out, lever, "Pull the sluice lever") end
+    end
+end
+
+function MAP.Tower(ctx, out)
+    for _, beacon in ipairs(by_path("Metadata/MiscellaneousObjects/Endgame/TowerCompletion")) do
+        if state_of(beacon, "active") ~= 1 then
+            if targetable(beacon) then
+                use(out, beacon, "Interacting with Precursor Beacon")
+            else
+                live(out, "tower_beacon", nav_of(beacon), "Moving to Precursor Beacon", 3)
+            end
+            return
+        end
+    end
+end
+
+function MAP.InitialTower(ctx, out)
+    for _, d in ipairs(by_path("Metadata/NPC/Four_Endgame/Doryani/DoryaniTowerMapSummon")) do
+        if state_of(d, "emerging") ~= 2 then
+            live(out, "doryani_emerge" .. tostring(d:get_id()), nav_of(d), "Waiting for Doryani to emerge", 3)
+        elseif has_quest(d) then
+            use(out, d, "Talking to Doryani", { talk = true })
+        end
+    end
+    for _, beacon in ipairs(by_path("Metadata/MiscellaneousObjects/Endgame/TowerCompletion")) do
+        if targetable(beacon) then use(out, beacon, "Interacting with Precursor Beacon") end
+    end
+end
+
+local GATEWAY_LIFTS = {
+    "Metadata/Terrain/Maps/UniqueReactor_01/Objects/Lifts/BossLift",
+    "Metadata/Terrain/Maps/UniqueReactor_02/Objects/BossLift",
+    "Metadata/Terrain/Maps/UniqueReactor_03/Objects/BossLift",
+}
+local GATEWAY_BEACONS = {
+    "Metadata/Terrain/Maps/UniqueReactor_01/Objects/PrecursorBeaconSouth",
+    "Metadata/Terrain/Maps/UniqueReactor_02/Objects/PrecursorBeaconEast",
+    "Metadata/Terrain/Maps/UniqueReactor_03/Objects/PrecursorBeaconNorth",
+}
+local GATEWAY_LEVER = "Metadata/Terrain/Maps/UniqueReactor_02/Objects/BossPlatformLever"
+
+local function gateway_lift()
+    for _, path in ipairs(GATEWAY_LIFTS) do
+        for _, lift in ipairs(by_path(path, { range = 600 })) do return lift end
+    end
+    return nil
+end
+
+function MAP.Gateway(ctx, out)
+    local lift = gateway_lift()
+    local lp = lift and lift:get_position()
+    if lift and state_num(lift, "levers") == 4 then
+        if lp and not reachable(lp, 6) then
+            for _, lever in ipairs(by_path(GATEWAY_LEVER, { range = 600 })) do
+                live(out, "gateway_watch" .. tostring(lever:get_id()), lever:get_position(), "Observing Gateway boss lift from lever location", 10)
+            end
+        end
+    else
+        for _, lever in ipairs(by_path(GATEWAY_LEVER, { range = 600 })) do
+            if targetable(lever) then safe_lever(ctx, out, lever, "Pull the boss platform lever") end
+        end
+    end
+    for _, summon in ipairs(by_path("Metadata/Terrain/Maps/UniqueReactor_02/Objects/SummonDoryani")) do
+        if targetable(summon) then use(out, summon, "Summoning Doryani") end
+    end
+    for _, d in ipairs(by_path("Metadata/NPC/Four_Endgame/Doryani/DoryaniEndgameSarcophagus")) do
+        if targetable(d) then use(out, d, "Talking to Doryani", { talk = true }) end
+    end
+    for _, path in ipairs(GATEWAY_BEACONS) do
+        for _, b in ipairs(by_path(path, { range = 600 })) do
+            local p = b:get_position()
+            if p and reachable(p, 6) then
+                if targetable(b) then
+                    use(out, b, "Interacting with Gateway precursor beacon")
+                elseif Move.dist(ctx.pos, p) > 10 then
+                    live(out, "gateway_beacon" .. tostring(b:get_id()), p, "Moving to Gateway precursor beacon", 3)
+                end
+            end
+        end
+    end
+    for _, el in ipairs(by_path("Metadata/Terrain/Maps/UniqueReactor_01/Objects/Lifts/LiftLower_Transition")) do
+        local okA, at = pcall(el.get_area_transition, el)
+        local known = okA and type(at) == "table" and at.lands ~= nil
+        if targetable(el) and not known then use(out, el, "Taking the entrance lift") end
+    end
+    if not is_complete() then
+        if lift and lp and reachable(lp, 6) then
+            live(out, "gateway_lift", nav_of(lift), "Moving to Gateway boss lift to progress the map", 4, { fallback = true })
+            return
+        end
+        for _, door in ipairs(by_path("Metadata/Terrain/Maps/UniqueReactor_01/Objects/DoorQuest", { range = 600 })) do
+            local okB, bl = pcall(door.get_blockage, door)
+            local closed = okB and type(bl) == "table" and bl.enabled == true
+            local dp = door:get_position()
+            if dp and not closed and not reachable(dp, 0) then
+                live(out, "gateway_door" .. tostring(door:get_id()), nav_of(door), "Checking on Gateway quest door", 6, { fallback = true })
+                return
+            end
+        end
+    end
+end
+
+function MAP.HiveFortress(ctx, out)
+    local okS, stab = pcall(core.league.breach.get_stabiliser)
+    if not okS or type(stab) ~= "table" or not stab.status or stab.status == "not_started" or stab.status == "started" then return end
+    for _, e in ipairs(by_path("Metadata/MiscellaneousObjects/AreaTransition_Animate", { range = 600 })) do
+        local okA, at = pcall(e.get_area_transition, e)
+        local label = okA and type(at) == "table" and tostring(at.label or "") or ""
+        if label:find("Stairs", 1, true) or tostring(e:get_name() or ""):find("Stairs", 1, true) then
+            local p = nav_of(e)
+            if p and reachable(p, 0) then
+                use(out, e, "Escaping the Hive Fortress", { urgent = true })
+                return
+            end
+        end
+    end
+end
+
+function MAP.ClaimableHideout(ctx, out)
+    local best, bd = nil, math.huge
+    for _, e in ipairs(ents({ kind = "monster", max_distance = 600 })) do
+        if e:is_alive() and e:is_hostile() == true and not ctx.bot.is_ignored(e:get_id()) then
+            local d = dist_of(ctx, e)
+            if d < bd then best, bd = e, d end
+        end
+    end
+    if best then fight(ctx, out, "hideout_mob", best, "Clear hideout mob", { fallback = true }) end
+end
+
+function MAP.KalguuranTomb(ctx, out)
+    for _, boss in ipairs(by_ao("Metadata/Monsters/LeagueExpeditionNew/Olroth/Olroth.ao")) do
+        if boss:is_alive() then
+            fight(ctx, out, "olroth", boss, "Fighting Olroth")
+            return
+        end
+    end
+end
+
+local JAMANRA_AOS = { "Metadata/Monsters/PerennialKingStage2/PerennialKingStage2.ao" }
+
+function MAP.CopperCitadel(ctx, out)
+    if not boss_near(ctx, JAMANRA_AOS, 100) then return end
+    local boss = boss_of(JAMANRA_AOS)
+    if not boss_alive(boss) then return end
+    local asala = nil
+    for _, a in ipairs(by_ao("Metadata/NPC/Four_Act2/MarakethMatriarch.ao")) do
+        asala = asala or a
+    end
+    if asala and targetable(asala) and anim_name(boss) == "death_idle_01" then
+        use(out, asala, "Talk to Asala", { urgent = true, talk = true })
+        return
+    end
+    local storm = #by_ao("Metadata/Effects/Spells/monsters_effects/Act2_FOUR/PerennialKing/ao/sand_storm_arena.ao") > 0
+    if storm and asala then
+        live(out, "asala_cover", asala:get_position(), "Moving to Asala", 4, { urgent = true })
+        return
+    end
+    local bp = boss:get_position()
+    if bp and reachable(bp, 3) then fight(ctx, out, "jamanra", boss, "Fighting Jamanra", { urgent = true }) end
+end
+
+local BENEDICTUS_AOS = {
+    "Metadata/Monsters/TwilightOrder/TwilightOrderExcavationOverlord/TwilightOrderExcavationOverlord.ao",
+    "Metadata/Monsters/TwilightOrder/TwilightOrderExcavationOverlord/TwilightOrderOverlordMAP.ao",
+}
+local BENEDICTUS_OBJ = "Metadata/Monsters/TwilightOrder/TwilightOrderExcavationOverlord/Objects/"
+
+function MAP.Digsite(ctx, out)
+    if not boss_near(ctx, BENEDICTUS_AOS, 100) then return end
+    local boss = boss_of(BENEDICTUS_AOS)
+    if not boss_alive(boss) then return end
+    local bp = boss:get_position()
+    local name, at = anim_of(boss)
+    if name == "pillar_destruction_01" then
+        local mid = first_pos(BENEDICTUS_OBJ .. "ArenaMiddle")
+        if mid then live(out, "bene_middle", walkable_near(mid.x, mid.y, 15) or mid, "Moving to the arena middle", 4, { urgent = true }) end
+        return
+    end
+    if name == "wall_escape_01" and at and bp then
+        if at <= 5.687 then
+            live(out, "bene_follow", walkable_near(bp.x, bp.y, 15) or bp, "Following Benedictus", 3, { urgent = true })
+            return
+        end
+        if at <= 12.106 then
+            local m1 = first_pos(BENEDICTUS_OBJ .. "MazeSpawnMarkerStart1")
+            local m2 = first_pos(BENEDICTUS_OBJ .. "MazeSpawnMarkerStart2")
+            local mid = first_pos(BENEDICTUS_OBJ .. "ArenaMiddle")
+            if m1 and Move.dist(m1, bp) < 10 then
+                if m2 then live(out, "bene_escape", lerp(m1, m2, 1.1), "Escaping the maze", 3, { urgent = true }) end
+                return
+            end
+            if m2 and Move.dist(m2, bp) < 10 then
+                if m1 then live(out, "bene_escape", lerp(m2, m1, 1.1), "Escaping the maze", 3, { urgent = true }) end
+                return
+            end
+            if mid and Move.dist(mid, bp) < 10 then
+                local other = m1 or m2
+                if other then
+                    live(out, "bene_escape", lerp(mid, other, 1.1), "Escaping the maze", 3, { urgent = true })
+                    return
+                end
+            end
+        end
+    end
+    if bp and reachable(bp, 3) then fight(ctx, out, "benedictus", boss, "Fighting Benedictus", { urgent = true }) end
+end
+
+local TAVAKAI_AOS = {
+    "Metadata/Monsters/KaruiChieftain/KaruiChieftainT3.ao",
+    "Metadata/Monsters/KaruiChieftain/KaruiChieftainT2.ao",
+    "Metadata/Monsters/KaruiChieftain/KaruiChieftainT1.ao",
+}
+
+function MAP.TheJadeIsles(ctx, out)
+    if not boss_near(ctx, TAVAKAI_AOS, 100) then return end
+    local boss = boss_of(TAVAKAI_AOS)
+    if not boss_alive(boss) then return end
+    local bp = boss:get_position()
+    if bp and not reachable(bp, 0) then
+        for _, door in ipairs(by_path("Metadata/Monsters/KaruiChieftain/objects/KaruiCaptainBossDoorSmash")) do
+            local dp = door:get_position()
+            for _, ff in ipairs(by_path("Metadata/MiscellaneousObjects/BossForceFieldDoor")) do
+                local fp = ff:get_position()
+                if dp and fp and field_closed(ff) == true and Move.dist(fp, dp) < 10 then
+                    live(out, "tavakai_door", walkable_near(fp.x, fp.y, 15) or fp, "Moving to the boss door", 4, { urgent = true })
+                    return
+                end
+            end
+        end
+    end
+    for _, forest in ipairs(by_path("Metadata/Monsters/KaruiChieftain/objects/KaruiCaptainBossGodPlantGround")) do
+        local fp = forest:get_position()
+        if fp then
+            live(out, "tavakai_forest", walkable_near(fp.x, fp.y, 15) or fp, "Moving into the god plant", 3, { urgent = true })
+            return
+        end
+    end
+    if bp and reachable(bp, 3) then fight(ctx, out, "tavakai", boss, "Fighting Tavakai", { urgent = true }) end
+end
+
+local AZMADI_AOS = { "Metadata/Monsters/FaridunOlroth/FaridunBlackPrince.ao" }
+
+function MAP.SacredReservoir(ctx, out)
+    if not boss_near(ctx, AZMADI_AOS, 100) then return end
+    local boss = boss_of(AZMADI_AOS)
+    if not boss_alive(boss) then return end
+    if anim_name(boss) == "clone_strike_ultimate_01" then
+        local d = core.nav.get_danger(ctx.pos)
+        local f = facing(boss)
+        if d and d.high and f then
+            local p = ctx.pos
+            local rx, ry = -f.y, f.x
+            local a = hit_point(p, { x = math.floor(p.x - rx * 100 + 0.5), y = math.floor(p.y - ry * 100 + 0.5) })
+            local b = hit_point(p, { x = math.floor(p.x + rx * 100 + 0.5), y = math.floor(p.y + ry * 100 + 0.5) })
+            local best = Move.dist(p, a) > Move.dist(p, b) and a or b
+            local len = Move.dist(p, best)
+            if len > 0 then
+                live(out, "azmadi_roll", { x = p.x + (best.x - p.x) / len * 10, y = p.y + (best.y - p.y) / len * 10 }, "Rolling out of the clone strike", 1, { urgent = true, roll = true })
+                return
+            end
+        end
+    end
+    local bp = boss:get_position()
+    if bp and reachable(bp, 3) then fight(ctx, out, "azmadi", boss, "Fighting Azmadi", { urgent = true }) end
+end
+
+local function circle_edge(ctx, d)
+    local cx, cy = math.floor(d.x / 23), math.floor(d.y / 23)
+    local radius = (d.radius or 0) / 23
+    local function dest(tx, ty)
+        local okT, tile = pcall(ctx.area.get_tile, ctx.area, tx * 23 + 11, ty * 23 + 11)
+        if okT and type(tile) == "table" and tile.cell and reachable(tile.cell, 0) then return tile.cell end
+        return nil
+    end
+    local dx, dy = 0, math.floor(radius + 0.5)
+    while dx <= dy do
+        local cell = dest(cx + dx, cy + dy) or dest(cx + dx, cy - dy) or dest(cx - dx, cy + dy) or dest(cx - dx, cy - dy)
+            or dest(cx + dy, cy + dx) or dest(cx + dy, cy - dx) or dest(cx - dy, cy + dx) or dest(cx - dy, cy - dx)
+        if cell then return cell end
+        dx = dx + 1
+        local r2 = radius * radius - dx * dx
+        if r2 < 0 then break end
+        dy = math.floor(math.sqrt(r2) + 0.5)
+    end
+    return nil
+end
+
+local function tile_explored(ex, cell)
+    if not ex or not cell then return false end
+    local ok, v = pcall(ex.get_value, cell.x, cell.y)
+    return ok and type(v) == "number" and v >= 0.9
+end
+
+function MAP.TwistedDomain(ctx, out)
+    local okD, d = pcall(core.league.breach.get_domain)
+    if not okD or type(d) ~= "table" then return end
+    if d.state == 0 then
+        for _, b in ipairs(by_path("Metadata/MiscellaneousObjects/Breach/EndGameBreach", { range = 1000 })) do
+            live(out, "domain_start", nav_of(b), "Starting breach", 4, { urgent = true })
+            return
+        end
+        return
+    end
+    if d.state == 1 then
+        local mob = nearest_threat(ctx, 400, function(r) return reachable(r, 0) end)
+        if mob then
+            live(out, "domain_mob", { x = mob.x, y = mob.y }, "Fighting mob", math.max(6, ctx.pilot.reach() * 0.6), { urgent = true })
+            return
+        end
+        local cell = circle_edge(ctx, d)
+        if cell then
+            live(out, "domain_edge", cell, "Moving to circle edge", 6, { urgent = true })
+            return
+        end
+        hold(ctx, out, "domain_idle", "No circle edge found", { urgent = true })
+        return
+    end
+    if flag("DefeatedBoss") then return end
+    for _, x in ipairs(by_ao("Metadata/Monsters/Breach/BreachOverseerBoss/ItThatReturned.ao", { range = 600 })) do
+        local xp = x:get_position()
+        if anim_name(x) == "barrage_flick_01" then
+            local f = facing(x)
+            if xp and f then
+                local bx, by = xp.x - f.x * 20, xp.y - f.y * 20
+                local c = core.nav.find_walkable_cell(bx, by, 30)
+                live(out, "xesht_behind", c or { x = bx, y = by }, "Xesht barrage, moving behind him", 3, { urgent = true })
+                return
+            end
+        end
+        fight(ctx, out, "xesht", x, "Fighting Xesht", { urgent = true })
+        return
+    end
+    local okT, tiles = pcall(ctx.area.get_tiles, ctx.area, { match = "Breach_Boss_01" })
+    if okT and type(tiles) == "table" then
+        local okE, ex = pcall(ctx.area.get_exploration, ctx.area)
+        ex = okE and type(ex) == "table" and ex or nil
+        local best, bd = nil, math.huge
+        for _, t in ipairs(tiles) do
+            if t.cell and not tile_explored(ex, t.cell) then
+                local dd = Move.dist(ctx.pos, t.cell)
+                if dd < bd and reachable(t.cell, 0) then best, bd = t.cell, dd end
+            end
+        end
+        if best then live(out, "domain_arena", best, "Moving to boss arena", 10, { fallback = true }) end
+    end
+end
+
+local function logbook_chunks(ctx)
+    local okT, tiles = pcall(ctx.area.get_tiles, ctx.area)
+    if not okT or type(tiles) ~= "table" then return nil end
+    local grid, list = {}, {}
+    for _, t in ipairs(tiles) do
+        if t.walkable and t.cell then
+            grid[t.tx] = grid[t.tx] or {}
+            grid[t.tx][t.ty] = t
+            list[#list + 1] = t
+        end
+    end
+    local by_tile, main = {}, nil
+    for _, t in ipairs(list) do
+        if by_tile[t] == nil then
+            local chunk = { t }
+            by_tile[t] = chunk
+            local stack = { t }
+            while #stack > 0 do
+                local cur = table.remove(stack)
+                for ddx = -1, 1 do
+                    for ddy = -1, 1 do
+                        local col = grid[cur.tx + ddx]
+                        local nb = (ddx ~= 0 or ddy ~= 0) and col and col[cur.ty + ddy]
+                        if nb and by_tile[nb] == nil then
+                            by_tile[nb] = chunk
+                            chunk[#chunk + 1] = nb
+                            stack[#stack + 1] = nb
+                        end
+                    end
+                end
+            end
+            if main == nil or #chunk > #main then main = chunk end
+        end
+    end
+    return { by_tile = by_tile, grid = grid, main = main or {} }
+end
+
+function MAP.ExpeditionLogBook(ctx, out)
+    if logbook.done then return end
+    logbook.start = logbook.start or { x = ctx.pos.x, y = ctx.pos.y }
+    if not logbook.chunks then
+        logbook.chunks = logbook_chunks(ctx)
+        if not logbook.chunks then return end
+    end
+    local c = logbook.chunks
+    local col = c.grid[math.floor(logbook.start.x / 23)]
+    local start_tile = col and col[math.floor(logbook.start.y / 23)]
+    local chunk = start_tile and c.by_tile[start_tile]
+    if not chunk or chunk == c.main then
+        logbook.done = true
+        return
+    end
+    local okE, ex = pcall(ctx.area.get_exploration, ctx.area)
+    ex = okE and type(ex) == "table" and ex or nil
+    local cands = {}
+    for _, t in ipairs(chunk) do
+        if not tile_explored(ex, t.cell) then cands[#cands + 1] = { t = t, d = Move.dist(ctx.pos, t.cell) } end
+    end
+    table.sort(cands, function(a, b) return a.d < b.d end)
+    for _, cand in ipairs(cands) do
+        if reachable(cand.t.cell, 0) then
+            live(out, "logbook_island", cand.t.cell, "Exploring logbook sub-island", 23, { mult = 0.6 })
+            return
+        end
+    end
+end
+
+local function expedition_quest_mobs(ctx, out)
+    local best, bd = nil, math.huge
+    for _, m in ipairs(ents({ kind = "monster", max_distance = 600 })) do
+        local r = m:get_rarity()
+        if (r == "rare" or r == "unique") and m:is_alive() and m:is_hostile() == true and not ctx.bot.is_ignored(m:get_id()) then
+            local okP, par = pcall(m.get_parent, m)
+            local p = m:get_position()
+            if not (okP and par) and p and reachable(p, 3) then
+                local d = Move.dist(ctx.pos, p)
+                if d < bd then best, bd = m, d end
+            end
+        end
+    end
+    if best then fight(ctx, out, "exp_quest_mob", best, (best:get_rarity() == "unique" and "Killing Unique Quest Mob" or "Killing Rare Quest Mob")) end
+end
+
+local function expedition_boss(ctx, out, ao, label)
+    for _, boss in ipairs(by_ao(ao, { range = 600 })) do
+        local p = boss:get_position()
+        if boss:is_alive() and p and reachable(p, 32) then
+            live(out, "exp_boss", p, label, 32)
+            return true
+        end
+    end
+    return false
+end
+
+local function expedition_talk(out, path, label)
+    for _, npc in ipairs(by_path(path, { range = 600 })) do
+        local p = npc:get_position()
+        if has_quest(npc) and p and reachable(p, 3) then
+            use(out, npc, label, { talk = true })
+            return true
+        end
+    end
+    return false
+end
+
+local function expedition_use(out, path, label, check_reach)
+    for _, e in ipairs(by_path(path, { range = 600 })) do
+        local p = e:get_position()
+        if targetable(e) and p and (not check_reach or reachable(p, 3)) then
+            use(out, e, label)
+            return true
+        end
+    end
+    return false
+end
+
+local function expedition_rune_door(out)
+    for _, door in ipairs(by_path("Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Olroth_Boss/Objects/RuneDoor_Wall", { range = 600 })) do
+        local p = door:get_position()
+        if state_num(door, "open") == 0 and p and reachable(p, 10) then
+            live(out, "exp_rune_door" .. tostring(door:get_id()), nav_of(door), "Exploding rune door", 3)
+            return true
+        end
+    end
+    return false
+end
+
+local function expedition_guide(out, npc, key, talk_label, walk_label)
+    local p = npc:get_position()
+    if not p or not reachable(p, 3) then return false end
+    if has_quest(npc) then
+        use(out, npc, talk_label, { talk = true })
+        return true
+    end
+    if not targetable(npc) and state_of(npc, "hide") ~= 1 then
+        live(out, key, nav_of(npc), walk_label, 3)
+        return true
+    end
+    return false
+end
+
+local function abyss_jump(ctx, out)
+    local name = anim_name(ctx.me)
+    if name and tostring(name):match("^abyss_jump") then
+        hold(ctx, out, "exp_jump", "Waiting for the jump to land", { urgent = true })
+        return true
+    end
+    return false
+end
+
+local EXP_SUBAREA = "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Medved_Boss/Objects/SubAreaTransition"
+
+function MAP.ExpeditionMedved(ctx, out)
+    if abyss_jump(ctx, out) then return end
+    expedition_quest_mobs(ctx, out)
+    if expedition_boss(ctx, out, "Metadata/Monsters/LeagueExpeditionNew/Medved/MedvedBoss.ao", "Killing Medved Boss") then return end
+    for _, path in ipairs({ "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Medved_Boss/Objects/MedvedTitle", "Metadata/Monsters/LeagueExpeditionNew/Medved/IntroPool" }) do
+        for _, hint in ipairs(by_path(path, { range = 600 })) do
+            local okC, closest = pcall(hint.get_closest_distance, hint)
+            local p = hint:get_position()
+            if okC and type(closest) == "number" and closest > 50 and p and reachable(p, 32) then
+                live(out, "medved_hint" .. tostring(hint:get_id()), nav_of(hint), "Approaching Medved Hint", 32)
+                return
+            end
+        end
+    end
+    if expedition_use(out, EXP_SUBAREA, "Descending!", false) then return end
+    if expedition_use(out, "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Medved_Boss/Objects/ExpeditionDetonator_BossEntrance", "Detonating the entrance detonator", true) then return end
+    if expedition_talk(out, "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Medved_Boss/Objects/GwennenSummonMedvedArena", "Talking with Gwennen about Medved") then return end
+    for _, g in ipairs(by_ao("Metadata/Monsters/NPC/Gwennen.ao", { range = 600 })) do
+        if expedition_guide(out, g, "medved_gwennen", "Talking to Gwennen", "Approaching Gwennen") then return end
+    end
+    for _, tr in ipairs(by_path(EXP_SUBAREA, { range = 600 })) do
+        local p = tr:get_position()
+        if p and reachable(p, 32) then
+            live(out, "medved_transition", nav_of(tr), "Moving to the area transition", 3)
+            return
+        end
+    end
+end
+
+function MAP.ExpeditionVorana(ctx, out)
+    if abyss_jump(ctx, out) then return end
+    expedition_quest_mobs(ctx, out)
+    if expedition_boss(ctx, out, "Metadata/Monsters/LeagueExpeditionNew/Vorana/Vorana.ao", "Killing Vorana Boss") then return end
+    if expedition_use(out, EXP_SUBAREA, "Descending!", false) then return end
+    if expedition_use(out, "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Vorana_Boss/Objects/ExpeditionDetonator_BossEntrance", "Detonating the entrance detonator", true) then return end
+    if expedition_talk(out, "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Vorana_Boss/Objects/TujenSummonVoranaArena", "Talking with Tujen about Vorana") then return end
+    for _, t in ipairs(by_path("Metadata/NPC/League/Expedition/TujenVoranaIsland", { range = 600 })) do
+        if expedition_guide(out, t, "vorana_tujen", "Talking to Tujen", "Approaching Tujen") then return end
+    end
+    for _, tr in ipairs(by_path(EXP_SUBAREA, { range = 600 })) do
+        local p = tr:get_position()
+        if p then
+            local c = core.nav.find_walkable_cell(p.x, p.y, 35)
+            live(out, "vorana_transition" .. tostring(tr:get_id()), c or p, "Moving to the area transition", 35)
+        end
+    end
+end
+
+function MAP.ExpeditionOlroth(ctx, out)
+    expedition_quest_mobs(ctx, out)
+    if expedition_boss(ctx, out, "Metadata/Monsters/LeagueExpeditionNew/Olroth/Olroth.ao", "Killing Olroth Boss") then return end
+    if expedition_talk(out, "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Olroth_Boss/Objects/DannigSummonOlrothArena", "Talking to (Summoned) Dannig") then return end
+    if expedition_use(out, "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Olroth_Boss/Objects/ExpeditionDetonator_BossEntrance", "Detonating the entrance detonator", true) then return end
+    if expedition_talk(out, "Metadata/NPC/League/Expedition/DannigOlrothIsland", "Talking to Dannig") then return end
+    expedition_rune_door(out)
+end
+
+function MAP.ExpeditionUhtred(ctx, out)
+    expedition_quest_mobs(ctx, out)
+    if expedition_boss(ctx, out, "Metadata/Monsters/LeagueExpeditionNew/Uhtred/Uhtred.ao", "Killing Uhtred Boss") then return end
+    if expedition_talk(out, "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Uhtred_Boss/Objects/RogSummonUhtredArena_", "Talking to (Summoned) Rog") then return end
+    if expedition_use(out, "Metadata/Terrain/Gallows/Leagues/Expedition/SubArea_Uhtred_Boss/Objects/ExpeditionDetonator_BossEntrance", "Detonating the entrance detonator", true) then return end
+    if expedition_talk(out, "Metadata/NPC/League/Expedition/RogUhtredIsland", "Talking to Rog") then return end
+    expedition_rune_door(out)
+end
+
+function MAP.Kingsmarch(ctx, out)
+    if not EF then return end
+    local order = EF.quest_state()
+    if st.quest_order ~= order then
+        st.quest_order = order
+        st.used, st.sends = {}, {}
+    end
+    EF.kingsmarch(ctx, out, {
+        by_path = by_path, by_ao = by_ao, ents = ents, use = use, live = live, hold = hold, fight = fight,
+        has_quest = has_quest, reachable = reachable, nav_of = nav_of, targetable = targetable, state_num = state_num, dist = dist_of,
+    })
+end
+
+local function loot_pending(ctx)
+    for _, t in ipairs(ctx.tasks.proposals or {}) do
+        if t.module and t.module.id == "loot" then return true end
+    end
+    return false
+end
+
+local function sim_patrol_point(ctx, center)
+    if not sim.patrol or Move.dist(sim.patrol.center, center) > 20 then
+        sim.patrol = { center = { x = center.x, y = center.y }, next = nil }
+    end
+    local pt = sim.patrol
+    if pt.next and Move.dist(ctx.pos, pt.next) >= 10 and reachable(pt.next, 0) then return pt.next end
+    pt.next = nil
+    for _ = 1, 24 do
+        local a = math.random() * math.pi * 2
+        local r = math.random(0, math.floor(SIM_PATROL_RADIUS / 10)) * 10
+        local p = { x = math.floor(center.x + r * math.cos(a)), y = math.floor(center.y + r * math.sin(a)) }
+        if reachable(p, 0) and Move.dist(ctx.pos, p) >= 10 then
+            pt.next = p
+            break
+        end
+    end
+    pt.next = pt.next or { x = center.x, y = center.y }
+    return pt.next
+end
+
+function MAP.Simulacrum(ctx, out)
+    local mob = nearest_threat(ctx, 400)
+    if mob then live(out, "sim_mob", { x = mob.x, y = mob.y }, "Killing monster", math.max(6, ctx.pilot.reach() * 0.6)) end
+    local okS, s = pcall(core.league.simulacrum.get_state)
+    if not okS or type(s) ~= "table" or not s.possible then return end
+    local mc = ctx.mcfg(M.id)
+    for _, choice in ipairs({ mc.sim_first or "None", mc.sim_second or "None" }) do
+        local path = SIM_SHARDS[choice]
+        if path then
+            for _, shard in ipairs(by_path(path, { range = 600 })) do
+                local p = nav_of(shard)
+                if targetable(shard) and p and reachable(p, 0) and state_num(shard, "detonate") == 0 then
+                    use(out, shard, "Activating " .. choice)
+                    return
+                end
+            end
+        end
+    end
+    if s.finishable and s.finalizer and targetable(s.finalizer) then
+        use(out, s.finalizer, "Interacting with the final mirror")
+        return
+    end
+    if s.finished then
+        if loot_pending(ctx) then return end
+        local portal, pd = nil, math.huge
+        for _, e in ipairs(by_path("Metadata/MiscellaneousObjects/MultiplexPortal", { range = 1000 })) do
+            local d = dist_of(ctx, e)
+            if d < pd then portal, pd = e, d end
+        end
+        if portal and pd >= SIM_PORTAL_RANGE then
+            live(out, "sim_portal_walk", nav_of(portal), "Moving to the portal", SIM_PORTAL_RANGE - 5)
+        elseif portal and targetable(portal) then
+            use(out, portal, "Final wave finished, exiting map")
+        end
+        return
+    end
+    if s.phase == "starting" then
+        hold(ctx, out, "sim_wait", "Waiting for wave to start")
+        return
+    end
+    if s.phase == "active" then
+        local center = nil
+        if s.initiator then center = nav_of(s.initiator) end
+        center = center or s.initiator_pos
+        if center then live(out, "sim_patrol", sim_patrol_point(ctx, center), "Searching the arena for monsters", 6) end
+        return
+    end
+    local init = s.initiator
+    local ip = init and nav_of(init)
+    if init and targetable(init) and ip and reachable(ip, 0) then
+        use(out, init, "Starting the next wave")
+        return
+    end
+    local loc = s.initiator_pos or ip
+    if loc then
+        if not reachable(loc, 0) then loc = core.nav.find_walkable_cell(loc.x, loc.y, 2300, { reachable = true }) or loc end
+        live(out, "sim_initiator", loc, "Moving to the initiator", 6)
+    end
+end
+
+local SEER = "Metadata/NPC/Four_Endgame/WanderingUniques"
+local SEER_PRICE_WAIT_MS = 15000
+
+local function seer_best(items)
+    local best, value, missing = nil, -1, 0
+    local names = {}
+    for _, row in ipairs(items) do
+        local ok, p = pcall(core.economy.get_price, row)
+        local ex = ok and type(p) == "table" and tonumber(p.exalted or p.chaos) or nil
+        if not ex then missing = missing + 1 end
+        names[#names + 1] = tostring(row.unique_name or row.name) .. " " .. (ex and string.format("%.1f ex", ex) or "no price")
+        if (ex or 0) > value then best, value = row, ex or 0 end
+    end
+    return best, value, missing, table.concat(names, ", ")
+end
+
+local function seer_owned(name)
+    local n = 0
+    for _, row in ipairs(core.inventory.get_items("main") or {}) do
+        if tostring(row.unique_name or row.name) == name then n = n + 1 end
+    end
+    return n
+end
+
+function MAP.NamelessSeer(ctx, out)
+    if seer.done then return end
+    if seer.name and seer_owned(seer.name) > seer.before then
+        ctx.event("took " .. seer.name .. " from the Nameless Seer")
+        seer.done = true
+        ctx.act.close_panels(ctx.now)
+        return
+    end
+    if core.game_ui.is_open("purchase") == true and core.vendor.get_mode() == "buy" then
+        local items = core.inventory.get_items("vendor") or {}
+        hold(ctx, out, "seer_gift", "Choosing the gift of the Nameless Seer", { urgent = true })
+        if #items == 0 then return end
+        seer.opened = seer.opened or ctx.now
+        local best, value, missing, text = seer_best(items)
+        if missing > 0 and ctx.now - seer.opened < SEER_PRICE_WAIT_MS then return end
+        if missing == #items then
+            ctx.log_once("seer prices", "Bot: no prices for the gifts of the Nameless Seer, waiting (" .. text .. ")")
+            return
+        end
+        if ctx.act.every("seer_take", 2000, ctx.now) then
+            seer.tries = seer.tries + 1
+            if seer.tries > 5 then
+                ctx.event("the Nameless Seer's gift could not be taken, is the inventory full?")
+                seer.done = true
+                return
+            end
+            seer.name = tostring(best.unique_name or best.name)
+            seer.before = seer_owned(seer.name)
+            core.log("Bot: Nameless Seer offers " .. text)
+            local r, why = core.vendor.buy(best)
+            core.log(string.format("Bot: taking %s (%.1f ex): %s", seer.name, value, r and "sent" or tostring(why)))
+        end
+        return
+    end
+    local d = core.npc.get_dialog()
+    if d and tostring(d.name) == "Nameless Seer" and #(d.choices or {}) > 0 then
+        local gift, speech = false, false
+        for _, x in ipairs(d.choices) do
+            if x.kind == "ChooseOneUnique" and x.enabled ~= false then gift = true end
+            if x.menu == "speech" or tostring(x.text) == "Continue" then speech = true end
+        end
+        if not gift and not speech then
+            core.log("Bot: the Nameless Seer has no gift left")
+            seer.done = true
+            ctx.act.close_panels(ctx.now)
+            return
+        end
+    end
+    local npc = by_path(SEER, { range = 600 })[1]
+    if npc and not d and (st.sends[npc:get_id()] or 0) >= 2 then
+        for _, line in ipairs(core.npc.get_talks(npc) or {}) do
+            if line.category == "ChooseOneUnique" and line.enabled == false then
+                ctx.event("the Nameless Seer's gift is already taken")
+                seer.done = true
+                return
+            end
+        end
+    end
+    if npc and targetable(npc) then use(out, npc, "Taking the gift of the Nameless Seer", { talk = true, choice = "Take Gift", urgent = true }) end
+end
 
 function M.hold_still(ctx)
     local okB, has = pcall(ctx.me.has_buff, ctx.me, "voodoo_king_punishment_moving")
@@ -171,60 +1289,55 @@ function M.hold_still(ctx)
 end
 
 local function map_scripts(ctx, out)
-    if tostring(ctx.area:get_id() or ""):find("RitualLeagueBoss", 1, true) and math.floor(ctx.pos.x / 23) >= 22 then
-        local portal = first("Metadata/MiscellaneousObjects/PortalToggleableReverseVoodooKing", { range = 400 })
-        local pp = portal and portal:get_position()
-        if pp and reachable(pp, 3) then
-            out[#out + 1] = { id = portal:get_id(), x = pp.x, y = pp.y, kind = "interact", label = "Take the maze portal", urgent = true }
-        else
-            live(out, "crux_portal", { x = 908, y = 540 }, "Walk to the maze portal", 8, { urgent = true })
+    quest_marks = nil
+    local logic = AREAS[tostring(ctx.area:get_id() or "")]
+    if logic and MAP[logic] then
+        local okL, errL = pcall(MAP[logic], ctx, out)
+        if not okL then ctx.log_once("map logic " .. logic, "Bot: " .. logic .. " map logic error: " .. tostring(errL)) end
+    end
+
+    for _, lv in ipairs(core.object_manager.get_entities({ path_contains = "Maps/Augury/Objects/DoorLever" }) or {}) do
+        local okT, targ = pcall(lv.is_targetable, lv)
+        local lp = lv:get_position()
+        if okT and targ == true and lp then
+            local mob = nil
+            for _, r in ipairs(core.combat.get_threats({ range = 200, limit = 30 }) or {}) do
+                if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) then
+                    local dx, dy = r.x - lp.x, r.y - lp.y
+                    if dx * dx + dy * dy < 150 * 150 and (not mob or r.distance < mob.distance) then mob = r end
+                end
+            end
+            if mob then
+                live(out, "lever_mob", { x = mob.x, y = mob.y }, "Clearing mobs around the lever", math.max(4, ctx.pilot.reach() * 0.6), { urgent = true })
+            else
+                out[#out + 1] = { id = lv:get_id(), x = lp.x, y = lp.y, kind = "interact", label = "Pull the arena lever", urgent = true }
+            end
+            break
         end
     end
-    local doryani = first("Doryani/TrueDoryani", { kind = "monster", alive = true, range = 100 })
-    if doryani and state_num(doryani, "first_aggro") == 0 then
-        live(out, "doryani_start", doryani:get_position(), "Walk to Doryani to start the fight", 8, { urgent = true })
-    end
 
-    local fog = animated("Baron/fog_border")
-    local fog_anim = fog and anim_name(fog)
-    if fog_anim == "fadein" or fog_anim == "idle" then live(out, "fog_center", fog:get_position(), "Move to the fog center", 6, { urgent = true }) end
-
-    local clone = animated("Characters/Str/StrFour")
-    if clone and anim_name(clone) == "idle_unarmed_01" then
-        live(out, "strfour", clone:get_position(), "Walk to the clone", 4, { urgent = true })
+    local seal_open = false
+    for i = 1, 3 do
+        for _, sl in ipairs(core.object_manager.get_entities({ path_contains = "Gallows/Act2/2_2/Objects/BossChainAnchor_" .. i, max_distance = 200 }) or {}) do
+            local okT, targ = pcall(sl.is_targetable, sl)
+            local okY, types = pcall(sl.get_types, sl)
+            local inter = false
+            for _, t in ipairs(okY and type(types) == "table" and types or {}) do
+                if t == "interactable" then inter = true end
+            end
+            local sp = sl:get_position()
+            if okT and targ == true and inter and sp and not seal_open then
+                out[#out + 1] = { id = sl:get_id(), x = sp.x, y = sp.y, kind = "interact", label = "Activate the Runic Seal", urgent = true }
+                seal_open = true
+            end
+        end
     end
 
     local balbala = first("Balbala", { kind = "monster", alive = true })
-    if balbala then
+    if balbala and not seal_open then
         local okH, h = pcall(balbala.get_health_percent, balbala)
         if okH and type(h) == "number" and h < 100 then
             live(out, "balbala", balbala:get_position(), "Fight Balbala", math.max(6, ctx.pilot.reach() * 0.6), { urgent = true })
-        end
-    end
-
-    local siren = first("SirenMonster/SirenBossMap", { kind = "monster", alive = true })
-    if siren then live(out, "syvora", siren:get_position(), "Fight Syvora", 40) end
-
-    local viper = first("ViperNapuatzi", { kind = "monster", alive = true, range = 100 })
-    if viper and viper:is_targetable() ~= true then
-        local p = viper:get_position()
-        local okF, f = pcall(viper.get_facing, viper)
-        if p and okF and type(f) == "table" then
-            live(out, "viper_start", walkable_near(p.x + f.x * 50, p.y + f.y * 50, 20), "Walk in front of Viper Napuatzi", 6, { urgent = true })
-        end
-    end
-
-    local shark = first("GreatWhiteOne", { kind = "monster", alive = true })
-    if shark and shark:has_buff("hidden_monster") == true then
-        local mid = first("SharkBossArenaMiddle", { range = 300 })
-        local p = mid and mid:get_position()
-        local okF, f = false, nil
-        if mid then okF, f = pcall(mid.get_facing, mid) end
-        if p and okF and type(f) == "table" then
-            local to = { x = p.x + f.x * 200, y = p.y + f.y * 200 }
-            local okR, r = pcall(core.nav.raycast, { x = p.x, y = p.y }, to, { layer = "walk" })
-            local hit = okR and type(r) == "table" and (r.last_free or r.hit) or to
-            live(out, "shark_start", walkable_near(hit.x, hit.y, 20), "Walk to the shark trigger", 6, { urgent = true })
         end
     end
 
@@ -243,44 +1356,6 @@ local function map_scripts(ctx, out)
         end
     end
 
-    local okS, stab = pcall(core.league.breach.get_stabiliser)
-    if okS and type(stab) == "table" and stab.status and stab.status ~= "not_started" and stab.status ~= "started" then
-        for _, e in ipairs(core.object_manager.get_entities({ path_contains = "AreaTransition_Animate", max_distance = 300 }) or {}) do
-            local okA, at = pcall(e.get_area_transition, e)
-            local label = okA and type(at) == "table" and tostring(at.label or "") or ""
-            if label:find("Stairs", 1, true) or tostring(e:get_name() or ""):find("Stairs", 1, true) then
-                local p = e:get_position()
-                if p then out[#out + 1] = { id = e:get_id(), x = p.x, y = p.y, kind = "interact", label = "Escape the Hive Fortress", urgent = true } end
-                break
-            end
-        end
-    end
-
-    for _, path in ipairs({ "UniqueReactor_01/Objects/PrecursorBeaconSouth", "UniqueReactor_02/Objects/PrecursorBeaconEast", "UniqueReactor_03/Objects/PrecursorBeaconNorth" }) do
-        local b = first(path, { range = 300 })
-        local p = b and b:get_position()
-        if p and reachable(p, 6) then
-            if b:is_targetable() == true then
-                out[#out + 1] = { id = b:get_id(), x = p.x, y = p.y, kind = "interact", label = "Use the precursor beacon" }
-            elseif Move.dist(ctx.pos, p) > 10 then
-                out[#out + 1] = { id = "beacon" .. b:get_id(), x = p.x, y = p.y, kind = "walk", label = "Walk to the precursor beacon", near = 10 }
-            end
-        end
-    end
-    local lift = nil
-    for _, path in ipairs({ "UniqueReactor_01/Objects/Lifts/BossLift", "UniqueReactor_02/Objects/BossLift", "UniqueReactor_03/Objects/BossLift" }) do
-        lift = lift or first(path, { range = 400 })
-    end
-    if lift then
-        local lp = lift:get_position()
-        if lp and not map_complete() and reachable(lp, 6) then
-            live(out, "gateway_lift", walkable_near(lp.x, lp.y, 15) or lp, "Ride the Gateway boss lift", 4, { fallback = true })
-        elseif lp and state_num(lift, "levers") == 4 and not reachable(lp, 6) then
-            local lever = first("UniqueReactor_02/Objects/BossPlatformLever", { range = 400 })
-            if lever then live(out, "gateway_watch", lever:get_position(), "Watch the boss lift from the lever", 10, { fallback = true }) end
-        end
-    end
-
     local proxy = first("TitanBoss/Objects/BossLootProxy", { range = 400 })
     if proxy then
         local pp = proxy:get_position()
@@ -295,6 +1370,8 @@ local function map_scripts(ctx, out)
         if forge.wait_until and ctx.now < forge.wait_until and pp then
             live(out, "forge_loot", walkable_near(pp.x, pp.y, 15) or pp, "Wait for the Titan loot", 10, { urgent = true })
         end
+        local okTB, tbar = pcall(core.game_ui.get_boss_bar)
+        if okTB and type(tbar) == "table" and tbar.visible == true and #(tbar.bars or {}) > 0 then forge.triggered = true end
         local mid = first("TitanBoss/MiddleTarget", { range = 400 })
         local mp = mid and mid:get_position()
         if not forge.triggered and pp and mp then
@@ -360,7 +1437,7 @@ local function scan(ctx)
                 end
                 for _, rule in ipairs(WALK) do
                     if path:find(rule.path, 1, true) and walk_ok(rule, e) then
-                        out[#out + 1] = { id = id, x = p.x, y = p.y, kind = "walk", label = "Trigger " .. tostring(e:get_name() or rule.path) }
+                        out[#out + 1] = { id = id, x = p.x, y = p.y, kind = "walk", label = "Trigger " .. tostring(e:get_name() or rule.path), near = 10, hold = true }
                         break
                     end
                 end
@@ -404,6 +1481,16 @@ function M.propose(ctx, out)
     if ctx.now - st.at >= 150 and st.list_has_ballista ~= nil then
         st.at = -math.huge
     end
+    if st.talk and ctx.now - st.talk.at < 60000 then
+        local okD, d = pcall(core.npc.get_dialog)
+        if okD and type(d) == "table" then
+            out[#out + 1] = {
+                key = "special:dialog", kind = "dialog", label = "Finishing the conversation",
+                cell = { x = ctx.pos.x, y = ctx.pos.y }, data = { id = "dialog", kind = "dialog", choice = st.talk.choice },
+                score = 50000, interrupt = true, repeatable = true,
+            }
+        end
+    end
     for _, t in ipairs(st.list) do
         if t.ballista then
             st.ballista_ids = st.ballista_ids or {}
@@ -413,25 +1500,61 @@ function M.propose(ctx, out)
             out[#out + 1] = {
                 key = "special:" .. tostring(t.id), kind = t.kind, label = t.label, entity_id = type(t.id) == "number" and t.id or nil,
                 cell = { x = t.x, y = t.y }, data = t,
-                score = (t.ballista and 1000000) or (t.urgent and 50000) or (t.fallback and 1) or 150 * ctx.priority("specials"),
+                score = (t.ballista and 1000000) or (t.urgent and 50000) or (t.fallback and 1) or 150 * ctx.priority("specials") * (t.mult or 1),
                 interrupt = t.ballista or t.urgent or nil,
-                repeatable = t.ballista or t.live or nil,
+                repeatable = t.ballista or t.live or t.recheck or nil,
             }
         end
     end
 end
 
-function M.run(task, ctx)
-    local t = task.data
-    if t.live then
-        local still = false
-        for _, x in ipairs(st.list) do
-            if x.id == t.id then
-                still = true
-                task.cell = { x = x.x, y = x.y }
+local function listed(id)
+    for _, x in ipairs(st.list) do
+        if x.id == id then return x end
+    end
+    return nil
+end
+
+local function dialog_step(ctx, choice)
+    local okD, d = pcall(core.npc.get_dialog)
+    if not okD or type(d) ~= "table" then return false end
+    if choice then
+        local wanted = type(choice) == "table" and choice or { choice }
+        for _, c in ipairs(d.choices or {}) do
+            local text = tostring(c.text or ""):lower()
+            for _, w in ipairs(wanted) do
+                if w ~= "" and c.enabled ~= false and text:find(tostring(w):lower(), 1, true) then
+                    if ctx.act.every("specials_talk", 600, ctx.now) then pcall(core.npc.pick, c.index) end
+                    return true
+                end
             end
         end
-        if not still then return "done", "no longer needed" end
+    end
+    for _, c in ipairs(d.choices or {}) do
+        if c.enabled ~= false and (c.menu == "speech" or tostring(c.text) == "Continue") then
+            if ctx.act.every("specials_talk", 600, ctx.now) then pcall(core.npc.pick, c.index) end
+            return true
+        end
+    end
+    ctx.act.close_panels(ctx.now)
+    return true
+end
+
+function M.run(task, ctx)
+    local t = task.data
+    if t.kind == "dialog" then
+        if dialog_step(ctx, t.choice) then return "running", "talking" end
+        return "done", "conversation finished"
+    end
+    if t.roll then
+        local x = listed(t.id)
+        if x then Move.roll(ctx, { x = x.x, y = x.y }, nil, true) end
+        return "done", "rolled"
+    end
+    if t.live then
+        local x = listed(t.id)
+        if not x then return "done", "no longer needed" end
+        task.cell = { x = x.x, y = x.y }
         local res, why = Move.to(ctx, task.cell, task.key, { near = t.near or 6, urgent = t.urgent })
         if res == "fail" then return "fail", why end
         return "running", t.label
@@ -440,6 +1563,12 @@ function M.run(task, ctx)
         local res, why = Move.to(ctx, task.cell, task.key, { near = t.near or 6 })
         if res == "arrived" then
             if t.field and st.fields[t.field] then st.fields[t.field].revisit = false end
+            if t.hold then
+                st.hold_since = st.hold_since or {}
+                local now = core.get_update_time()
+                st.hold_since[t.id] = st.hold_since[t.id] or now
+                if now - st.hold_since[t.id] < 60000 then return "done", "reached, waiting for it to open" end
+            end
             st.used[t.id] = true
             return "done", "reached"
         end
@@ -449,6 +1578,11 @@ function M.run(task, ctx)
         end
         return "running", "walking to the trigger"
     end
+    if t.recheck and not listed(t.id) then
+        if t.talk and dialog_step(ctx, t.choice) then return "running", "closing the dialog" end
+        return "done", "no longer needed"
+    end
+    if t.talk and dialog_step(ctx, t.choice) then return "running", "talking" end
     if t.ballista and not boss_kneeling() then return "done", "the boss stood up" end
     local e = core.object_manager.get_entity(t.id)
     if not e or e:is_targetable() ~= true then
@@ -461,6 +1595,7 @@ function M.run(task, ctx)
         return "fail", why
     end
     if res == "sent" then
+        if t.talk then st.talk = { at = ctx.now, choice = t.choice } end
         st.sends[t.id] = (st.sends[t.id] or 0) + 1
         if st.sends[t.id] >= SEND_LIMIT then
             st.used[t.id] = true

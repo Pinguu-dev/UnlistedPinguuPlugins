@@ -26,7 +26,7 @@ return Pickup.module({
             local okS, sm = pcall(e.get_state_machine, e)
             local explosion = okS and type(sm) == "table" and tonumber(sm.inherent_explosion_radius) or 0
             local path = tostring(e:get_path() or "")
-            local auto = path:find("AutoDoor", 1, true) or path:find("ForceField", 1, true)
+            local auto = path:find("AutoDoor", 1, true) or path:find("ForceField", 1, true) or path:find("BossChainAnchor", 1, true)
             if interactable and kind ~= "chest" and kind ~= "npc" and e:is_targetable() == true and t and not t.open and not t.locked
                 and explosion == 0 and not auto then
                 local row = Pickup.entity_row(e, "Open " .. tostring(e:get_name() ~= "" and e:get_name() or "door"), 200)

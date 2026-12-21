@@ -1,10 +1,15 @@
 local P = require("bot.progression")
+local okEF, EF = pcall(require, "bot.expfarmer")
+if not okEF then
+    core.log_warning("Bot: Expedition Farmer unavailable: " .. tostring(EF))
+    EF = nil
+end
 
 local A = {}
 
 A.STRATEGIES = {
     "Default", "Biome Farmer", "Citadel Rusher", "Cleansed Farmer", "Corrupted Nexus Rusher", "Deliriousness Farmer", "Atlas Points",
-    "Atlas Progression", "Jade Isles Rusher", "Manual Map Clearer",
+    "Atlas Progression", "Jade Isles Rusher", "Expedition Farmer", "Manual Map Clearer",
 }
 
 A.TEXT = {
@@ -17,6 +22,7 @@ A.TEXT = {
     ["Atlas Points"] = "Runs the nodes whose boss grants an Atlas passive point, skips trees that are maxed and follows the Fortress order.",
     ["Atlas Progression"] = "Works through the Atlas quest lines group by group, then point unlocks, marked targets and exploration.",
     ["Jade Isles Rusher"] = "Heads for The Jade Isles and runs them, exploring the Atlas until they are in reach.",
+    ["Expedition Farmer"] = "Progresses the Expedition quest line, then farms Expedition Logbook (or boss subarea) nodes, expands the ocean with logbooks from the stash and runs Ocean/Island maps to reveal more.",
     ["Manual Map Clearer"] = "Never starts maps. You open and juice the map, the bot walks into your portal and clears it.",
 }
 
@@ -42,6 +48,17 @@ end
 
 local static_rows = nil
 
+local qflags = {}
+
+local function league_flag(id)
+    local now = core.get_update_time()
+    local c = qflags[id]
+    if c and now - c.at < 5000 then return c.ok, c.v end
+    local ok, v = pcall(core.quests.is_league_flag_set, id)
+    qflags[id] = { ok = ok, v = v, at = now }
+    return ok, v
+end
+
 function A.quest_ok(n)
     local s = n.state or {}
     if s.unlock_met == false then return false end
@@ -54,7 +71,7 @@ function A.quest_ok(n)
     end
     local r = static_rows[n.atlas_row]
     if r and r.quest_flag and r.quest_flag ~= 0 then
-        local ok, set = pcall(core.quests.is_league_flag_set, r.quest_flag)
+        local ok, set = league_flag(r.quest_flag)
         if ok and set == false then return false end
     end
     return true
@@ -249,6 +266,75 @@ local function load_more(count, now)
     return false
 end
 
+local BLOCK = 16
+local PIN_CAP = 2048
+local FLOOD_QUEUE = 4
+local FLOOD_TRIES = 3
+local FLOOD_SETTLE_MS = 1000
+local flood = { asked = {}, tickets = {}, count = 0, last = nil }
+
+local function flood_poll(now)
+    local waiting = {}
+    for _, t in ipairs(flood.tickets) do
+        local ok, r, why = pcall(core.endgame.poll_tiles, t.ticket)
+        if ok and r == nil and why == "pending" then
+            waiting[#waiting + 1] = t
+        elseif ok and type(r) == "table" then
+            flood.asked[t.key] = FLOOD_TRIES
+            if r.started then flood.last = now end
+        end
+    end
+    flood.tickets = waiting
+end
+
+local function load_all(nodes, count, now)
+    if count < flood.count * 0.5 then flood = { asked = {}, tickets = {}, count = 0, last = nil } end
+    flood.count = count
+    if count >= math.min(limits.nodes, PIN_CAP) then return false end
+    flood_poll(now)
+    local have, blocks = {}, {}
+    for _, n in ipairs(nodes) do
+        if n.x and n.y then
+            local bx, by = math.floor(n.x / BLOCK), math.floor(n.y / BLOCK)
+            local key = bx .. "," .. by
+            if not have[key] then
+                have[key] = true
+                blocks[#blocks + 1] = { x = bx, y = by }
+            end
+        end
+    end
+    local busy = {}
+    for _, t in ipairs(flood.tickets) do busy[t.key] = true end
+    local open, seen = {}, {}
+    for _, b in ipairs(blocks) do
+        for dx = -1, 1 do
+            for dy = -1, 1 do
+                local x, y = b.x + dx, b.y + dy
+                local key = x .. "," .. y
+                if not have[key] and not seen[key] and not busy[key] and (flood.asked[key] or 0) < FLOOD_TRIES then
+                    seen[key] = true
+                    open[#open + 1] = { x = x, y = y, key = key, d = x * x + y * y }
+                end
+            end
+        end
+    end
+    table.sort(open, function(a, b) return a.d < b.d end)
+    for _, b in ipairs(open) do
+        if #flood.tickets >= FLOOD_QUEUE then break end
+        local ok, r, why = pcall(core.endgame.load_tiles, { at = { x = b.x * BLOCK + BLOCK / 2, y = b.y * BLOCK + BLOCK / 2 }, queued = true })
+        if ok and type(r) == "table" and r.ticket then
+            flood.asked[b.key] = (flood.asked[b.key] or 0) + 1
+            flood.tickets[#flood.tickets + 1] = { ticket = r.ticket, key = b.key }
+        elseif ok and why == "queue_full" then
+            return true
+        else
+            flood.asked[b.key] = (flood.asked[b.key] or 0) + 1
+        end
+    end
+    if #flood.tickets > 0 or #open > 0 then return true end
+    return flood.last ~= nil and now - flood.last < FLOOD_SETTLE_MS
+end
+
 local function present_rows(nodes)
     local rows, xy = {}, {}
     for _, n in ipairs(nodes) do
@@ -266,8 +352,11 @@ end
 local function load_static(sel, nodes, count, now)
     local rows, xy = present_rows(nodes)
     local loading = false
+    local tried = 0
     for _, r in ipairs(P.load_rows(sel)) do
         if r.x and r.y and not is_present(r, rows, xy) then
+            if tried >= 3 then break end
+            tried += 1
             loading = request_tile(r.x, r.y, count, now) or loading
         end
     end
@@ -292,9 +381,25 @@ end
 
 A.maxed_trees = maxed_trees
 
+local function node_points(n, r)
+    local st = type(n.stats) == "table" and n.stats or nil
+    if st then
+        return st.map_spawn_atlas_point_doodad_after_boss_kill == 1 and 1 or 0
+    end
+    if type(n.content) == "table" then
+        for _, c in ipairs(n.content) do
+            if c == "PowerfulMapBoss" then return 1 end
+        end
+        return 0
+    end
+    return r and r.points or 0
+end
+
+A.node_points = node_points
+
 function A.point_value(n, maxed)
     local r = P.static_row(n)
-    local pts = r and r.points or 0
+    local pts = node_points(n, r)
     if pts <= 0 then return 0 end
     if maxed and tree_maxed(r, maxed) then return 0 end
     return pts
@@ -311,7 +416,7 @@ end
 
 local function entry_met(r)
     if not r.quest_flag or r.quest_flag == 0 then return true end
-    local ok, set = pcall(core.quests.is_league_flag_set, r.quest_flag)
+    local ok, set = league_flag(r.quest_flag)
     return ok and set == true
 end
 
@@ -323,7 +428,7 @@ local function next_point_unlock(nodes, dist)
         local r = P.static_row(n)
         if r and not tree_maxed(r, maxed) then
             local order = (r.quest_flag and order_of[r.quest_flag]) or NO_FORTRESS_ORDER
-            local pts = r.points or 0
+            local pts = node_points(n, r)
             local c = dist[n.id]
             if order <= bo and pts > 0 and pts >= bp and c ~= nil and c <= bc then
                 best, bc, bo, bp = n, c, order, pts
@@ -336,12 +441,15 @@ end
 local function load_point_maps(nodes, count, now)
     local rows, xy = present_rows(nodes)
     local maxed = nil
+    local tried = 0
     for _, r in ipairs(P.statics()) do
+        if tried >= 3 then return false end
         local key = tostring(r.x) .. "," .. tostring(r.y)
         local tries = tiles.attempts[key] or 0
         if r.x and r.y and tries < TILE_MAX_ATTEMPTS and (r.points or 0) > 0 and entry_met(r) and not is_present(r, rows, xy) then
             maxed = maxed or maxed_trees()
             if not tree_maxed(r, maxed) then
+                tried += 1
                 if request_tile(r.x, r.y, count, now) then
                     tiles.attempts[key] = tries + 1
                     return true
@@ -358,7 +466,7 @@ local function explore_points(nodes, mc, tier, blacklist)
     for _, n in ipairs(nodes) do
         if runnable(mc, n, tier, blacklist) then
             local r = P.static_row(n)
-            local pts = r and r.points or 0
+            local pts = node_points(n, r)
             local d = math.sqrt((n.x or 0) ^ 2 + (n.y or 0) ^ 2)
             if bp < pts or (pts == bp and d < bd) then best, bd, bp = n, d, pts end
         end
@@ -370,10 +478,25 @@ local function atlas_points(mc, nodes, tier, blacklist, now)
     local count = #nodes
     if load_pending(count, now) then return nil, "Atlas Points: loading Atlas tiles", "wait" end
     local maxed = maxed_trees()
+    local dest_memo = {}
     local function is_dest(n)
+        local m = dest_memo[n.id]
+        if m ~= nil then return m end
         local r = P.static_row(n)
-        return r ~= nil and (r.points or 0) > 0 and not tree_maxed(r, maxed) and not n.state.completed
+        m = r ~= nil and node_points(n, r) > 0 and not tree_maxed(r, maxed) and not n.state.completed
+        dest_memo[n.id] = m
+        return m
     end
+    local okH, here = pcall(core.endgame.get_current_node)
+    here = okH and type(here) == "table" and here or nil
+    local near, nd = nil, math.huge
+    for _, n in ipairs(nodes) do
+        if is_dest(n) and runnable(mc, n, tier, blacklist) then
+            local d = here and ((n.x - here.x) ^ 2 + (n.y - here.y) ^ 2) or 0
+            if d < nd then near, nd = n, d end
+        end
+    end
+    if near then return near, "Atlas point: " .. tostring(near.area_name or near.area or near.id) end
     local dist, origin, by_id = search(nodes, mc, tier, blacklist, is_dest)
     local target = next_point_unlock(nodes, dist)
     if target then return path_to(target, dist, origin, by_id, "Atlas point") end
@@ -465,6 +588,8 @@ local function jade_isles(mc, nodes, tier, blacklist, now)
     return nil, "No more atlas nodes to run", "stop"
 end
 
+local EF_HELP = { load_pending = load_pending, load_more = load_more, load_static = load_static, load_all = load_all, quest_ok = A.quest_ok }
+
 function A.choose(mc, nodes, tier, blacklist)
     local strategy = mc.strategy or "Default"
     if strategy == "Default" or strategy == "Manual Map Clearer" then return nil end
@@ -473,6 +598,10 @@ function A.choose(mc, nodes, tier, blacklist)
     local now = core.get_update_time()
     if strategy == "Atlas Progression" then return progression(mc, nodes, tier, blacklist, now) end
     if strategy == "Jade Isles Rusher" then return jade_isles(mc, nodes, tier, blacklist, now) end
+    if strategy == "Expedition Farmer" then
+        if not EF then return nil, "Expedition Farmer failed to load", "stop" end
+        return EF.choose(mc, nodes, tier, blacklist, now, EF_HELP)
+    end
     local skip_attempted = mc.skip_attempted ~= false
     local limit = mc.cost_limit or 5
     local pick, why, mode = nil, nil, nil
@@ -528,7 +657,9 @@ function A.choose(mc, nodes, tier, blacklist)
 end
 
 function A.reset()
+    flood = { asked = {}, tickets = {}, count = 0, last = nil }
     static_rows = nil
+    if EF then EF.reset() end
     tiles = { loading = nil, attempts = {} }
     P.reset()
 end

@@ -48,7 +48,7 @@ local M = Pickup.module({
             end
         end
         local area_id = ctx.area:get_id()
-        for _, e in ipairs(core.object_manager.get_entities({ max_distance = math.max(mc.radius or 120, 150) }) or {}) do
+        for _, e in ipairs(core.object_manager.get_entities(floor_open == false and { kind = "transition" } or { max_distance = math.max(mc.radius or 120, 150) }) or {}) do
             local kind = e:get_kind()
             if kind ~= "monster" and kind ~= "item" and kind ~= "chest" and kind ~= "player" and kind ~= "npc" then
                 local path = tostring(e:get_path() or "")
@@ -60,6 +60,11 @@ local M = Pickup.module({
                 if okA and raw and arena and not t and not logged_arena[path] then
                     logged_arena[path] = true
                     core.log("Bot: arena transition is not local: " .. path .. " kind=" .. tostring(raw.kind) .. " area=" .. tostring(raw.area) .. " ready=" .. tostring(raw.ready))
+                end
+                local sub = t and tostring(t.area or "")
+                if sub and sub:find("ExpeditionSubArea_", 1, true) == 1 and not sub:find("Boss", 1, true) then
+                    local ex = ctx.bot.by_id.expedition
+                    if ex and (not ex.sublevels(ctx) or ex.holding()) then t = nil end
                 end
                 if t and p and (arena or (not quiet and not floor_open and not t.lands and not near_known(p))) and not path:find("BossElevatorTransitionUp", 1, true) then
                     local row = Pickup.entity_row(e, "Take " .. (name ~= "" and name or "Stairs"), arena and 300 or 120)

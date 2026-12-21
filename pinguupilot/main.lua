@@ -1057,6 +1057,13 @@ end
 
 local function swap_pending()
     if swap.from == nil then return false end
+    if swap.ticket then
+        local res, why = core.combat.poll_action(swap.ticket)
+        if res or why ~= "pending" then
+            if not res or res.sent == false then trace("weapon swap action: " .. tostring(why or (res and res.message))) end
+            swap.ticket = nil
+        end
+    end
     if active_set() ~= swap.from then
         swap.from = nil
         swap.misses = 0
@@ -1085,6 +1092,15 @@ local function swap_to(want, uid)
         return false
     end
     local r, why = core.weapon_sets.swap(nil, { queued = true })
+    if not r and tostring(why):find("bad_arg", 1, true) then
+        local ctx, cwhy = core.combat.get_context({ unattended = true })
+        if ctx then
+            r, why = core.combat.swap_weapons(ctx)
+            swap.ticket = r and r.ticket or nil
+        else
+            why = cwhy
+        end
+    end
     if not r then
         report("weapon swap refused: " .. tostring(why))
         return false
@@ -1777,7 +1793,13 @@ Bot.pilot.casting = function()
     return false
 end
 Bot.pilot.target_id = function() return state.target_id end
-Bot.pilot.reach = function() return state.reach or s.range:get() end
+Bot.pilot.reach = function()
+    local r = state.reach or s.range:get()
+    local okC, cfg = pcall(Bot.cfg)
+    local fd = okC and type(cfg) == "table" and cfg.clearing and tonumber(cfg.clearing.fight_distance) or 0
+    if fd > 0 then r = math.min(r, fd / 0.8) end
+    return r
+end
 
 local Trace = require("bot.trace")
 

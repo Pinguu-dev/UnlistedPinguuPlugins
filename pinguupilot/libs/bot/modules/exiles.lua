@@ -142,10 +142,16 @@ local function attackable(e)
     return not (okD and immune == true)
 end
 
+local exile_seen = {}
+
 local function propose_exiles(ctx, out)
     for _, e in ipairs(core.object_manager.get_entities({ kind = "monster", path_prefix = EXILE_PREFIX }) or {}) do
         local id, p = e:get_id(), e:get_position()
-        if id and p and not ctx.bot.is_ignored(id) and attackable(e) then
+        local now_ok = id and attackable(e)
+        if now_ok then exile_seen[id] = ctx.now end
+        local okA, alive = pcall(e.is_alive, e)
+        local recent = id and exile_seen[id] and ctx.now - exile_seen[id] < 5000 and okA and alive == true
+        if id and p and not ctx.bot.is_ignored(id) and (now_ok or recent) then
             out[#out + 1] = {
                 key = "exile:" .. id, kind = "fight", label = "Rogue exile " .. tostring(e:get_name() or ""),
                 entity_id = id, cell = p, score = ctx.score(105, ctx.priority("exiles"), Move.dist(ctx.pos, p)),
@@ -205,7 +211,9 @@ end
 local function run_exile(task, ctx)
     local e = core.object_manager.get_entity(task.entity_id)
     if not e then return "done", "gone" end
-    if not attackable(e) then return "done", "killed" end
+    local okA, alive = pcall(e.is_alive, e)
+    if not (okA and alive == true) then return "done", "killed" end
+    if not attackable(e) and not (exile_seen[task.entity_id] and ctx.now - exile_seen[task.entity_id] < 5000) then return "done", "not attackable" end
     local p = e:get_position()
     if not p then return "fail", "lost" end
     local reach = ctx.pilot.reach() * 0.7
