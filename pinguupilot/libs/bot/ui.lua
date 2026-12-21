@@ -223,6 +223,8 @@ end
 
 local selected_module = nil
 
+local ELSEWHERE = { loot = true, clear = true, device = true, stash = true, vendor = true, exchange = true, merchant = true, guildrestock = true, reforge = true }
+
 local MODULE_ICONS = {
     abyss = { "layers" },
     breach = { "radar" },
@@ -245,6 +247,11 @@ local MODULE_ICONS = {
     vaal = { "blocks" },
     waypoints = { "compass" },
     wildwood = { "wand-sparkles" },
+    well = { "flask-conical" },
+    omens = { "sparkles" },
+    questitems = { "scroll-text" },
+    hideout = { "house" },
+    vaaltemple = { "blocks" },
 }
 
 local function module_icon(m)
@@ -258,7 +265,7 @@ end
 local function draw_modules(theme)
     local list = {}
     for _, m in ipairs(Bot.modules) do
-        if m.scope == "map" and m.id ~= "loot" and m.id ~= "clear" then list[#list + 1] = m end
+        if not ELSEWHERE[m.id] then list[#list + 1] = m end
     end
     if #list == 0 then return end
     table.sort(list, function(a, b) return tostring(a.name) < tostring(b.name) end)
@@ -538,7 +545,7 @@ local function draw_loot()
                 W.toggle(mc, "uniques_all", "Pick up all uniques")
                 W.number(mc, "gold", "Gold piles from", { min = 0, max = 100000, step = 50 })
                 W.number(mc, "min_value", "Anything worth at least", { min = 0, max = 1000, decimals = 2, step = 0.05, unit = "div", detail = "Market price; 0 = off" })
-                W.number(mc, "radius", "Search radius", { min = 10, max = 200, unit = "cells" })
+                W.number(mc, "radius", "Search radius", { min = 0, max = 500, unit = "cells", detail = "0 = every item the game has loaded" })
             end
         end, { min = 360 })
     end)

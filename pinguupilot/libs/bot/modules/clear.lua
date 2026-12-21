@@ -1,3 +1,4 @@
+local Trace = require("bot.trace")
 local Move = require("bot.move")
 
 local M = {
@@ -165,12 +166,14 @@ local function done_list()
 end
 
 local function reachable(cell, radius)
+    Trace.log("clear is_reachable")
     local ok, r = pcall(core.nav.is_reachable, { x = math.floor(cell.x + 0.5), y = math.floor(cell.y + 0.5) }, radius or 0, { links = true })
     return ok and r == true
 end
 
 local function closest_reachable(cell, limit)
     if reachable(cell, 0) then return { x = cell.x, y = cell.y }, true end
+    Trace.log("clear find_walkable_cell")
     local ok, c = pcall(core.nav.find_walkable_cell, cell.x, cell.y, limit, { reachable = true, links = true })
     if ok and type(c) == "table" and c.x then return { x = c.x, y = c.y }, true end
     return { x = cell.x, y = cell.y }, false
@@ -186,6 +189,7 @@ local function objectives(ctx)
     if ctx.now - st.obj_at < 1000 then return st.objectives end
     st.obj_at = ctx.now
     local o = { flag_complete = flag("MapComplete"), flag_boss = flag("DefeatedBoss") }
+    Trace.log("clear get_objectives req")
     local list = core.league.get_objectives({ which = "required" })
     if type(list) == "table" then
         local open = 0
@@ -193,6 +197,7 @@ local function objectives(ctx)
             if not x.completed then open += 1 end
         end
         local done = 0
+        Trace.log("clear get_objectives all")
         for _, x in ipairs(core.league.get_objectives({ which = "all" }) or {}) do
             if x.completed then done += 1 end
             if tostring(x.id):find("Boss", 1, true) then o.boss_done = x.completed == true end
@@ -295,6 +300,7 @@ end
 local function scan_boss(ctx)
     local info = nil
     if not st.boss then
+        Trace.log("clear get_boss")
         info = ctx.area:get_boss()
         if info then
             st.boss = { spots = info.spots or {}, ids = {}, names = {}, dead = false }
@@ -303,6 +309,7 @@ local function scan_boss(ctx)
     end
     if st.boss and (st.boss_at == nil or ctx.now - st.boss_at >= 1000) then
         st.boss_at = ctx.now
+        Trace.log("clear get_boss2")
         info = info or ctx.area:get_boss()
         for _, e in ipairs((info and info.entities) or {}) do
             local id = e:get_id()
@@ -428,6 +435,7 @@ local function request_nearby(ctx, c)
     st.near_at = ctx.now
     local use_dist = (c.nearby_distance or 0) > 0
     local maxd = use_dist and c.nearby_distance or 200
+    Trace.log("clear get_threats")
     local rows = core.combat.get_threats({ range = maxd, limit = NEARBY_CAP }) or {}
     local cand = {}
     for _, r in ipairs(rows) do
@@ -441,6 +449,7 @@ local function request_nearby(ctx, c)
     if use_dist and #cand > 0 then
         local cells = {}
         for i, r in ipairs(cand) do cells[i] = { x = math.floor(r.x + 0.5), y = math.floor(r.y + 0.5) } end
+        Trace.log("clear get_path_costs")
         local ok, res = pcall(core.nav.get_path_costs, cells, { links = true, max_cost = maxd + 1 })
         if ok and type(res) == "table" then costs = res end
     end
@@ -474,9 +483,11 @@ local function find_explore(ctx)
     local fr = st.frontier
     if fr and fr.id and (st.tiles_done[fr.id] or ctx.tasks.blacklist["explore:" .. fr.id]) then fr = nil end
     if not fr or ctx.now - (fr.at or 0) > 1500 then
+        Trace.log("clear find_frontier")
         local res = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = true })
         if res and res.id and ctx.tasks.blacklist["explore:" .. res.id] then
             mark_tile(res.id)
+            Trace.log("clear find_frontier2")
             res = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = true })
         end
         if res and res.cell then
@@ -717,6 +728,7 @@ local function run_boss(task, ctx)
     local approach = task.state.approach
     local res, why = Move.to(ctx, approach or task.cell, task.key .. (approach and ":approach" or ""), { near = approach and 6 or 15 })
     if res == "fail" and not approach and tostring(why):find("no_way", 1, true) then
+        Trace.log("clear find_walkable_cell task")
         local c = core.nav.find_walkable_cell(task.cell.x, task.cell.y, 400, { reachable = true })
         if c then
             task.state.approach = { x = c.x, y = c.y }
@@ -800,6 +812,7 @@ local function run_fight(task, ctx)
             for _ = 1, 8 do
                 local a = math.random() * math.pi * 2
                 local rr = r * (0.35 + math.random() * 0.65)
+                Trace.log("clear find_walkable_cell wake")
                 local c = core.nav.find_walkable_cell(center.x + math.cos(a) * rr, center.y + math.sin(a) * rr, 8, { reachable = true })
                 if c and Move.dist(c, ctx.pos) > r * 0.4 then
                     w = { x = c.x, y = c.y, at = ctx.now }
@@ -821,6 +834,7 @@ local function run_fight(task, ctx)
         task.state.hp = hp
         task.state.hp_at = ctx.now
     end
+    Trace.log("clear raycast")
     local okR, ray = pcall(core.nav.raycast, ctx.pos, p, { layer = "sight" })
     local hidden = okR and type(ray) == "table" and ray.blocked == true
     local no_damage = fighting and task.state.hp_at and ctx.now - task.state.hp_at > 2500

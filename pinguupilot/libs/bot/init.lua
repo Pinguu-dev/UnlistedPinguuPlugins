@@ -1,3 +1,4 @@
+local Trace = require("bot.trace")
 local Store = require("bot.store")
 local Tasks = require("bot.tasks")
 local Move = require("bot.move")
@@ -142,6 +143,11 @@ do
     if not c.migrations.doors_first then
         c.migrations.doors_first = true
         if c.priorities and (c.priorities.doors == nil or c.priorities.doors == 1) then c.priorities.doors = 3 end
+        Store.touch()
+    end
+    if not c.migrations.loot_radius_all then
+        c.migrations.loot_radius_all = true
+        if c.modules and c.modules.loot then c.modules.loot.radius = 0 end
         Store.touch()
     end
     if not c.migrations.loot_filter_off then
@@ -813,6 +819,7 @@ local function town_tick(ctx)
             if not need then
                 visit.done[m.id] = true
             else
+                Trace.log("town " .. tostring(m.id))
                 local ok, st, note = pcall(m.run, ctx)
                 if not ok then
                     log_once("town " .. m.id, "Bot: " .. m.id .. " error: " .. tostring(st))
@@ -834,6 +841,7 @@ end
 
 function Bot.start()
     if Bot.running then return end
+    Trace.arm(0)
     configure_evade()
     Bot.running = true
     Bot.stop_after_map = false
@@ -1030,6 +1038,10 @@ function Bot.poll_remote(now)
             if action == "start" then
                 Bot.start()
                 remote.arm = true
+            elseif action == "run" then
+                Bot.start()
+                remote.arm = false
+                Bot.stop_after_map = false
             elseif action == "stop" then
                 Bot.stop("harness")
             elseif action == "exscan" then

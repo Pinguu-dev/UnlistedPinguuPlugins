@@ -688,6 +688,8 @@ end
 
 local function reset_node_state()
     st.node = nil
+    st.map_fallback = nil
+    st.open_node_failed = nil
     st.attempted_ready = nil
     st.centered = nil
     st.inserted = nil
@@ -1070,7 +1072,18 @@ function M.run(ctx)
             step("prep")
         else
             if timed_out(ctx) then return retry(ctx, "could not select " .. st.node.name) end
-            if ctx.act.every("device_pin", 1200, ctx.now) then
+            if core.endgame.open_node and not st.open_node_failed and ctx.act.every("device_open_node", 1200, ctx.now) then
+                local r, why = core.endgame.open_node(st.node.id)
+                if r then
+                    st.note = nil
+                    return "running", "selecting " .. st.node.name
+                end
+                ctx.log_once("open_node", "Bot: open_node refused: " .. tostring(why))
+                if tostring(why):find("unbound", 1, true) or tostring(why):find("not_selectable", 1, true) then st.open_node_failed = true end
+                st.note = tostring(why)
+                return "running", "selecting " .. st.node.name .. " (" .. tostring(why) .. ")"
+            end
+            if (st.open_node_failed or not core.endgame.open_node) and ctx.act.every("device_pin", 1200, ctx.now) then
                 local sx, sy = nil, nil
                 if core.endgame.get_node_points then
                     for _, pt in ipairs(core.endgame.get_node_points() or {}) do
@@ -1129,7 +1142,64 @@ function M.run(ctx)
         end
         if res == "fail" then return "fail", note end
         if res then return res, note end
-        step("insert")
+        if core.endgame.activate_map and not st.map_fallback then step("activate_map") else step("insert") end
+    end
+    if st.step == "activate_map" then
+        if timed_out(ctx, 30000) then
+            st.map_fallback = true
+            ctx.event("activate_map did not finish, using the step by step way")
+            step("insert")
+            return "running", "putting the waystone in"
+        end
+        if not ctx.act.every("device_activate_map", 400, ctx.now) then return "running", "opening " .. tostring(st.node.name) end
+        local row = nil
+        for _, r in ipairs(Items.main()) do
+            if st.waystone and r.item_id ~= nil and r.item_id == st.waystone.item_id then row = r end
+        end
+        if not row and not (st.waystone and st.waystone.item_id) then row = pick_waystone(mc, main_rows(ctx)) end
+        local in_device = 0
+        for _, it in ipairs(core.inventory.get_items("Map1") or {}) do
+            if it.class == "Map" then in_device = in_device + 1 end
+        end
+        if in_device > 1 then
+            st.map_fallback = true
+            step("insert")
+            return "running", "taking a second waystone out of the device"
+        end
+        local opts = {}
+        if in_device == 0 then
+            if row then opts.waystone = row.item_id elseif st.waystone and st.waystone.item_id then opts.waystone = st.waystone.item_id end
+        end
+        local plan, usable = st.tablet_plan or {}, st.usable or {}
+        local tablets = {}
+        for i = 1, 4 do
+            if usable[i] and plan[i] then
+                for _, r in ipairs(Items.main()) do
+                    if r.item_id ~= nil and r.item_id == plan[i] then tablets[#tablets + 1] = plan[i] end
+                end
+            end
+        end
+        if #tablets > 0 then opts.tablets = tablets end
+        local r, why = core.endgame.activate_map(st.node.id, opts)
+        if r then
+            st.note = nil
+            if r.done then
+                st.activated_at = ctx.now
+                core.log("Bot: activating " .. tostring(st.node.name))
+                step("activate")
+                st.activated_at = ctx.now
+                return "running", "waiting for the map to open"
+            end
+            return "running", "map device: " .. tostring(r.step) .. (r.pending and " (pending)" or "")
+        end
+        st.note = tostring(why)
+        ctx.log_once("activate_map " .. tostring(why), "Bot: activate_map refused: " .. tostring(why))
+        local popup_bug = tostring(why):find("popup_disabled", 1, true) and core.game_ui.is_open("map_device") == true
+        if popup_bug or tostring(why):find("unbound", 1, true) or tostring(why):find("no_item", 1, true) or tostring(why):find("wrong_slot", 1, true) then
+            st.map_fallback = true
+            step("insert")
+        end
+        return "running", "opening " .. tostring(st.node.name) .. " (" .. tostring(why) .. ")"
     end
     if st.step == "nexus_stash" then
         if timed_out(ctx, 60000) then return retry(ctx, "could not roll the waystone for the Corrupted Nexus") end
@@ -1162,15 +1232,31 @@ function M.run(ctx)
         return "running", "going back to the map device"
     end
     if st.step == "insert" then
-        local active = core.endgame.get_active_node()
+        if not st.active_at or ctx.now - st.active_at > 500 then
+            st.active_node, st.active_at = core.endgame.get_active_node(), ctx.now
+        end
+        local active = st.active_node
         local in_device = 0
         local inv = active and active.waystone_inventory
-        if (not inv or inv == "") and core.game_ui.is_open("map_device") == true then inv = "Map1" end
-        if inv and inv ~= "" then
-            st.map_inv = inv
-            for _, it in ipairs(core.inventory.get_items(inv) or {}) do
-                if it.class == "Map" then in_device = in_device + 1 end
+        if not inv or inv == "" then inv = "Map1" end
+        st.map_inv = inv
+        local extra = nil
+        for _, it in ipairs(core.inventory.get_items(inv) or {}) do
+            if it.class == "Map" then
+                in_device = in_device + 1
+                if in_device > 1 then extra = it end
             end
+        end
+        if extra then
+            if ctx.act.every("device_extra_waystone", 1500, ctx.now) then
+                local r, why = core.inventory.transfer("map_device", extra, "main")
+                if not r and why == "inventory_panel_closed" then
+                    pcall(core.game_ui.open, "inventory", { direct = true })
+                elseif not r then
+                    ctx.log_once("extra waystone", "Bot: taking the second waystone out refused: " .. tostring(why))
+                end
+            end
+            return "running", "taking a second waystone out of the device"
         end
         local row = nil
         for _, r in ipairs(Items.main()) do

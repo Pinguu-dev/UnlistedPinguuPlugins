@@ -14,7 +14,7 @@ local M = {
         enabled = true,
         apply_filter = false,
         gold = 300,
-        radius = 60,
+        radius = 0,
         min_value = 0,
         overlay = true,
         uniques_all = true,
@@ -211,7 +211,8 @@ function M.on_entity_added(e)
 end
 
 local function scan(ctx, mc)
-    local list = core.object_manager.get_entities({ kind = "item", max_distance = mc.radius }) or {}
+    local r = tonumber(mc.radius) or 0
+    local list = core.object_manager.get_entities({ kind = "item", max_distance = r > 0 and r or nil }) or {}
     local found, golds = {}, {}
     for _, e in ipairs(list) do
         local id = e:get_id()

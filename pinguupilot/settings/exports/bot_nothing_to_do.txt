@@ -1,0 +1,44 @@
+pos = 723,1758
+clearing = require_completed=true kill_bosses=true kill_rares=false kill_nearby=true nearby=15 mob_limit=0 explore_pct=0
+map complete = false (flag MapComplete=false, DefeatedBoss=false, objectives open=1)
+boss.dead = true
+boss.names = Margot, the Castrator
+boss.spot1 = 732,1762 done=true way=true why=nil
+boss.id = 233
+rare 263 = Rotprowler alive=false skip=false encased=false at 970,742
+rare 254 = Ragefang alive=false skip=false encased=false at 945,698
+requests = completion=1 rares=0 nearby=1 hints=0 explore=false
+hint tiles = 71
+frontier = 10693 at 966,1634
+explored = 0.3656804733727811
+tiles explored = 618 / 1690
+floor = 3 open=true
+done = fight:374
+done = fight:417
+done = special:field44
+done = chests:212
+done = fight:268
+done = fight:233
+done = special:field43
+done = fight:266
+done = fight:267
+objective = MapBoss completed=true
+objective = CorruptedNexus completed=false
+objective = Checkpoints completed=false
+objective = RareMonsters completed=true
+objective = Breach completed=false
+objective = Expedition completed=false
+objective = Delirium completed=false
+objective = Ritual completed=false
+objective = Abyss completed=false
+objective = AbyssDepths completed=false
+objective = Shrines completed=false
+objective = Strongboxes completed=true
+objective = Essences completed=true
+objective = RogueExiles completed=false
+objective = AzmeriSpirits completed=true
+objective = StoneCircles completed=false
+objective = Incursion completed=false
+objective = Expedition2 completed=false
+objective = Breach2 completed=false
+objective = Conquerors completed=false

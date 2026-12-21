@@ -1,3 +1,4 @@
+local Trace = require("bot.trace")
 local Tasks = {}
 
 local SWITCH_MARGIN = 1.3
@@ -103,6 +104,7 @@ function Tasks.collect(modules, ctx)
     for _, m in ipairs(modules) do
         if m.propose and ctx.enabled(m) then
             local out = {}
+            Trace.log("propose " .. tostring(m.id))
             local ok, err = pcall(m.propose, ctx, out)
             if not ok then
                 ctx.log_once("propose " .. m.id, "Bot: " .. m.id .. " failed: " .. tostring(err))
@@ -175,6 +177,7 @@ end
 function Tasks.run(task, ctx)
     if not task then return nil end
     task.state = task.state or {}
+    Trace.log("run " .. tostring(task.module and task.module.id) .. " " .. tostring(task.kind))
     local ok, status, note = pcall(task.module.run, task, ctx)
     if not ok then
         ctx.log_once("run " .. task.module.id, "Bot: " .. task.module.id .. " error: " .. tostring(status))

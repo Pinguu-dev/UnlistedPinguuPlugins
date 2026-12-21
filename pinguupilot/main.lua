@@ -1779,8 +1779,11 @@ end
 Bot.pilot.target_id = function() return state.target_id end
 Bot.pilot.reach = function() return state.reach or s.range:get() end
 
+local Trace = require("bot.trace")
+
 local bot_errors = {}
 local function bot_call(name, fn, ...)
+    if name ~= "render" and name ~= "page" then Trace.log("bot " .. name) end
     local ok, err = pcall(fn, ...)
     if not ok and bot_errors[name] ~= err then
         bot_errors[name] = err
@@ -1789,6 +1792,7 @@ local function bot_call(name, fn, ...)
 end
 
 function on_tick(stage)
+    Trace.log("tick")
     local in_game = stage == core.stage.IN_GAME
     local input = core.input.get_state()
     local focused = in_game and input.game_focused
@@ -1808,6 +1812,7 @@ function on_tick(stage)
                 local okT, t = pcall(core.object_manager.get_target)
                 te = okT and t or nil
             end
+            Trace.log("buffbook")
             local okB, err = pcall(BuffBook.scan, me0, te, core.get_update_time())
             if not okB then state.buffbook_err = tostring(err) end
         end
@@ -1841,6 +1846,7 @@ function on_tick(stage)
         state.status = "Not in game"
         return
     end
+    Trace.log("combat")
     refresh_catalog(now, false)
     if Poe.rawWeaponSet() ~= bar.set then
         refresh_bar()

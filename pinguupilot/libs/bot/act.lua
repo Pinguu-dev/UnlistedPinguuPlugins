@@ -115,7 +115,8 @@ function Act.talks(npc)
     local now = core.get_update_time()
     if now - talks_fresh_at < 300 then return nil, "busy" end
     talks_fresh_at = now
-    local ok, talks = pcall(core.npc.get_talks, npc)
+    local npc_id = path:gsub("@.*$", "")
+    local ok, talks = pcall(core.npc.get_talks, npc_id ~= "" and npc_id or npc)
     if not ok or type(talks) ~= "table" then
         talks_by_path[path] = false
         return nil
