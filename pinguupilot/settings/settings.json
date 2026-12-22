@@ -1,5 +1,5 @@
 {
-  "lua.pinguupilot.bot_status": "running=false\nphase=idle\nstatus=stopped: scheduled stop\ntask=-\nnote=nil\nmove=nil\ne1=21:53:05 stopped: scheduled stop\ne2=21:53:03 the Nameless Seer's gift is already taken\ne3=21:53:02 entered Moment of Zen\ne4=21:53:02 resumed after a plugin reload\ne5=21:53:02 started (AlchAndGo, profile Default)",
+  "lua.pinguupilot.bot_status": "running=false\nphase=idle\nstatus=stopped\ntask=-\nnote=nil\nmove=nil",
   "lua.pinguupilot.range_circle": true,
   "lua.pinguupilot.orb_key": 5,
   "lua.pinguupilot.overlay_x": 26,

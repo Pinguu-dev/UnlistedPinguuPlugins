@@ -872,6 +872,8 @@ local function draw_combat()
                 W.toggle(e, "dodge_boss_only", "Dodge roll only against bosses")
                 W.toggle(e, "dodge_low_near_boss", "Dodge roll in low danger near bosses")
                 W.toggle(e, "roll_travel", "Travel by dodge rolling", "Rolls along the path whenever the roll is ready and the way ahead is clear")
+                W.toggle(e, "sprint_travel", "Sprint while no enemies are near", "Sprints along the path and stops the moment an enemy comes into range, then dodge rolling takes over again")
+                W.number(e, "sprint_range", "Stop sprinting when an enemy is within", { min = 30, max = 200, unit = "cells" })
                 W.toggle(e, "ignore_fog_targets", "Ignore targets in Amanamu's void fog")
                 if kit.button("Apply evade settings", { kind = "secondary", icon = W.icon("check") }) or before ~= e.enabled then Bot.configure_evade() end
             end)

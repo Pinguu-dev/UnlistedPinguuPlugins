@@ -82,7 +82,7 @@ local function sync_rare_ignores(bot, me, spirit_pos)
     local close = {}
     local near = false
     local range = Move.dist(me, spirit_pos) + RARE_RANGE
-    for _, r in ipairs(core.combat.get_threats({ range = range, min_rarity = "rare", limit = 60 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = range, min_rarity = "rare", limit = 60 }) or {}) do
         if r.id and (r.health_percent == nil or r.health_percent > 0) and RARE[r.rarity or ""] and Move.dist(r, spirit_pos) <= RARE_RANGE then
             close[r.id] = true
             near = true

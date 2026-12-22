@@ -71,6 +71,7 @@ Store.register("", {
         boss_patterns = true, effect_patterns = true, sanctum_patterns = true, ultimatum_patterns = true,
         void_fog = true, void_fog_high = false, void_fog_radius = 50,
         dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, roll_travel = false,
+        sprint_travel = false, sprint_range = 80,
     },
     ignore = { timer = 10, threshold = 0, white = true, magic = true, rare = false, unique = false },
     priorities = {},
@@ -225,6 +226,8 @@ end
 Bot.configure_evade = configure_evade
 
 local ignore = { seen = {}, ignored = {} }
+local IGNORE_GAP_MS = 1000
+local IGNORE_NEAR = 40
 
 local function ignore_kind(rarity)
     local ig = Store.cfg().ignore
@@ -247,17 +250,20 @@ local function update_ignore(now)
     if not hp then return end
     local total = hp + es
     local s = ignore.seen[id]
-    if not s then
-        ignore.seen[id] = { at = now, total = total }
+    local okD, d = pcall(e.distance, e)
+    local near = not (okD and tonumber(d)) or d <= IGNORE_NEAR
+    if not s or not near or now - s.last > IGNORE_GAP_MS then
+        ignore.seen[id] = { at = now, last = now, total = total }
         return
     end
+    s.last = now
     local ig = Store.cfg().ignore
     if now - s.at >= ig.timer * 1000 then
         if (s.total - total) * 100 <= ig.threshold then
             ignore.ignored[id] = true
             Bot.event("ignoring " .. tostring(e:get_name() or "monster") .. ": no damage for " .. ig.timer .. " s")
         else
-            ignore.seen[id] = { at = now, total = total }
+            ignore.seen[id] = { at = now, last = now, total = total }
         end
     end
 end
@@ -314,7 +320,7 @@ end
 
 local function retreat_cell(ctx)
     local cx, cy, n = 0, 0, 0
-    for _, r in ipairs(core.combat.get_threats({ range = 35, limit = 30 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = 35, limit = 30 }) or {}) do
         if r.x and r.y and (r.health_percent == nil or r.health_percent > 0) then
             cx, cy, n = cx + r.x, cy + r.y, n + 1
         end
@@ -411,6 +417,7 @@ end
 function Bot.filter(row)
     if not Bot.running or Bot.phase ~= "map" then return true end
     if row.id and ignore.ignored[row.id] then return false end
+    if row.boss ~= true and row.rarity ~= "unique" and row.x and row.y and Move.fenced(row) then return false end
     if Store.cfg().evade.ignore_fog_targets ~= false and row.boss ~= true and in_void_fog(row) then return false end
     local c = Store.cfg().clearing
     if row.boss == true then return c.kill_bosses ~= false end
@@ -496,6 +503,66 @@ local function roll_spot(pos, toward)
         end
     end
     return best, bl
+end
+
+local DEADLY_FOG = {
+    ExpeditionSubArea_VoranaBoss = {
+        boss = "Metadata/Monsters/LeagueExpeditionNew/Vorana/Vorana.ao", name = "Vorana",
+        centers = { "Metadata/MiscellaneousObjects/ArenaMiddle", "Metadata/Monsters/LeagueExpeditionNew/VoranaShadowStorm" },
+        inner = 70, outer = 120,
+    },
+}
+local FOG_MARGIN = 8
+local fog = { at = -math.huge, center = nil, on = false, noted = false }
+
+local function fog_center(cfg, boss)
+    local bp = boss:get_position()
+    for _, path in ipairs(cfg.centers) do
+        for _, e in ipairs(core.object_manager.get_entities({ path_contains = path }) or {}) do
+            local p = e:get_position()
+            if p and (not bp or Move.dist(p, bp) < 200) then return { x = p.x, y = p.y } end
+        end
+    end
+    return nil
+end
+
+local function deadly_fog(ctx)
+    local cfg = DEADLY_FOG[ctx.area:get_id()]
+    if not cfg then
+        fog.on, fog.center, fog.noted = false, nil, false
+        Move.set_fence(nil)
+        return false
+    end
+    if ctx.now - fog.at > 200 then
+        fog.at = ctx.now
+        fog.on = false
+        for _, boss in ipairs(core.object_manager.get_entities({ ao_path = cfg.boss, max_distance = 400 }) or {}) do
+            local okS, sm = pcall(boss.get_state_machine, boss)
+            local asleep = okS and type(sm) == "table" and sm.first_aggro == 0
+            if boss:is_alive() ~= false and not asleep then
+                fog.center = fog_center(cfg, boss) or fog.center
+                fog.on = fog.center ~= nil
+                if not fog.on then log_once("fog center", "Bot: no arena middle found for the fog of " .. cfg.name) end
+            end
+        end
+    end
+    local d = fog.on and Move.dist(ctx.pos, fog.center) or math.huge
+    if d > cfg.outer then
+        Move.set_fence(nil)
+        return false
+    end
+    Move.set_fence({ x = fog.center.x, y = fog.center.y, r = cfg.inner - FOG_MARGIN, at = ctx.now })
+    if not fog.noted then
+        fog.noted = true
+        core.log("Bot: " .. cfg.name .. " fog: staying within " .. (cfg.inner - FOG_MARGIN) .. " cells of " .. fog.center.x .. "," .. fog.center.y)
+    end
+    if d <= cfg.inner - FOG_MARGIN / 2 then return false end
+    if Act.every("fog_log", 1000, ctx.now) then
+        core.log(string.format("Bot: in the deadly fog, %.0f cells from the middle, life and shield %s", d, tostring(pool(ctx.me))))
+    end
+    Bot.status = "leaving the deadly fog"
+    if not Move.roll(ctx, fog.center, 900, true) and Act.every("fog_walk", 150, ctx.now) then Move.urgent(ctx, fog.center) end
+    return true
 end
 
 local function evade(ctx)
@@ -761,7 +828,7 @@ local CLEAR_BEFORE_PORTAL = 60
 
 local function enemies_near(range)
     local n = 0
-    for _, r in ipairs(core.combat.get_threats({ range = range, limit = 20 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = range, limit = 20 }) or {}) do
         if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and ignore.ignored[r.id]) then n += 1 end
     end
     return n
@@ -788,7 +855,7 @@ local function exit_map(ctx, reason)
     if not urgent and not stale and (Bot.pilot.target_id() or enemies_near(CLEAR_BEFORE_PORTAL) > 0) then
         hold.seen = ctx.now
         local sum = 0
-        for _, r in ipairs(core.combat.get_threats({ range = CLEAR_BEFORE_PORTAL, limit = 20 }) or {}) do
+        for _, r in ipairs(require("snapshot").threats({ range = CLEAR_BEFORE_PORTAL, limit = 20 }) or {}) do
             sum = sum + (tonumber(r.health_percent) or 100)
         end
         if sum < hold.hp - 1 then hold.hp, hold.hp_at = sum, ctx.now end
@@ -801,7 +868,7 @@ local function exit_map(ctx, reason)
         end
         if not tid then
             local best = nil
-            for _, r in ipairs(core.combat.get_threats({ range = CLEAR_BEFORE_PORTAL, limit = 20 }) or {}) do
+            for _, r in ipairs(require("snapshot").threats({ range = CLEAR_BEFORE_PORTAL, limit = 20 }) or {}) do
                 if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and ignore.ignored[r.id]) then
                     if not best or r.distance < best.distance then best = r end
                 end
@@ -1017,7 +1084,7 @@ end
 
 function Bot.stop(reason)
     if not Bot.running then return end
-    if reason == "hotkey" or reason == "harness" then pcall(core.storage.set, "autorun", nil) end
+    if reason ~= "relog did not finish" then pcall(core.storage.set, "autorun", nil) end
     Bot.running = false
     Bot.phase = "idle"
     Bot.status = "stopped: " .. tostring(reason)
@@ -1056,6 +1123,7 @@ function Bot.tick(now)
     Move.mouse_fallback = Store.cfg().movement.mouse_fallback == true
     Move.avoid_danger = Store.cfg().evade.enabled == true
     Move.poll_tracked()
+    Move.poll_sprint(now)
     Act.release_due(now)
     if Bot.release_dodge then
         Bot.release_dodge = false
@@ -1073,6 +1141,11 @@ function Bot.tick(now)
         return
     end
     if input.game_paused then
+        if core.game_ui.is_open("expedition_remnant") == true then
+            if Act.every("close_remnant", 500, now) then core.game_ui.close("expedition_remnant", { queued = true }) end
+            Bot.status = "closing the rune window"
+            return
+        end
         Bot.status = "waiting: game paused"
         return
     end
@@ -1096,6 +1169,9 @@ function Bot.tick(now)
     end
     local ctx = make_ctx(now, me, area)
     if not ctx.pos then return end
+    local okF, in_fog = pcall(deadly_fog, ctx)
+    if not okF then log_once("deadly fog", "Bot: fog check error: " .. tostring(in_fog)) end
+    if okF and in_fog then return end
     if Bot.phase == "map" and Bot.survive_watch(ctx) then return end
     if Bot.phase == "map" and Bot.engage_watch(ctx) then return end
     for _, m in ipairs(Bot.modules) do
@@ -1246,6 +1322,17 @@ function Bot.poll_remote(now)
                     Store.touch()
                     core.log("Bot: device setting " .. k .. " = " .. tostring(val))
                 end
+            elseif action == "lootspot" then
+                local x, y = cmd:match("^%a+%s+(%d+),(%d+)|")
+                if x then
+                    require("bot.modules.loot").add_spot(tonumber(x), tonumber(y))
+                    core.log("Bot: going back for loot at " .. x .. "," .. y)
+                end
+            elseif action == "sprint" then
+                local on = cmd:match("^%a+%s+(%a+)|") == "on"
+                Store.cfg().evade.sprint_travel = on
+                Store.touch()
+                core.log("Bot: sprint travel " .. (on and "on" or "off"))
             elseif action == "mapfilter" then
                 local arg = cmd:match("^%a+%s+(.-)|")
                 if arg then

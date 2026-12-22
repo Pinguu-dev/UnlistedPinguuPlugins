@@ -284,19 +284,9 @@ local function targetable(e)
     return ok and v == true
 end
 
-local quest_marks = nil
-
 local function has_quest(e)
     local okN, n = pcall(e.get_npc, e)
-    if okN and type(n) == "table" and n.has_quest == true then return true end
-    if quest_marks == nil then
-        quest_marks = {}
-        local okM, marks = pcall(core.quests.get_markers)
-        for _, m in ipairs(okM and type(marks) == "table" and marks or {}) do
-            if m.entity_id and not m.hidden then quest_marks[m.entity_id] = true end
-        end
-    end
-    return quest_marks[e:get_id()] == true
+    return okN and type(n) == "table" and n.has_quest == true
 end
 
 local function use(out, e, label, extra)
@@ -320,7 +310,7 @@ local function threat_ok(ctx, r)
 end
 
 local function nearest_threat(ctx, range, check)
-    for _, r in ipairs(core.combat.get_threats({ range = range, limit = 60 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = range, limit = 60 }) or {}) do
         if threat_ok(ctx, r) and (not check or check(r)) then return r end
     end
     return nil
@@ -1289,7 +1279,6 @@ function M.hold_still(ctx)
 end
 
 local function map_scripts(ctx, out)
-    quest_marks = nil
     local logic = AREAS[tostring(ctx.area:get_id() or "")]
     if logic and MAP[logic] then
         local okL, errL = pcall(MAP[logic], ctx, out)
@@ -1301,7 +1290,7 @@ local function map_scripts(ctx, out)
         local lp = lv:get_position()
         if okT and targ == true and lp then
             local mob = nil
-            for _, r in ipairs(core.combat.get_threats({ range = 200, limit = 30 }) or {}) do
+            for _, r in ipairs(require("snapshot").threats({ range = 200, limit = 30 }) or {}) do
                 if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) then
                     local dx, dy = r.x - lp.x, r.y - lp.y
                     if dx * dx + dy * dy < 150 * 150 and (not mob or r.distance < mob.distance) then mob = r end
@@ -1390,8 +1379,97 @@ local function map_scripts(ctx, out)
     end
 end
 
+local QUEST_NPCS = {
+    { path = "Metadata/Monsters/NPC/Torment/TormentNPC", name = "Delwyn" },
+    { ao = "Metadata/NPC/League/Torment/TormentNPC.ao", name = "Delwyn" },
+    { ao = "Metadata/Monsters/AiofeDruidsWife/AiofeDruidsWife.ao", name = "Aoife" },
+    { ao = "Metadata/NPC/League/Incursion/TreasureHunter.ao", name = "the Treasure Hunter" },
+    { ao = "Metadata/NPC/Hideout/JusticeOracleIdentifier/AbyssJusticeOracleIdentifier.ao", name = "the Oracle" },
+    { path = "Metadata/NPC/Four_Endgame/Doryani/DoryaniTowerMapSummon", name = "Doryani" },
+    { path = "Metadata/NPC/Four_Act3/DoryaniEndgameTownAtlasTalk", name = "Doryani", approach = true },
+}
+local NPC_TALK_LIMIT = 3
+local OWN_MODULE_NPCS = { "League/Affliction/ElderMadox", "Monsters/Breach/NPC/ChayulaFarmer" }
+
+local function other_quest_npcs(ctx, present, out)
+    if AREAS[tostring(ctx.area:get_id() or "")] then return end
+    for _, e in ipairs(ents({ kind = "npc", max_distance = 600 })) do
+        local id, p, path = e:get_id(), e:get_position(), tostring(e:get_path() or "")
+        local own = false
+        for _, part in ipairs(OWN_MODULE_NPCS) do own = own or path:find(part, 1, true) ~= nil end
+        if id and p and not own and not present[id] and has_quest(e) then
+            present[id] = true
+            local name = tostring(e:get_name() or "the NPC")
+            local k = st.npcs[id]
+            if not k or k.name ~= name then
+                k = { closest = Move.dist(ctx.pos, p), x = p.x, y = p.y, name = name }
+                st.npcs[id] = k
+                core.log("Bot: quest NPC " .. name .. " wants to talk (" .. path .. ")")
+            end
+            k.done = (st.sends[id] or 0) >= NPC_TALK_LIMIT
+            k.wanted = not k.done
+            if k.wanted and targetable(e) and reachable(p, 8) then use(out, e, "Talking to " .. name, { talk = true }) end
+        end
+    end
+end
+
+local function quest_npcs(ctx, out)
+    st.npcs = st.npcs or {}
+    local dialog = core.npc.get_dialog() ~= nil
+    local present = {}
+    for _, cfg in ipairs(QUEST_NPCS) do
+        for _, e in ipairs(cfg.path and by_path(cfg.path, { range = 600 }) or by_ao(cfg.ao, { range = 600 })) do
+            local id, p = e:get_id(), e:get_position()
+            if id and p and not present[id] then
+                present[id] = true
+                local d = Move.dist(ctx.pos, p)
+                local k = st.npcs[id]
+                if not k then
+                    k = { closest = d }
+                    st.npcs[id] = k
+                    core.log("Bot: quest NPC " .. cfg.name .. " in the map, quest " .. tostring(has_quest(e)) .. ", targetable " .. tostring(targetable(e)))
+                end
+                k.x, k.y, k.name = p.x, p.y, cfg.name
+                k.closest = math.min(k.closest, d)
+                local talks = st.sends[id] or 0
+                if talks > 0 and not dialog and (not has_quest(e) or talks >= NPC_TALK_LIMIT) then k.done = true end
+                k.wanted = not k.done and has_quest(e)
+                if k.wanted and targetable(e) and reachable(p, 8) then
+                    use(out, e, "Talking to " .. cfg.name, { talk = true })
+                elseif cfg.approach and k.closest > 40 and reachable(p, 8) then
+                    live(out, "npc_near_" .. tostring(id), nav_of(e), "Walking to " .. cfg.name, 30)
+                end
+            end
+        end
+    end
+    other_quest_npcs(ctx, present, out)
+    local okI, icons = pcall(core.map.get_icons, { icons = { "NPC" } })
+    for _, i in ipairs(okI and type(icons) == "table" and icons or {}) do
+        local id = i.entity_id
+        if id and not present[id] and not st.npcs[id] then
+            if core.object_manager.get_entity(id) then
+                st.npcs[id] = { done = true, closest = 0, x = i.x, y = i.y, name = "NPC" }
+            elseif reachable(i, 15) then
+                core.log("Bot: NPC on the map at " .. i.x .. "," .. i.y .. ", having a look")
+                st.npcs[id] = { wanted = true, closest = math.huge, x = i.x, y = i.y, name = "the NPC on the map" }
+            end
+        end
+    end
+    for id, k in pairs(st.npcs) do
+        if not present[id] and k.wanted and not k.done and reachable(k, 8) then
+            if Move.dist(ctx.pos, k) <= 40 then
+                k.done = true
+            else
+                live(out, "npc_back_" .. tostring(id), { x = k.x, y = k.y }, "Going back to " .. k.name, 30)
+            end
+        end
+    end
+end
+
 local function scan(ctx)
     local out = {}
+    local okN, errN = pcall(quest_npcs, ctx, out)
+    if not okN then ctx.log_once("quest npcs", "Bot: quest NPC scan error: " .. tostring(errN)) end
     local okM, errM = pcall(map_scripts, ctx, out)
     if not okM then ctx.log_once("map scripts", "Bot: map script error: " .. tostring(errM)) end
     if boss_kneeling() then

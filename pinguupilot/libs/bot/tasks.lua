@@ -130,11 +130,20 @@ local function find(list, key)
 end
 
 local MIN_HOLD_MS = 4000
+local YIELDS = { cleanup = true, monster = true, chest = true, scout = true, prepare = true, standalone = true }
 
 function Tasks.choose(list)
     local now = core.get_update_time()
     local cur = Tasks.current
     local best = list[1]
+    if best and not best.grab and best.module and best.module.id == "expedition" and YIELDS[best.kind] then
+        for _, t in ipairs(list) do
+            if t.grab then
+                best = t
+                break
+            end
+        end
+    end
     if cur then
         local fresh = find(list, cur.key)
         if not fresh then
@@ -146,7 +155,7 @@ function Tasks.choose(list)
             if k ~= "state" and k ~= "chosen_at" then cur[k] = v end
         end
         local held = now - (cur.chosen_at or 0) < MIN_HOLD_MS
-        if best and best.key ~= cur.key and ((best.interrupt and not cur.interrupt) or (not held and best.score > cur.score * SWITCH_MARGIN)) then
+        if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt) or (not held and best.score > cur.score * SWITCH_MARGIN)) then
             best.chosen_at = now
             Tasks.current = best
             return best

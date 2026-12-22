@@ -306,7 +306,7 @@ end
 
 local function threats_near(ctx, loc, radius)
     local range = Move.dist(ctx.pos, loc) + radius + 10
-    local list = core.combat.get_threats({ range = math.min(range, 250), limit = 60 }) or {}
+    local list = require("snapshot").threats({ range = math.min(range, 250), limit = 60 }) or {}
     local out = {}
     for _, r in ipairs(list) do
         if r.id and r.distance and r.distance <= 10 then st.near_once[r.id] = true end
@@ -627,7 +627,7 @@ local function shop(task, ctx)
     if not e then return "fail", "altar gone" end
     local p = e:get_position()
     if p then
-        for _, r in ipairs(core.combat.get_threats({ range = 150, limit = 30 }) or {}) do
+        for _, r in ipairs(require("snapshot").threats({ range = 150, limit = 30 }) or {}) do
             if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) and Move.dist({ x = r.x, y = r.y }, p) < 100 then
                 local okR, ray = pcall(core.nav.raycast, { x = r.x, y = r.y }, p, { layer = "sight" })
                 if not (okR and type(ray) == "table" and ray.blocked == true) then

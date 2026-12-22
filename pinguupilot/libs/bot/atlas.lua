@@ -382,6 +382,7 @@ end
 A.maxed_trees = maxed_trees
 
 local function node_points(n, r)
+    if type(n.atlas_points) == "number" then return n.atlas_points end
     local st = type(n.stats) == "table" and n.stats or nil
     if st then
         return st.map_spawn_atlas_point_doodad_after_boss_kill == 1 and 1 or 0
@@ -401,7 +402,7 @@ function A.point_value(n, maxed)
     local r = P.static_row(n)
     local pts = node_points(n, r)
     if pts <= 0 then return 0 end
-    if maxed and tree_maxed(r, maxed) then return 0 end
+    if type(n.atlas_points) ~= "number" and maxed and r and tree_maxed(r, maxed) then return 0 end
     return pts
 end
 
@@ -483,7 +484,8 @@ local function atlas_points(mc, nodes, tier, blacklist, now)
         local m = dest_memo[n.id]
         if m ~= nil then return m end
         local r = P.static_row(n)
-        m = r ~= nil and node_points(n, r) > 0 and not tree_maxed(r, maxed) and not n.state.completed
+        local known = type(n.atlas_points) == "number"
+        m = (known or r ~= nil) and node_points(n, r) > 0 and (known or not tree_maxed(r, maxed)) and not n.state.completed
         dest_memo[n.id] = m
         return m
     end

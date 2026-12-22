@@ -87,7 +87,7 @@ end
 Move.dist = dist
 
 local function move_skill_key()
-    for _, sk in ipairs(core.skill_book.get_skills() or {}) do
+    for _, sk in ipairs(require("snapshot").skills() or {}) do
         if tostring(sk.id or ""):lower() == "move" then return sk.skill_key or sk.instance_id end
     end
     return nil
@@ -105,6 +105,7 @@ function Move.stop_moving()
 end
 
 function Move.release_all()
+    if Move.sprint_stop then Move.sprint_stop("stopped") end
     pcall(core.combat.cancel_actions)
     tracked = {}
     local key = move_skill_key()
@@ -126,7 +127,37 @@ local function world(cell)
     return core.nav.grid_to_world(cell.x, cell.y)
 end
 
+local FENCE_LIFE_MS = 400
+local ROLL_LENGTH = 20
+local fence = nil
+
+function Move.set_fence(f)
+    fence = f
+end
+
+function Move.fenced(cell)
+    if not fence or core.get_update_time() - fence.at > FENCE_LIFE_MS then return false end
+    return (cell.x - fence.x) ^ 2 + (cell.y - fence.y) ^ 2 > fence.r * fence.r
+end
+
+local function inside_fence(cell)
+    if not Move.fenced(cell) then return cell end
+    local dx, dy = cell.x - fence.x, cell.y - fence.y
+    local k = fence.r / math.sqrt(dx * dx + dy * dy)
+    return { x = math.floor(fence.x + dx * k + 0.5), y = math.floor(fence.y + dy * k + 0.5) }
+end
+
+local function roll_leaves_fence(pos, cell)
+    local dx, dy = cell.x - pos.x, cell.y - pos.y
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len < 0.5 then return Move.fenced(pos) end
+    local land = { x = pos.x + dx / len * ROLL_LENGTH, y = pos.y + dy / len * ROLL_LENGTH }
+    if not Move.fenced(land) then return false end
+    return (land.x - fence.x) ^ 2 + (land.y - fence.y) ^ 2 >= (pos.x - fence.x) ^ 2 + (pos.y - fence.y) ^ 2
+end
+
 function Move.issue(cell)
+    cell = inside_fence(cell)
     local w = world(cell)
     if not w then return false, "no_world_point" end
     for _, t in ipairs(tracked) do
@@ -203,6 +234,9 @@ local function request_path(from, to, key)
     end
     if not j then
         goal = nil
+        local okS, sr = pcall(core.nav.is_reachable, { x = math.floor(to.x), y = math.floor(to.y) }, 20, { links = true })
+        core.log(string.format("Bot: no way from %.0f,%.0f to %.0f,%.0f (tried %.0f,%.0f, reachable %s): %s", from.x, from.y, to.x, to.y, dest.x, dest.y,
+            tostring(okS and sr), tostring(why)))
         return false, why
     end
     job = j
@@ -381,6 +415,154 @@ end
 
 line_of = clear_line
 
+local SPRINT_GOAL_GAP = 30
+local SPRINT_EXPIRE_MS = 150
+local SPRINT_START_MS = 1500
+local SPRINT_RETRY_MS = 5000
+local sprint = { on = false, wanted_at = -math.huge, started_at = 0, seen = false, fails = 0, blocked_until = -math.huge, ended = nil }
+
+local SPRINT_MIN_LEG = 100
+local SPRINT_MIN_GAIN = 40
+local SPRINT_BAN_MS = 20000
+
+local function path_left(pos)
+    if not path or #path == 0 then return nil end
+    local bi, bd = 1, math.huge
+    for i, p in ipairs(path) do
+        local d = dist(pos, p)
+        if d < bd then bi, bd = i, d end
+    end
+    local sum = bd
+    for i = bi, #path - 1 do sum = sum + dist(path[i], path[i + 1]) end
+    return sum
+end
+
+local function sprint_leg(pos)
+    if not path then return nil end
+    local bi, bd = 1, math.huge
+    for i, p in ipairs(path) do
+        local d = dist(pos, p)
+        if d < bd then bi, bd = i, d end
+    end
+    local best = nil
+    for i = bi, #path do
+        if path[i].via then break end
+        local d = dist(pos, path[i])
+        if d >= SPRINT_MIN_LEG then
+            if clear_line(pos, path[i]) then best = path[i] end
+            break
+        end
+    end
+    return best
+end
+
+function Move.sprint_stop(why)
+    if not sprint.on then return end
+    local ok, r = pcall(core.movement.set_sprint_held, false, { force = true })
+    if sprint.key then
+        core.combat.release_skill(sprint.key, { queued = true })
+        sprint.key = nil
+    end
+    if not ok or not r then return end
+    sprint.on = false
+    if sprint.ended ~= why then
+        sprint.ended = why
+        core.log("Bot: sprint ended: " .. tostring(why))
+    end
+end
+
+function Move.poll_sprint(now)
+    if sprint.on and now - sprint.wanted_at > SPRINT_EXPIRE_MS then Move.sprint_stop("not travelling") end
+end
+
+local function enemy_close(ctx, range)
+    local rows = require("snapshot").threats({ range = range, limit = 20 })
+    if not rows then return true end
+    for _, r in ipairs(rows) do
+        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and ctx.bot and ctx.bot.is_ignored(r.id))
+            and not (r.entity and tostring(r.entity:get_path() or ""):find("TormentedSpirits", 1, true)) then
+            return true
+        end
+    end
+    return false
+end
+
+local function sprint_step(ctx, pos, target, cell, ev)
+    if not ev.sprint_travel or type(core.movement.set_sprint_held) ~= "function" then
+        Move.sprint_stop("switched off")
+        return false
+    end
+    if fence and ctx.now - fence.at <= FENCE_LIFE_MS then
+        Move.sprint_stop("boss arena")
+        return false
+    end
+    if dist(pos, cell) < SPRINT_GOAL_GAP then
+        Move.sprint_stop("close to the goal")
+        return false
+    end
+    if enemy_close(ctx, tonumber(ev.sprint_range) or 80) then
+        Move.sprint_stop("enemy near")
+        return false
+    end
+    sprint.wanted_at = ctx.now
+    if sprint.on then
+        local left = path_left(pos)
+        if left and sprint.left and ctx.now - sprint.started_at > 1000 then
+            sprint.best = math.min(sprint.best or sprint.left, left)
+            if left > sprint.best + 15 or (ctx.now - sprint.started_at > 2000 and sprint.left - sprint.best < SPRINT_MIN_GAIN) then
+                sprint.blocked_until = ctx.now + SPRINT_BAN_MS
+                Move.sprint_stop("not getting closer")
+                return false
+            end
+        end
+        local okS, s = pcall(core.movement.get_sprint_state)
+        s = okS and type(s) == "table" and s or {}
+        if sprint.key and s.is_sprinting then
+            core.combat.release_skill(sprint.key, { queued = true })
+            sprint.key = nil
+        end
+        if s.is_sprinting then
+            if not sprint.seen then core.log(string.format("Bot: sprint started after %.0f ms", ctx.now - sprint.started_at)) end
+            sprint.seen = true
+            sprint.fails = 0
+            return true
+        end
+        if not sprint.seen and ctx.now - sprint.started_at < (s.can_sprint and SPRINT_START_MS * 2 or SPRINT_START_MS) then
+            if s.held == false then pcall(core.movement.set_sprint_held, true, { force = true }) end
+            return true
+        end
+        if not sprint.seen then
+            local an = ctx.me:get_animation()
+            core.log(string.format("Bot: sprint start missed: held=%s can=%s blocked=%s moved=%.0f anim=%s last=%s", tostring(s.held), tostring(s.can_sprint), tostring(s.blocked),
+                sprint.from and dist(pos, sprint.from) or -1, tostring(an and an.name), tostring(Move.last_action)))
+            sprint.fails = sprint.fails + 1
+            if sprint.fails >= 3 then
+                sprint.fails = 0
+                sprint.blocked_until = ctx.now + SPRINT_RETRY_MS
+            end
+        end
+        Move.sprint_stop(sprint.seen and "interrupted" or "did not start")
+        return false
+    end
+    if ctx.now < sprint.blocked_until or dist(pos, target) <= 12 then return false end
+    if ctx.pilot and ctx.pilot.casting and ctx.pilot.casting() then return false end
+    local okD, dr = pcall(core.movement.get_dodge_roll)
+    if not (okD and type(dr) == "table" and dr.ready and clear_line(pos, target)) then return false end
+    local leg = sprint_leg(pos)
+    if not leg then return false end
+    if not Move.roll(ctx, leg, 350, true, true) then return false end
+    local okH, r = pcall(core.movement.set_sprint_held, true, { force = true })
+    if not (okH and r) then
+        if sprint.key then core.combat.release_skill(sprint.key, { queued = true }) end
+        sprint.key = nil
+        return true
+    end
+    sprint.on, sprint.seen, sprint.started_at = true, false, ctx.now
+    sprint.from = { x = pos.x, y = pos.y }
+    sprint.left, sprint.best = path_left(pos), nil
+    return true
+end
+
 function Move.to(ctx, cell, key, opts)
     opts = opts or {}
     if not cell or not cell.x or not cell.y or math.abs(cell.x) > 100000 or math.abs(cell.y) > 100000 then
@@ -506,22 +688,10 @@ function Move.to(ctx, cell, key, opts)
         return "moving"
     end
     local ev = ctx.cfg and ctx.cfg.evade
-    if ev and ev.roll_travel and Move.rolling then
-        local okA, now_roll = pcall(core.movement.get_dodge_roll)
-        if okA and type(now_roll) == "table" and now_roll.active and now - Move.rolling < 1500 then
-            Move.status = "dodge rolling"
-            return "moving"
-        end
-        if now - Move.rolling > 150 then
-            Move.rolling = nil
-            waypoint = nil
-        end
-    end
-    if ev and ev.roll_travel and dist(pos, target) > 7 and dist(pos, cell) > 12 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
+    local sprinting = ev ~= nil and sprint_step(ctx, pos, target, cell, ev)
+    if ev and not sprinting and ev.roll_travel and dist(pos, target) > 12 and dist(pos, cell) > 15 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
         local okD, dr = pcall(core.movement.get_dodge_roll)
         if okD and type(dr) == "table" and dr.ready and clear_line(pos, target) and Move.roll(ctx, target, 350, true) then
-            Move.rolling = now
-            Move.travel_rolls = (Move.travel_rolls or 0) + 1
             Move.status = "dodge rolling"
             return "moving"
         end
@@ -563,7 +733,7 @@ function Move.to(ctx, cell, key, opts)
         waypoint = { x = target.x, y = target.y }
         issued_at = now
     end
-    Move.status = "moving" .. (stuck and (" (" .. stuck .. ")") or "")
+    Move.status = (sprinting and "sprinting" or "moving") .. (stuck and (" (" .. stuck .. ")") or "")
     return "moving"
 end
 
@@ -578,7 +748,7 @@ local dodge = nil
 local function dodge_skill(now)
     if dodge and now - dodge.at < 30000 then return dodge.skill end
     dodge = { at = now }
-    for _, sk in ipairs(core.skill_book.get_skills() or {}) do
+    for _, sk in ipairs(require("snapshot").skills() or {}) do
         local id = tostring(sk.id or "") .. " " .. tostring(sk.name or "")
         if id:find("Dodge", 1, true) or id:find("dodge", 1, true) then
             dodge.skill = sk
@@ -588,9 +758,10 @@ local function dodge_skill(now)
     return dodge.skill
 end
 
-function Move.roll(ctx, cell, gap, quiet)
+function Move.roll(ctx, cell, gap, quiet, keep)
     local now = ctx.now
     if now - (Move.roll_at or -math.huge) < (gap or ROLL_GAP_MS) then return false end
+    if roll_leaves_fence(ctx.pos, cell) then return false end
     Move.roll_at = now
     local w = world(cell)
     local c = Move.context()
@@ -600,7 +771,11 @@ function Move.roll(ctx, cell, gap, quiet)
         if r then
             Move.track(r.ticket, "roll")
             local rid = r.instance_id or sk.instance_id or sk.skill_key
-            if rid then core.combat.release_skill(rid, { queued = true }) end
+            if rid and keep then
+                sprint.key = rid
+            elseif rid then
+                core.combat.release_skill(rid, { queued = true })
+            end
             Move.roll_skill = rid
             if not quiet then core.log("Bot: dodge roll through a blockage") end
             return true
@@ -696,6 +871,7 @@ function Move.stop_roll()
 end
 
 function Move.urgent(ctx, cell)
+    cell = inside_fence(cell)
     local w = world(cell)
     if not w then return false end
     local keep = {}

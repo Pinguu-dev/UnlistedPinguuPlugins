@@ -146,7 +146,7 @@ end
 
 local function guards(p)
     local best, bd = nil, math.huge
-    for _, r in ipairs(core.combat.get_threats({ range = GUARD_RANGE + 60, limit = 30 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = GUARD_RANGE + 60, limit = 30 }) or {}) do
         if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false then
             local dx, dy = r.x - p.x, r.y - p.y
             if dx * dx + dy * dy <= GUARD_RANGE * GUARD_RANGE and r.distance < bd then best, bd = r, r.distance end

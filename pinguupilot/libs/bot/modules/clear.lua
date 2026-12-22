@@ -437,7 +437,7 @@ local function request_nearby(ctx, c)
     local use_dist = (c.nearby_distance or 0) > 0
     local maxd = use_dist and c.nearby_distance or 200
     Trace.log("clear get_threats")
-    local rows = core.combat.get_threats({ range = maxd, limit = NEARBY_CAP }) or {}
+    local rows = require("snapshot").threats({ range = maxd, limit = NEARBY_CAP }) or {}
     local cand = {}
     for _, r in ipairs(rows) do
         if r.id and r.entity and not r.minion and (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false

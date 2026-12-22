@@ -16,6 +16,8 @@ local function worth(t, max)
     return (tonumber(v) or 0) * S.EXTRA_WEIGHT
 end
 
+S.worth = worth
+
 function S.start(params)
     if type(core.league.expedition.solve) ~= "function" then return nil, "unavailable" end
     if #(params.forbiddenTargetIndices or {}) > 0 then return nil, "forbidden relics" end

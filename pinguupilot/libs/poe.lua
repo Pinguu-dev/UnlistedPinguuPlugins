@@ -324,7 +324,7 @@ end
 
 function Poe.getSkills()
     return cached("skills", function()
-        return core.skill_book.get_skills() or {}
+        return require("snapshot").skills() or {}
     end)
 end
 
@@ -406,7 +406,7 @@ end
 function Poe.getPotentialCombatTargets(range)
     return cached("targets:" .. tostring(range or 120), function()
         local out = {}
-        for _, row in ipairs(core.combat.get_threats{ range = range or 120, limit = 60 } or {}) do
+        for _, row in ipairs(require("snapshot").threats{ range = range or 120, limit = 60 } or {}) do
             if row.entity and row.targetable ~= false and row.entity:cannot_be_damaged() ~= true then out[#out + 1] = Poe.wrap(row.entity, row) end
         end
         return out

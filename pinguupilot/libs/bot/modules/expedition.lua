@@ -1,6 +1,7 @@
 local Move = require("bot.move")
 local P = require("bot.expedition.planner")
 local S = require("bot.expedition.solve")
+local Exact = require("bot.expedition.exact")
 local Store = require("bot.store")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then EF = nil end
@@ -15,7 +16,7 @@ local M = {
         enabled = true, min_slots = 0, max_slots = 0, remnant_timeout = 180, leave_empty_logbook = true,
         reroll = false, reroll_below = 0, auto_pref_min = 0, auto_black_max = 0,
         preference = "", blacklist = "", relic_always = "", relic_preferred = "", relic_blacklist = "", skip_targets = {},
-        show_plan = true, sublevels = false, chain_wait = 3, algorithm = P.DEFAULT_ALGORITHM,
+        show_plan = true, sublevels = false, chain_wait = 3, exact_seconds = 5, grab_range = 30, algorithm = P.DEFAULT_ALGORITHM,
     },
     priorities = {
         { key = "expedition", label = "Runes of Aldur", default = 1.4 },
@@ -537,7 +538,7 @@ local function snapshot(ctx)
             if a == nil then a = r.state end
             local row = {
                 id = id, entity = e, pos = p, state = a, sockets = r.sockets, takeable = r.takeable, chosen = r.chosen,
-                panel_open = r.panel_open, can_reroll = r.can_reroll, size = size_of(e), targetable = targetable(e), distance = dist(ctx.pos, p),
+                panel_open = r.panel_open, can_reroll = r.can_reroll, size = 0, targetable = targetable(e), distance = dist(ctx.pos, p),
             }
             s.remnants[#s.remnants + 1] = row
             s.by_id[id] = row
@@ -1140,12 +1141,157 @@ local function classify_unprepared(ctx, s, fp)
     end
 end
 
+local ENGAGE_SCORE = 15000
+local ENGAGE_IDLE_MS = 30000
+
+local REWARD_WAIT_MS = 4000
+local REWARD_LAST_MS = 1500
+local REWARD_RADIUS = 40
+
+local function new_items(pos, seen, record)
+    local fresh = 0
+    for _, e in ipairs(core.object_manager.get_entities({ kind = "item" }) or {}) do
+        local id = id_of(e)
+        local p = id and not seen[id] and pos_of(e)
+        if p and dist(p, pos) <= REWARD_RADIUS then
+            fresh = fresh + 1
+            if record then seen[id] = true end
+        end
+    end
+    return fresh
+end
+
+local function engage(ctx, id)
+    if st.engaged and st.engaged.id == id then return end
+    st.engaged = { id = id, busy_at = ctx.now, items = {} }
+    core.log("Bot: Expedition staying at rune remnant " .. tostring(id) .. " until its reward is taken")
+end
+
+local function watch_rewards(ctx, s)
+    st.rewards = st.rewards or {}
+    for _, r in ipairs(s.remnants) do
+        local w = st.rewards[r.id]
+        if r.state == 6 and r.distance <= 120 then
+            if not w then
+                w = {}
+                st.rewards[r.id] = w
+            end
+            new_items(r.pos, w, true)
+        elseif w and (r.state == 7 or r.state == 8) then
+            st.rewards[r.id] = nil
+            if r.distance <= 80 then
+                core.log("Bot: Expedition rune reward of " .. tostring(r.id) .. " taken, waiting for its loot")
+                st.engaged = { id = r.id, busy_at = ctx.now, items = w, reward = true }
+            end
+        end
+    end
+end
+
+local function engaged_remnant(ctx, s)
+    local g = st.engaged
+    if not g then return nil end
+    local r = s.by_id[g.id]
+    local why
+    if r and (r.state == 7 or r.state == 8) then
+        g.done_at = g.done_at or ctx.now
+        if new_items(r.pos, g.items, true) > 0 then
+            g.dropped_at = ctx.now
+        end
+        if g.dropped_at and ctx.now - g.dropped_at > REWARD_LAST_MS then
+            why = "reward dropped"
+        elseif not g.dropped_at and ctx.now - g.done_at > REWARD_WAIT_MS then
+            why = "finished, no loot dropped"
+        end
+    elseif not g.reward and (st.declined[g.id] or st.class[g.id] == "Expedition") then
+        why = "given up"
+    elseif r and r.state ~= g.state then
+        core.log("Bot: Expedition rune remnant " .. tostring(g.id) .. " state " .. tostring(g.state) .. " -> " .. tostring(r.state))
+        g.state, g.busy_at = r.state, ctx.now
+    elseif ctx.now - g.busy_at > ENGAGE_IDLE_MS then
+        why = "nothing happened for 30 s"
+    end
+    if not why and r and not g.done_at then new_items(r.pos, g.items, true) end
+    if why then
+        core.log("Bot: Expedition leaving rune remnant " .. tostring(g.id) .. ": " .. why)
+        st.engaged = nil
+        return nil
+    end
+    return r
+end
+
+local GRAB_SCORE = 30000
+local GRAB_LIMIT_MS = 4000
+local GRAB_PAUSE_MS = 8000
+local GRAB_MIN_POOL = 0.4
+
+local pool_share = require("bot.act").pool_share
+
+local function nearest_grab(ctx, s)
+    local range = tonumber(ctx.mcfg(M.id).grab_range) or 30
+    if range <= 0 or pool_share(ctx.me) < GRAB_MIN_POOL then return nil end
+    st.grabs = st.grabs or {}
+    local best, bd = nil, range
+    local function consider(id, e, p, label)
+        local g = st.grabs[id]
+        if g and g.skip_until and ctx.now < g.skip_until then return end
+        local d = dist(ctx.pos, p)
+        if d <= bd and reachable(ctx, p, 8) then best, bd = { id = id, entity = e, pos = p, label = label }, d end
+    end
+    for _, c in ipairs(scan(ctx).chests) do
+        if targetable(c.entity) then consider(c.id, c.entity, c.pos, "Opening Expedition chest") end
+    end
+    for _, r in ipairs(s.remnants) do
+        if r.targetable and r.state == 6 then consider(r.id, r.entity, r.pos, "Taking rune reward") end
+    end
+    return best
+end
+
+local function run_grab(task, ctx)
+    local id = task.entity_id
+    local function finish(note)
+        ctx.bot.hold_combat_until = nil
+        return "done", note
+    end
+    local e = core.object_manager.get_entity(id)
+    if not e then return finish("gone") end
+    local okO, opened = pcall(e.is_opened, e)
+    st.grabs = st.grabs or {}
+    local g = st.grabs[id]
+    if (okO and opened == true) or not targetable(e) then return finish("taken") end
+    if not g or ctx.now - g.last > 1000 then
+        g = { at = ctx.now }
+        st.grabs[id] = g
+    end
+    g.last = ctx.now
+    if ctx.now - g.at > GRAB_LIMIT_MS then
+        g.skip_until = ctx.now + GRAB_PAUSE_MS
+        core.log("Bot: Expedition " .. path_of(e) .. " did not open while fighting, trying again later")
+        return finish("fighting first")
+    end
+    if pool_share(ctx.me) < GRAB_MIN_POOL then return finish("too little life") end
+    ctx.bot.hold_combat_until = ctx.now + 200
+    local res, why = ctx.act.interact(ctx, e, task.key, { retry_ms = 500, force = true })
+    if res == "fail" then
+        g.skip_until = ctx.now + GRAB_PAUSE_MS
+        return finish(tostring(why))
+    end
+    return "running", res
+end
+
 local function refresh(ctx)
     local mc = ctx.mcfg(M.id)
     local s = snapshot(ctx)
     local out = {}
     local prio = ctx.priority("expedition")
     reconcile(ctx, s)
+    watch_rewards(ctx, s)
+    local grab = nearest_grab(ctx, s)
+    if grab then
+        out[#out + 1] = {
+            key = "exped_grab:" .. grab.id, kind = "grab", label = grab.label, entity_id = grab.id, cell = grab.pos,
+            interrupt = true, grab = true, repeatable = true, score = GRAB_SCORE,
+        }
+    end
     local logbook = in_logbook(ctx)
     for _, m in ipairs(s.markers) do
         if m.type and marker_enabled(mc, m.type) then
@@ -1155,7 +1301,11 @@ local function refresh(ctx)
     for _, d in ipairs(s.detonators) do
         st.closest[d.id] = math.min(st.closest[d.id] or math.huge, d.distance)
     end
-    if not logbook then
+    local chain_open = false
+    for _, x in ipairs(s.exc) do
+        if chain_pending(x.index) and not st.skipped[x.index] then chain_open = true end
+    end
+    if not logbook and not chain_open then
         local best, bd = nil, math.huge
         local function consider(id, p)
             if (st.closest[id] or math.huge) <= SCOUT_DISTANCE then return end
@@ -1196,7 +1346,7 @@ local function refresh(ctx)
         if targetable(c.entity) then
             out[#out + 1] = {
                 key = "exped_chest:" .. c.id, kind = "chest", label = "Expedition Chest", entity_id = c.id, cell = c.pos,
-                score = ctx.score(BASE, prio),
+                score = ctx.score(BASE, prio * 2),
             }
         end
     end
@@ -1272,10 +1422,12 @@ local function refresh(ctx)
             nearest_standalone, nsd = r, r.distance
         end
     end
+    local held = engaged_remnant(ctx, s)
+    if held then nearest_standalone = held end
     if nearest_standalone then
         out[#out + 1] = {
             key = "exped_standalone:" .. nearest_standalone.id, kind = "standalone", label = "Runes of Aldur", entity_id = nearest_standalone.id,
-            cell = nearest_standalone.pos, score = ctx.score(BASE, prio),
+            cell = nearest_standalone.pos, score = held and (st.engaged.done_at and 1 or ENGAGE_SCORE) or ctx.score(BASE, prio), interrupt = held ~= nil, grab = held ~= nil, repeatable = true,
         }
     end
     if primary and (resumed or (content and not detonation_started(primary.entity))) then
@@ -1412,7 +1564,7 @@ end
 
 local function clear_around(ctx, task, r)
     local best, bd = nil, math.huge
-    for _, t in ipairs(core.combat.get_threats({ range = 250, limit = 60 }) or {}) do
+    for _, t in ipairs(require("snapshot").threats({ range = 250, limit = 60 }) or {}) do
         if (t.health_percent == nil or t.health_percent > 0) and t.id and not ctx.bot.is_ignored(t.id) and not is_spirit(t.entity and path_of(t.entity)) then
             local p = { x = t.x, y = t.y }
             if dist(p, r.pos) <= CLEAR_RADIUS and reachable(ctx, p, 0) and t.distance < bd then best, bd = { id = t.id, pos = p }, t.distance end
@@ -1424,7 +1576,7 @@ end
 
 local function blocking_mobs(r)
     local n = 0
-    for _, t in ipairs(core.combat.get_threats({ range = 250, limit = 60 }) or {}) do
+    for _, t in ipairs(require("snapshot").threats({ range = 250, limit = 60 }) or {}) do
         if (t.health_percent == nil or t.health_percent > 0) and dist({ x = t.x, y = t.y }, r.pos) <= CLEAR_RADIUS then n += 1 end
     end
     return n
@@ -1528,6 +1680,7 @@ local function run_prepare(task, ctx, id, force)
     end
     if not panel then return interact(ctx, task, r.entity, "open", "Opening expedition remnant panel") end
     set_class(id, classify_prepared(ctx, s, r))
+    if st.class[id] == "Standalone" then engage(ctx, id) end
     close_panel()
     return "done", "remnant prepared"
 end
@@ -1537,6 +1690,10 @@ local function run_standalone(task, ctx, id)
     local r = s.by_id[id]
     if not r then return "done", "remnant gone" end
     local lootable = r.state == 6 and r.targetable
+    if st.engaged and st.engaged.id == id then
+        if blocking_mobs(r) > 0 then st.engaged.busy_at = ctx.now end
+        if r.state ~= 1 and r.state ~= 2 and not lootable then return clear_around(ctx, task, r) end
+    end
     if not lootable and (not actionable(r.state) or st.class[id] ~= "Standalone") then return "done", "not a standalone remnant" end
     local state = r.state
     local mobs = (state == 0 or state == 5) and blocking_mobs(r) or 0
@@ -1564,6 +1721,7 @@ local function run_standalone(task, ctx, id)
         local p = st.prog[id]
         if p and p.last_start and ctx.now - p.last_start < START_INTERVAL_MS then return "running", "Waiting to detonate expedition remnant" end
         mark_started(id)
+        engage(ctx, id)
         st.prog[id].last_start = ctx.now
         local res, why = core.league.expedition.start_encounter(r.entity)
         if not res then
@@ -1702,8 +1860,35 @@ local function resume_plan(ps, ctx)
     return "running", string.format("Planning expedition placement (%s %d%%)", P.algorithm_name(job.algorithm), pct)
 end
 
-local function resume_solve(ps)
+local EXACT_SLICE_MS = 6
+
+local function finish_exact(ps, job)
+    local e = job.exact
+    local r = e.last
+    ps.solve = nil
+    local plan = job.plan
+    if r and r.value > plan.totalValue + 0.01 then
+        local better = S.plan(Exact.best(e), job.params)
+        if #better.placements > 0 then
+            better.algorithm = "solve_exact"
+            plan = better
+        end
+    end
+    set_plan(plan, job.at_build, job.index)
+    core.log(string.format("Bot: Expedition exact search: %.1f -> %.1f of at most %.1f ex%s (%d cells, %d targets, %d nodes, %.0f ms%s)", job.plan.totalValue,
+        plan.totalValue, r and r.bound or 0, r and r.optimal and ", proven optimal" or "", e.count, e.targets, r and r.nodes or 0, e.used,
+        r and r.reason and (", " .. tostring(r.reason)) or ""))
+end
+
+local function resume_exact(ps, job, slice)
+    local r, why = Exact.step(job.exact, slice or EXACT_SLICE_MS)
+    if not r then core.log_warning("Bot: Expedition exact search failed: " .. tostring(why)) end
+    if not r or r.optimal or r.reason or core.get_update_time() >= job.exact_until then finish_exact(ps, job) end
+end
+
+local function resume_solve(ps, slice)
     local job = ps.solve
+    if job.exact then return resume_exact(ps, job, slice) end
     local ok, r = pcall(job.handle.poll, job.handle)
     if not ok or type(r) ~= "table" or r.error then
         ps.solve = nil
@@ -1712,16 +1897,26 @@ local function resume_solve(ps)
         return
     end
     if not r.done then return end
-    ps.solve = nil
     local plan = S.plan(r.best or {}, job.params)
     if #plan.placements == 0 then
+        ps.solve = nil
         ps.no_solve = true
         core.log_warning("Bot: Expedition solve found no route")
         return
     end
-    set_plan(plan, job.at_build, job.index)
     core.log(string.format("Bot: Expedition plan (solve): %d explosives, %d remnants, value %.1f of at most %.1f ex%s", #plan.placements, plan.runes,
         plan.totalValue, r.bound or 0, r.optimal and ", optimal" or ""))
+    local seconds = tonumber(Store.module(M.id).exact_seconds) or 5
+    if not r.optimal and seconds > 0 then
+        local okE, exact, why = pcall(Exact.start, plan, job.params, S.worth, check_cells)
+        if okE and exact then
+            job.plan, job.exact, job.exact_until = plan, exact, core.get_update_time() + seconds * 1000
+            return
+        end
+        core.log("Bot: Expedition exact search not usable: " .. tostring(okE and why or exact))
+    end
+    ps.solve = nil
+    set_plan(plan, job.at_build, job.index)
 end
 
 local function run_expedition(task, ctx)
@@ -1909,7 +2104,6 @@ end
 
 local ORBIT_RADIUS = 10
 local HOLD_RADIUS = 25
-local HOLD_REMNANT = 45
 
 local function orbit(ctx, task, center, label)
     local o = st.orbit
@@ -1965,7 +2159,7 @@ local function follow_chain(ctx, task, s, c)
     end
     local wait = (tonumber(ctx.mcfg(M.id).chain_wait) or 3) * 1000
     for _, r in ipairs(s.remnants) do
-        if (r.state == 3 or r.state == 4) and dist(r.pos, cell) <= HOLD_REMNANT then
+        if (r.state == 3 or r.state == 4) and dist(r.pos, cell) <= explosion_range(ctx) then
             wait = wait * 3
             break
         end
@@ -1997,6 +2191,37 @@ function M.in_sublevel(ctx)
     end
     st.sub = { at = ctx.now, v = v }
     return v
+end
+
+local RUNNING_IDLE_MS = 30000
+
+local function running_remnant(ctx, members)
+    st.running = st.running or {}
+    local best, bd = nil, math.huge
+    for _, m in ipairs(members) do
+        local r = m.r
+        if r.state == 5 then
+            local g = st.running[r.id]
+            if not g then
+                g = {}
+                st.running[r.id] = g
+                core.log("Bot: Expedition rune " .. tostring(r.id) .. " is running, staying there until it is finished")
+            end
+            if not g.ignored then
+                if r.distance > 25 or blocking_mobs(r) > 0 then g.idle_at = nil else g.idle_at = g.idle_at or ctx.now end
+                if g.idle_at and ctx.now - g.idle_at > RUNNING_IDLE_MS then
+                    g.ignored = true
+                    core.log("Bot: Expedition rune " .. tostring(r.id) .. " does not continue, going on without it")
+                elseif reachable(ctx, r.pos, 8) and r.distance < bd then
+                    best, bd = r, r.distance
+                end
+            end
+        elseif st.running[r.id] then
+            core.log("Bot: Expedition rune " .. tostring(r.id) .. " is now in state " .. tostring(r.state))
+            st.running[r.id] = nil
+        end
+    end
+    return best
 end
 
 local function run_cleanup(task, ctx)
@@ -2037,6 +2262,11 @@ local function run_cleanup(task, ctx)
             return interact(ctx, task, m.r.entity, "loot:" .. m.r.id, "Taking expedition remnant reward")
         end
     end
+    local busy = running_remnant(ctx, members)
+    if busy then
+        if chain and chain.hold then chain.hold.at = ctx.now end
+        return clear_around(ctx, task, busy)
+    end
     if chain then return follow_chain(ctx, task, s, chain) end
     local list = live_explosives(s, exc.det, exc, placement_range(ctx))
     local fr = chain_frontier(list)
@@ -2070,6 +2300,7 @@ function M.run(task, ctx)
     if task.kind == "standalone" then return run_standalone(task, ctx, task.entity_id) end
     if task.kind == "expedition" then return run_expedition(task, ctx) end
     if task.kind == "cleanup" then return run_cleanup(task, ctx) end
+    if task.kind == "grab" then return run_grab(task, ctx) end
     local e = core.object_manager.get_entity(task.entity_id)
     if not e then return "done", "gone" end
     if task.kind == "monster" then
@@ -2108,7 +2339,7 @@ end
 
 function M.overlay(theme)
     if st.preview then
-        if st.preview.solve then resume_solve(st.preview) else st.preview = nil end
+        if st.preview.solve then resume_solve(st.preview, 1) else st.preview = nil end
     end
     local v = st.view
     if not v or Store.module(M.id).show_plan == false then return end
@@ -2239,6 +2470,8 @@ function M.settings(mc, W)
     end
     if preview_note then core.ui.kit.text(preview_note, { muted = true }) end
     W.number(mc, "chain_wait", "Wait after an explosion", { min = 1, max = 15, unit = "s", detail = "Circles the crater this long for monsters before going to the next one; three times as long while a rune remnant there is still armed" })
+    W.number(mc, "exact_seconds", "Exact route search", { min = 0, max = 30, unit = "s", detail = "After the fast solver: searches for a better route or proves the found one is the best. Ends early once it is proven; 0 = off" })
+    W.number(mc, "grab_range", "Open chests and runes first within", { min = 0, max = 80, unit = "cells", detail = "Attacks pause for the moment it takes to open Expedition chests and rune rewards this close, even in a fight. Skipped below 40 % life and shield; 0 = off" })
     W.toggle(mc, "sublevels", "Enter Expedition sub-levels", "Sulphur Mines, Gilded Deposit and the like. Off: never enters them and the planner spends no explosives on their entrances")
     W.number(mc, "auto_pref_min", "Auto-fill: preferred from", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at least this go to the preferred list; 0 = leave it alone" })
     W.number(mc, "auto_black_max", "Auto-fill: blacklist up to", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at most this go to the blacklist; 0 = leave it alone" })

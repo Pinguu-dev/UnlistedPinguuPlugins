@@ -351,7 +351,7 @@ local function run_stabiliser(task, ctx)
         end
     end
     local best, bd = nil, math.huge
-    for _, r in ipairs(core.combat.get_threats({ range = 200, limit = 40 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = 200, limit = 40 }) or {}) do
         local d = Move.dist({ x = r.x, y = r.y }, loc)
         if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) and d <= STAB_RADIUS and d < bd then
             best, bd = r, d

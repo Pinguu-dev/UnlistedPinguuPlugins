@@ -37,6 +37,11 @@ local SCAN_MS = 300
 local BOSS_SCAN_MS = 1000
 local MAX_TRIES = 8
 local PICKUP_RANGE = 14
+local GRAB_RANGE = 40
+local GRAB_MIN_POOL = 0.4
+local MEMORY_KEY = "loot_memory"
+local MEMORY_MAX_S = 600
+local SPOT_ID = 900000001
 local GOLD_NEAR = 10
 local GOLD_OVERSHOOT = 20
 local BOSS_LOOT_DISTANCE = 60
@@ -254,11 +259,49 @@ local function scan(ctx, mc)
     end
 end
 
+local function restore_memory(ctx)
+    if st.restored then return end
+    st.restored = true
+    local ok, v = pcall(core.storage.get, MEMORY_KEY)
+    if not ok or type(v) ~= "table" or v.area ~= ctx.area:get_id() or os.time() - (v.at or 0) > MEMORY_MAX_S then return end
+    local n = 0
+    for _, f in ipairs(v.list or {}) do
+        if f.id and not st.memory[f.id] then
+            st.memory[f.id] = { id = f.id, x = f.x, y = f.y, name = f.name, why = f.why, value = f.value, item = { width = f.w, height = f.h } }
+            n = n + 1
+        end
+    end
+    if n > 0 then core.log("Bot: remembering " .. n .. " items left on the ground") end
+end
+
+local function save_memory(ctx)
+    local list, sig = {}, {}
+    for id, f in pairs(st.memory) do
+        if not st.used[id] and not ctx.tasks.blacklist["loot:" .. id] then
+            local it = f.item
+            list[#list + 1] = { id = id, x = f.x, y = f.y, name = tostring(f.name), why = tostring(f.why), value = tonumber(f.value), w = it and it.width or 1, h = it and it.height or 1 }
+            sig[#sig + 1] = tostring(id)
+        end
+    end
+    table.sort(sig)
+    local key = table.concat(sig, ",")
+    if key == st.saved then return end
+    st.saved = key
+    pcall(core.storage.set, MEMORY_KEY, { area = ctx.area:get_id(), at = os.time(), list = list })
+end
+
+function M.add_spot(x, y)
+    st.memory[SPOT_ID] = { id = SPOT_ID, x = x, y = y, name = "left behind", why = "sent there", item = { width = 1, height = 1 } }
+    st.used[SPOT_ID] = nil
+end
+
 function M.propose(ctx, out)
     local mc = ctx.mcfg(M.id)
+    restore_memory(ctx)
     if ctx.now - st.at >= SCAN_MS then
         st.at = ctx.now
         scan(ctx, mc)
+        save_memory(ctx)
     end
     if ctx.now - st.boss_at >= BOSS_SCAN_MS then
         st.boss_at = ctx.now
@@ -268,13 +311,14 @@ function M.propose(ctx, out)
     local prio = ctx.priority("looting")
     st.full = false
     local townrun = false
+    local healthy = ctx.act.pool_share(ctx.me) >= GRAB_MIN_POOL
     for id, f in pairs(st.memory) do
         if not st.used[id] and not ctx.tasks.blacklist["loot:" .. id] then
             if fits(f.item) then
                 local far = Move.dist(ctx.pos, f)
                 out[#out + 1] = {
                     key = "loot:" .. id, kind = "loot", label = "Loot " .. tostring(f.name) .. " (" .. tostring(f.why) .. ")" .. (far > 80 and " (remembered)" or ""), entity_id = id,
-                    cell = { x = f.x, y = f.y }, value = f.value, data = f, collect = true, interrupt = far <= PICKUP_RANGE,
+                    cell = { x = f.x, y = f.y }, value = f.value, data = f, collect = true, interrupt = far <= PICKUP_RANGE, grab = healthy and far <= GRAB_RANGE,
                     score = ctx.score(100, prio, far),
                 }
             else
@@ -431,7 +475,7 @@ end
 
 local function nearest_mob(ctx)
     local best, bd = nil, CLEAR_AROUND_RANGE
-    for _, r in ipairs(core.combat.get_threats({ range = CLEAR_AROUND_RANGE, limit = 20 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = CLEAR_AROUND_RANGE, limit = 20 }) or {}) do
         if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and r.x and r.y
             and not (r.id and ctx.bot.is_ignored(r.id)) then
             local d = dist(ctx.pos, r)

@@ -412,7 +412,7 @@ local function spam_allowed()
     local now = core.get_update_time()
     if now - spam_gate.at < 250 then return spam_gate.ok end
     spam_gate.at = now
-    local rows = core.combat.get_threats({ range = s.spam_range:get(), min_rarity = SPAM_MIN[mode + 1], limit = 10 }) or {}
+    local rows = require("snapshot").threats({ range = s.spam_range:get(), min_rarity = SPAM_MIN[mode + 1], limit = 10 }) or {}
     local ok = false
     for _, r in ipairs(rows) do
         local e = r.entity
@@ -532,7 +532,7 @@ local orb = { held = false, move_at = -math.huge, roll_at = -math.huge }
 
 local function orb_enemy(me)
     local best, bd = nil, math.huge
-    for _, r in ipairs(core.combat.get_threats({ range = 80, limit = 20 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = 80, limit = 20 }) or {}) do
         if (r.health_percent == nil or r.health_percent > 0) and attackable(r) and r.distance < bd then best, bd = r, r.distance end
     end
     return best and { x = best.x, y = best.y } or nil
@@ -585,7 +585,7 @@ local function orbwalk(now, focused)
 end
 
 local function pick_target(from, range, keep)
-    local rows = core.combat.get_threats{ range = range, limit = 30 }
+    local rows = require("snapshot").threats{ range = range, limit = 30 }
     if not rows then return nil end
     local score = scorer()
     local pack_bonus = nil
@@ -708,10 +708,14 @@ local function active_set()
 end
 
 local function refresh_catalog(now, force)
+    if force or now - (bar.at or -math.huge) >= CATALOG_REFRESH_MS then
+        bar.at = now
+        refresh_bar()
+        if not force and catalog.at > 0 then return end
+    end
     if not force and now - catalog.at < CATALOG_REFRESH_MS then return end
     catalog.at = now
-    refresh_bar()
-    local list = core.skill_book.get_skills()
+    local list = require("snapshot").skills()
     if not list then return end
     local by_id, choices, seen = {}, {}, {}
     for _, row in ipairs(list) do
@@ -728,6 +732,17 @@ local function refresh_catalog(now, force)
                 choices[#choices + 1] = { id = row.id, name = row.name }
             end
         end
+    end
+    local same = not force and #choices == #catalog.choices
+    for id in pairs(same and by_id or {}) do
+        if not catalog.by_id[id] then
+            same = false
+            break
+        end
+    end
+    if same then
+        catalog.by_id = by_id
+        return
     end
     table.sort(choices, function(a, b)
         if a.name ~= b.name then return a.name < b.name end
@@ -1814,6 +1829,7 @@ local function bot_call(name, fn, ...)
 end
 
 function on_tick(stage)
+    require("snapshot").begin()
     Trace.log("tick")
     local in_game = stage == core.stage.IN_GAME
     local input = core.input.get_state()
@@ -2678,6 +2694,7 @@ end
 
 function on_unload(reason)
     pcall(BuffBook.flush)
+    pcall(OrbMove.sprint_stop, "unloaded")
     if reason == "reload" and Bot.running then
         pcall(core.storage.set, "bot_resume", { at = os.time(), stop_after = Bot.stop_after_map == true })
     end

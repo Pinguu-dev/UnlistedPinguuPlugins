@@ -68,7 +68,7 @@ local function refresh_keys(now)
     if now - keys_at < 30000 then return end
     keys_at = now
     my_keys = {}
-    for _, row in ipairs(core.skill_book.get_skills() or {}) do
+    for _, row in ipairs(require("snapshot").skills() or {}) do
         if row.skill_key then my_keys[row.skill_key] = true end
         if row.instance_id then my_keys[row.instance_id] = true end
     end

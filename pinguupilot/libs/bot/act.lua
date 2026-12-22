@@ -19,7 +19,21 @@ function Act.reset()
 end
 
 local function sane(p)
-    return type(p) == "table" and p.x and p.y and math.abs(p.x) < 100000 and math.abs(p.y) < 100000
+    return type(p) == "table" and p.x and p.y and math.abs(p.x) < 100000 and math.abs(p.y) < 100000 and (math.abs(p.x) > 2 or math.abs(p.y) > 2)
+end
+
+function Act.pool_share(me)
+    local ok, v = pcall(me.get_vitals, me)
+    if not ok or type(v) ~= "table" then return 1 end
+    local cur, max = 0, 0
+    for _, k in ipairs({ "life", "energy_shield" }) do
+        local x = v[k]
+        if x then
+            cur = cur + (tonumber(x.current) or 0)
+            max = max + (tonumber(x.max) or 0)
+        end
+    end
+    return max > 0 and cur / max or 1
 end
 
 function Act.position(e)
@@ -258,7 +272,7 @@ function Act.open_portal(now, fallback_key)
     local me = core.object_manager.get_local_player()
     local wp = me and me:get_world_position()
     if ctx and wp then
-        for _, s in ipairs(core.skill_book.get_skills() or {}) do
+        for _, s in ipairs(require("snapshot").skills() or {}) do
             if s.id == "BasicTownPortal" and s.skill_key then
                 local r, why = core.combat.use_skill(s.skill_key, wp, ctx)
                 if r then

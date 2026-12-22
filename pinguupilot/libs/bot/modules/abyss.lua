@@ -348,7 +348,7 @@ local function propose_zone(ctx, out, mc, zone)
         end
     end
     local rares = false
-    for _, r in ipairs(core.combat.get_threats({ range = 150, min_rarity = "rare", limit = 20 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = 150, min_rarity = "rare", limit = 20 }) or {}) do
         if r.id and (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) then
             rares = true
             add(out, {
@@ -465,7 +465,7 @@ local function run_pit(task, ctx)
         s.last_action = ctx.now
     end
     local best = nil
-    for _, r in ipairs(core.combat.get_threats({ range = PIT_RANGE + Move.dist(ctx.pos, center), limit = 40 }) or {}) do
+    for _, r in ipairs(require("snapshot").threats({ range = PIT_RANGE + Move.dist(ctx.pos, center), limit = 40 }) or {}) do
         if r.id and r.entity and (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id)
             and Move.dist(r, center) < PIT_RANGE and path_of(r.entity):sub(1, #MONSTER_PREFIX) == MONSTER_PREFIX then
             if not best or (r.distance or 0) < (best.distance or 0) then best = r end

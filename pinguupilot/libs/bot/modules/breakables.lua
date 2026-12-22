@@ -47,7 +47,7 @@ end
 local function find_skill(id)
     if not id or id == "" then return 0, "Default attack" end
     local best, best_rank = nil, -1
-    for _, s in ipairs(core.skill_book.get_skills() or {}) do
+    for _, s in ipairs(require("snapshot").skills() or {}) do
         if s.id == id and (s.skill_key or s.instance_id) then
             local rank = (s.weapon_ok ~= false and 2 or 0) + (s.can_use and 1 or 0)
             if rank > best_rank then best, best_rank = s, rank end
@@ -174,7 +174,7 @@ local function skill_options(current)
     if now - skill_cache.at > 1000 then
         skill_cache.at = now
         local ids, labels, seen = { "" }, { "Default attack" }, {}
-        for _, s in ipairs(core.skill_book.get_skills() or {}) do
+        for _, s in ipairs(require("snapshot").skills() or {}) do
             local sid = s.id
             if type(sid) == "string" and sid ~= "" and not seen[sid] and sid:lower() ~= "move" and (s.types == nil or #s.types > 0) then
                 seen[sid] = true
