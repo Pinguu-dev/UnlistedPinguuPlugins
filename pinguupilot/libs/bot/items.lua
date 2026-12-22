@@ -33,6 +33,46 @@ function Items.value(row)
     return value
 end
 
+local ex_prices = {}
+
+function Items.value_ex(row)
+    local id = row and (row.id or row.name)
+    if not id then return nil end
+    local key = tostring(id) .. "|" .. tostring(row.unique_name or "")
+    local hit = ex_prices[key]
+    if not hit or core.get_update_time() - hit.at > 60000 then
+        local ok, p = pcall(core.economy.get_price, row)
+        hit = { at = core.get_update_time(), ex = ok and type(p) == "table" and tonumber(p.exalted) or nil }
+        ex_prices[key] = hit
+    end
+    return hit.ex and hit.ex * (row.stack or 1) or nil
+end
+
+local mod_lines = {}
+
+function Items.mod_lines(m)
+    if type(m) ~= "table" or not m.id then return {} end
+    local key = tostring(m.id) .. ":" .. table.concat(m.values or {}, ",")
+    local hit = mod_lines[key]
+    if hit then return hit end
+    local ok, lines = pcall(core.data.mod_text, m.id, m.values)
+    if not ok or type(lines) ~= "table" then return {} end
+    mod_lines[key] = lines
+    return lines
+end
+
+local icons = {}
+
+function Items.icon(row)
+    local id = row and row.visual_id
+    if not id then return nil end
+    if icons[id] == nil then
+        local ok, v = pcall(core.data.get, "ItemVisualIdentity:" .. tostring(id))
+        icons[id] = ok and type(v) == "table" and v.DDSFile or false
+    end
+    return icons[id] or nil
+end
+
 function Items.tier(row)
     if row and tostring(row.class or "") == "Map" then
         local ok, info = pcall(core.endgame.get_waystone_info, row)
@@ -49,8 +89,9 @@ local function mods_text(row)
                 for _, t in ipairs(m.text) do parts[#parts + 1] = tostring(t) end
             elseif m.text then
                 parts[#parts + 1] = tostring(m.text)
-            elseif m.name then
-                parts[#parts + 1] = tostring(m.name)
+            else
+                if m.name then parts[#parts + 1] = tostring(m.name) end
+                for _, t in ipairs(Items.mod_lines(m)) do parts[#parts + 1] = tostring(t) end
             end
         elseif type(m) == "string" then
             parts[#parts + 1] = m
@@ -107,6 +148,44 @@ function Items.classes()
     end
     table.sort(out)
     class_list = out
+    return out
+end
+
+local class_labels = nil
+
+function Items.class_labels()
+    if class_labels then return class_labels end
+    local ok, rows = pcall(core.data.sql, "SELECT Id, Name FROM gd_ItemClasses")
+    if not ok or type(rows) ~= "table" or #rows == 0 then return {} end
+    local out, uses = {}, {}
+    for _, r in ipairs(rows) do
+        local name = r.Name
+        if r.Id == "Meta Skill Gem" and (not name or name == "") then name = "Meta Skill Gems" end
+        if r.Id and name and name ~= "" then
+            out[r.Id] = name
+            uses[name] = (uses[name] or 0) + 1
+        end
+    end
+    for id, name in pairs(out) do
+        if uses[name] > 1 then out[id] = name .. " (" .. id .. ")" end
+    end
+    class_labels = out
+    return out
+end
+
+local pick_list = nil
+
+function Items.pick_classes()
+    if pick_list then return pick_list end
+    local names = Items.class_labels()
+    local out = {}
+    for id in pairs(names) do out[#out + 1] = id end
+    if #out == 0 then return Items.classes() end
+    table.sort(out, function(a, b)
+        if names[a] == names[b] then return a < b end
+        return names[a] < names[b]
+    end)
+    pick_list = out
     return out
 end
 

@@ -89,6 +89,34 @@ local st = fresh(nil)
 local node_fails = {}
 local blacklist = {}
 local run_fails = 0
+local REFUSED_KEEP_S = 6 * 3600
+local refused_nodes = nil
+
+local function refused_list()
+    if refused_nodes == nil then
+        local ok, saved = pcall(core.storage.get, "refused_nodes")
+        refused_nodes = ok and type(saved) == "table" and saved or {}
+    end
+    return refused_nodes
+end
+
+local function refuse_node(node)
+    local list = refused_list()
+    for k, at in pairs(list) do
+        if os.time() - (tonumber(at) or 0) > REFUSED_KEEP_S then list[k] = nil end
+    end
+    if node.x and node.y then list["p" .. node.x .. "_" .. node.y] = os.time() end
+    pcall(core.storage.set, "refused_nodes", list)
+end
+
+local function block_refused(nodes)
+    local list = refused_list()
+    if not next(list) then return end
+    for _, n in ipairs(nodes) do
+        local at = list["p" .. tostring(n.x) .. "_" .. tostring(n.y)]
+        if at and os.time() - (tonumber(at) or 0) <= REFUSED_KEEP_S then blacklist[n.id] = true end
+    end
+end
 local sends = {}
 local stuck = {}
 local omen_toggled = {}
@@ -552,7 +580,7 @@ local function choose_node(mc, tier)
     end
     local okS, sd = pcall(function() return require("bot.stats").data() end)
     local last = okS and type(sd) == "table" and type(sd.maps) == "table" and sd.maps[1] or nil
-    if last and last.reason ~= "map done" and os.time() - (tonumber(last.at) or 0) < 1800 then
+    if last and mc.strategy ~= "Expedition Farmer" and last.reason ~= "map done" and os.time() - (tonumber(last.at) or 0) < 1800 then
         local bad = tostring(last.name):lower()
         local kept = {}
         for _, n in ipairs(considered) do
@@ -562,6 +590,7 @@ local function choose_node(mc, tier)
     end
     local index_of = {}
     for i, n in ipairs(nodes) do index_of[n.id] = i end
+    block_refused(nodes)
     if mc.strategy and mc.strategy ~= "Default" then
         Trace.log("device choose strategy")
         local okA, pick, why, mode = pcall(Atlas.choose, mc, considered, tier, blacklist)
@@ -1009,7 +1038,8 @@ function M.run(ctx)
                 st.old_portals[e:get_id()] = true
                 if dead_portals[e:get_id()] then continue end
                 local name = tostring(e:get_name() or "")
-                local last = ctx.bot.stats.data().maps[1]
+                local sdata = ctx.bot.stats.data()
+                local last = sdata.last_left or sdata.maps[1]
                 local recent = last and os.time() - (tonumber(last.at) or 0) < 3600
                 local generic = name:lower():find("map portal", 1, true) ~= nil
                 local finished_here = recent and (name:lower():find(tostring(last.name):lower(), 1, true) or (generic and os.time() - (tonumber(last.at) or 0) < 600))
@@ -1126,6 +1156,8 @@ function M.run(ctx)
                 table.sort(lines)
                 core.storage.export_file("atlas_last_node.txt", table.concat(lines, string.char(10)))
             end)
+            if ns.completed then Atlas.revisits[node.id] = (Atlas.revisits[node.id] or 0) + 1 end
+            pcall(core.storage.set, "wisp_map", { area = st.node.area or node.area, wisps = node.state ~= nil and node.state.wisps == true, at = os.time() })
             ctx.event("next map: " .. st.node.name .. ((mc.strategy and mc.strategy ~= "Default") and (" (" .. tostring(info) .. ")") or ""))
         end
         local active = core.endgame.get_active_node()
@@ -1419,6 +1451,8 @@ function M.run(ctx)
                 blacklist[st.node.id] = true
                 ctx.event("Atlas node " .. tostring(st.node.name) .. " needs a quest you do not have, skipping it")
                 st.quest_msgs = nil
+                refuse_node(st.node)
+                run_fails = math.max(0, run_fails - 1)
                 return retry(ctx, "quest state missing for " .. tostring(st.node.name))
             end
         end

@@ -594,7 +594,7 @@ local function scan(ctx)
             local path = path_of(e)
             local p = pos_of(e)
             local id = id_of(e)
-            if p and id and not is_spirit(path) then
+            if p and id and not is_spirit(path) and not path:find("RuneEncounterController", 1, true) then
                 if not targetable(e) then
                     local sm = states_of(e)
                     if sm.boss_life_bar ~= nil and sm.inherent_explosion_radius ~= nil then
@@ -617,7 +617,7 @@ end
 local function nearest_monster(ctx)
     local best, best_immune, bd = nil, true, math.huge
     for _, m in ipairs(scan(ctx).monsters) do
-        if alive(m.entity) and reachable(ctx, m.pos, 0) then
+        if alive(m.entity) and targetable(m.entity) and reachable(ctx, m.pos, 0) then
             local okC, immune = pcall(m.entity.cannot_be_damaged, m.entity)
             immune = okC and immune == true
             local d = dist(ctx.pos, m.pos)
@@ -1487,7 +1487,11 @@ local function logbook_empty(ctx)
     local s = snapshot(ctx)
     if #s.exc == 0 then return false end
     local sc = scan(ctx)
-    if #sc.monsters > 0 or #sc.chests > 0 or #sc.geodes > 0 then return false end
+    if #sc.monsters > 0 or #sc.geodes > 0 then return false end
+    for _, c in ipairs(sc.chests) do
+        local okT, t = pcall(c.entity.is_targetable, c.entity)
+        if okT and t == true then return false end
+    end
     for _, d in ipairs(s.detonators) do
         if placeable_detonator(ctx, d) and #(build_targets(ctx, s, d.pos, nil)) > 0 then return false end
     end
@@ -1510,7 +1514,8 @@ function M.want_exit(ctx)
     if st.leave_at and ctx.now - st.leave_at < REFRESH_MS then return st.leave end
     st.leave_at = ctx.now
     local ok, empty = pcall(logbook_empty, ctx)
-    local reason = ok and empty and "map done" or nil
+    if ok and empty then st.empty_at = st.empty_at or ctx.now else st.empty_at = nil end
+    local reason = st.empty_at and ctx.now - st.empty_at >= 5000 and "map done" or nil
     if reason and not st.leave then core.log("Bot: Expedition logbook has nothing wanted, leaving") end
     st.leave = reason
     return reason
@@ -1542,6 +1547,53 @@ local function fight(ctx, task, m, label)
     return "running", label
 end
 
+local ATTACK = {
+    near = 18, range = 45, keep = 60, fuse_ms = 60000, hit_ms = 2500, no_damage_ms = 8000, skip_ms = 15000,
+    kinds = { prepare = true, standalone = true, expedition = true, cleanup = true, scout = true, ["goto"] = true, chest = true, geode = true, monster = true },
+}
+
+function ATTACK.find(ctx)
+    local a = st.attack
+    if not a then
+        a = { skip = {} }
+        st.attack = a
+    end
+    local hit = ctx.now - ctx.bot.hit_at() < ATTACK.hit_ms
+    local best, bd, kept = nil, math.huge, nil
+    for _, t in ipairs(require("snapshot").threats({ range = ATTACK.keep, limit = 40 }) or {}) do
+        local e = t.entity
+        local wanted = t.distance < bd and t.distance <= (hit and ATTACK.range or ATTACK.near)
+        if e and t.id and t.x and (wanted or a.id == t.id) and t.targetable ~= false and (t.health_percent == nil or t.health_percent > 0)
+            and (a.skip[t.id] or -math.huge) < ctx.now and not is_spirit(path_of(e)) and alive(e) and targetable(e) then
+            local okC, immune = pcall(e.cannot_be_damaged, e)
+            local okH, hostile = pcall(e.is_hostile, e)
+            local p = { x = t.x, y = t.y }
+            if not (okC and immune == true) and okH and hostile ~= false and reachable(ctx, p, 0) then
+                local row = { id = t.id, pos = p, hp = t.health_percent, distance = t.distance }
+                if a.id == t.id then kept = row end
+                if wanted then best, bd = row, t.distance end
+            end
+        end
+    end
+    local pick = best
+    if kept and not (best and best.distance <= ATTACK.near and kept.distance > ATTACK.near) then pick = kept end
+    if not pick then
+        a.id = nil
+        return nil
+    end
+    if a.id ~= pick.id then
+        if not a.id then core.log("Bot: Expedition killing attacker " .. tostring(pick.id) .. " first (distance " .. math.floor(pick.distance) .. ")") end
+        a.id, a.hp, a.near, a.at = pick.id, pick.hp, pick.distance, ctx.now
+    end
+    if pick.hp and (not a.hp or pick.hp < a.hp) then a.hp, a.at = pick.hp, ctx.now end
+    if pick.distance < a.near - 3 then a.near, a.at = pick.distance, ctx.now end
+    if ctx.now - a.at > ATTACK.no_damage_ms then
+        a.skip[pick.id], a.id = ctx.now + ATTACK.skip_ms, nil
+        return nil
+    end
+    return pick
+end
+
 local function move(ctx, task, cell, suffix, label, near)
     local res, why = Move.to(ctx, cell, task.key .. ":" .. suffix, { near = near or 6 })
     if res == "fail" then return "fail", why end
@@ -1562,22 +1614,57 @@ local function send_once(ctx, key, sig, fn)
     return true
 end
 
+function ATTACK.recover(ctx, task, r)
+    local ok, v = pcall(ctx.me.get_vitals, ctx.me)
+    if not ok or type(v) ~= "table" or not v.life or not v.energy_shield then return nil end
+    local max = v.life.max + v.energy_shield.max
+    if max <= 0 then return nil end
+    local part = (v.life.current + v.energy_shield.current) / max
+    if part < 0.55 and not st.recover then
+        st.recover = {}
+        core.log(string.format("Bot: Expedition leaving the rune to recover (%d%%)", math.floor(part * 100)))
+        pcall(ctx.bot.report_damage)
+    elseif part >= 0.85 and st.recover then
+        st.recover = nil
+        core.log("Bot: Expedition recovered, back to the rune")
+    end
+    if not st.recover then return nil end
+    local d = dist(ctx.pos, r.pos)
+    if d < 70 then
+        local base = math.atan2(ctx.pos.y - r.pos.y, ctx.pos.x - r.pos.x)
+        for _, turn in ipairs({ 0, 0.6, -0.6, 1.2, -1.2, 1.8, -1.8, 2.6, -2.6 }) do
+            local okC, c = pcall(core.nav.find_walkable_cell, math.floor(r.pos.x + math.cos(base + turn) * 85), math.floor(r.pos.y + math.sin(base + turn) * 85), 12, { reachable = true })
+            if okC and c and dist(c, r.pos) >= 70 then
+                Move.to(ctx, { x = c.x, y = c.y }, task.key .. ":recover", { near = 6 })
+                return "Recovering away from the rune"
+            end
+        end
+        return nil
+    end
+    st.recover.cell = st.recover.cell or { x = ctx.pos.x, y = ctx.pos.y }
+    ATTACK.orbit(ctx, task, st.recover.cell, "Recovering away from the rune")
+    return "Recovering away from the rune"
+end
+
 local function clear_around(ctx, task, r)
     local best, bd = nil, math.huge
     for _, t in ipairs(require("snapshot").threats({ range = 250, limit = 60 }) or {}) do
-        if (t.health_percent == nil or t.health_percent > 0) and t.id and not ctx.bot.is_ignored(t.id) and not is_spirit(t.entity and path_of(t.entity)) then
+        if t.targetable ~= false and (t.health_percent == nil or t.health_percent > 0) and t.id and not ctx.bot.is_ignored(t.id) and not is_spirit(t.entity and path_of(t.entity)) then
             local p = { x = t.x, y = t.y }
             if dist(p, r.pos) <= CLEAR_RADIUS and reachable(ctx, p, 0) and t.distance < bd then best, bd = { id = t.id, pos = p }, t.distance end
         end
     end
     if best then return fight(ctx, task, best, "Clearing mobs around expedition remnant") end
+    local away = ATTACK.recover(ctx, task, r)
+    if away then return "running", away end
+    if dist(ctx.pos, r.pos) <= 25 then return ATTACK.orbit(ctx, task, r.pos, "Circling the expedition remnant") end
     return move(ctx, task, r.pos, "return", "Returning to expedition remnant", 10)
 end
 
 local function blocking_mobs(r)
     local n = 0
     for _, t in ipairs(require("snapshot").threats({ range = 250, limit = 60 }) or {}) do
-        if (t.health_percent == nil or t.health_percent > 0) and dist({ x = t.x, y = t.y }, r.pos) <= CLEAR_RADIUS then n += 1 end
+        if t.targetable ~= false and (t.health_percent == nil or t.health_percent > 0) and dist({ x = t.x, y = t.y }, r.pos) <= CLEAR_RADIUS then n += 1 end
     end
     return n
 end
@@ -2127,10 +2214,11 @@ local function orbit(ctx, task, center, label)
     end
     return "running", label
 end
+ATTACK.orbit = orbit
 
 local function chain_advance(ctx, c)
     c.i = c.i + 1
-    c.hold, c.fails, c.near_live = nil, 0, nil
+    c.hold, c.fails, c.near_live, c.live_since = nil, 0, nil, nil
     chain_save(ctx, c)
 end
 
@@ -2153,6 +2241,17 @@ local function follow_chain(ctx, task, s, c)
         end
         if live then
             c.near_live = c.near_live or { x = ctx.pos.x, y = ctx.pos.y }
+            c.live_since = c.live_since or ctx.now
+            if ctx.now - c.live_since > ATTACK.fuse_ms then
+                local parts = {}
+                for _, r in ipairs(s.remnants) do
+                    parts[#parts + 1] = string.format("%s state %s class %s declined %s dist %d", tostring(r.id), tostring(r.state), tostring(st.class[r.id]), tostring(st.declined[r.id]), r.distance)
+                end
+                core.log("Bot: Expedition fuse to explosion " .. tag .. " does not burn on, giving up the chain (" .. table.concat(parts, "; ") .. ")")
+                c.i = #c.cells + 1
+                chain_save(ctx, c)
+                return "running", "Explosion chain stopped"
+            end
             return orbit(ctx, task, c.near_live, "Waiting for explosion " .. tag)
         end
         c.hold = { at = ctx.now }
@@ -2195,12 +2294,11 @@ end
 
 local RUNNING_IDLE_MS = 30000
 
-local function running_remnant(ctx, members)
+local function running_remnant(ctx, remnants)
     st.running = st.running or {}
     local best, bd = nil, math.huge
-    for _, m in ipairs(members) do
-        local r = m.r
-        if r.state == 5 then
+    for _, r in ipairs(remnants) do
+        if r.state == 5 and r.distance <= 150 then
             local g = st.running[r.id]
             if not g then
                 g = {}
@@ -2262,7 +2360,7 @@ local function run_cleanup(task, ctx)
             return interact(ctx, task, m.r.entity, "loot:" .. m.r.id, "Taking expedition remnant reward")
         end
     end
-    local busy = running_remnant(ctx, members)
+    local busy = running_remnant(ctx, s.remnants)
     if busy then
         if chain and chain.hold then chain.hold.at = ctx.now end
         return clear_around(ctx, task, busy)
@@ -2282,7 +2380,22 @@ local function run_cleanup(task, ctx)
     return "running", "waiting on " .. reason
 end
 
+function ATTACK.defend(task, ctx)
+    if not ATTACK.kinds[task.kind] or core.game_ui.is_open("expedition_remnant") == true then return nil end
+    local a = ATTACK.find(ctx)
+    if not a then return nil end
+    for _, p in pairs(st.prog) do
+        if p.last then p.last = ctx.now end
+    end
+    if st.engaged then st.engaged.busy_at = ctx.now end
+    local chain = task.kind == "cleanup" and chain_pending(task.data.index)
+    if chain and chain.hold then chain.hold.at = ctx.now end
+    return a
+end
+
 function M.run(task, ctx)
+    local enemy = ATTACK.defend(task, ctx)
+    if enemy then return fight(ctx, task, enemy, "Killing the attacker first") end
     if task.kind == "scout" then
         if (st.closest[task.data.id] or math.huge) <= SCOUT_DISTANCE then return "done", "scouted" end
         local res, why = Move.to(ctx, task.cell, task.key, { near = 10 })

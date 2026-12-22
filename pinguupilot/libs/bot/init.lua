@@ -76,7 +76,7 @@ Store.register("", {
     ignore = { timer = 10, threshold = 0, white = true, magic = true, rare = false, unique = false },
     priorities = {},
     breaks = { enabled = false, play_minutes = 120, break_minutes = 15, jitter = 20 },
-    movement = { mouse_fallback = false, portal_key = 0x69, background = true },
+    movement = { mouse_fallback = false, portal_key = 0x69, background = true, auto_login = true },
     modules = {},
 })
 
@@ -149,6 +149,16 @@ do
     if not c.migrations.loot_radius_all then
         c.migrations.loot_radius_all = true
         if c.modules and c.modules.loot then c.modules.loot.radius = 0 end
+        Store.touch()
+    end
+    if not c.migrations.value_in_ex then
+        c.migrations.value_in_ex = true
+        local vm = c.modules and c.modules.vendor
+        for _, rule in ipairs(vm and vm.ignore or {}) do
+            for _, cond in ipairs(rule.conds or {}) do
+                if cond.field == "value" and tonumber(cond.value) == 0.2 then cond.value = 60 end
+            end
+        end
         Store.touch()
     end
     if not c.migrations.loot_filter_off then
@@ -315,8 +325,54 @@ local function pool(me)
     if not okV or type(v) ~= "table" then return nil end
     local life = v.life and tonumber(v.life.current) or 0
     local es = v.energy_shield and tonumber(v.energy_shield.current) or 0
-    return life + es
+    return life + es, life, es
 end
+
+function survive.record(ctx, life, es)
+    local h = survive.hist or {}
+    survive.hist = h
+    local last = h[#h]
+    if last and ((last.life == life and last.es == es) or ctx.now - last.at < 200) then return end
+    local row = { at = ctx.now, life = life, es = es, x = ctx.pos.x, y = ctx.pos.y, status = tostring(Bot.status) }
+    if last and life + es < last.life + last.es - 80 then
+        local near = {}
+        for _, e in ipairs(core.object_manager.get_entities({ max_distance = 35 }) or {}) do
+            local okK, kind = pcall(e.get_kind, e)
+            if okK and kind ~= "item" and kind ~= "player" then
+                local ok, path = pcall(e.get_path, e)
+                local name = ok and tostring(path):match("([^/]+)$") or "?"
+                near[name] = (near[name] or 0) + 1
+            end
+        end
+        local parts = {}
+        for name, n in pairs(near) do parts[#parts + 1] = name .. " x" .. n end
+        local okG, effects = pcall(core.combat.get_ground_effects, { max_distance = 5, harmful_only = true })
+        for _, g in ipairs(okG and type(effects) == "table" and effects or {}) do
+            if g.contains_player then parts[#parts + 1] = "standing in " .. tostring(g.kind) .. "/" .. tostring(g.buff_definition) end
+        end
+        local okD, danger = pcall(core.nav.get_danger_areas, { center = { x = ctx.pos.x, y = ctx.pos.y }, radius = 30 })
+        for _, a in ipairs(okD and type(danger) == "table" and danger.areas or {}) do parts[#parts + 1] = "danger " .. tostring(a.kind) .. " " .. tostring(a.id) end
+        for _, b in ipairs(ctx.me:get_buffs() or {}) do
+            local name = tostring(b.name)
+            if not name:find("reservation", 1, true) then parts[#parts + 1] = "buff " .. name end
+        end
+        row.info = table.concat(parts, ", ")
+    end
+    h[#h + 1] = row
+    if #h > 40 then table.remove(h, 1) end
+end
+
+function survive.report()
+    local h = survive.hist or {}
+    local now = core.get_update_time()
+    for _, row in ipairs(h) do
+        if now - row.at <= 6000 then
+            core.log(string.format("Bot: death log -%.2f s life %d shield %d at %d,%d %s%s", (now - row.at) / 1000, row.life, row.es, row.x, row.y, row.status, row.info and " | " .. row.info or ""))
+        end
+    end
+    survive.hist = nil
+end
+Bot.report_damage = survive.report
 
 local function retreat_cell(ctx)
     local cx, cy, n = 0, 0, 0
@@ -342,14 +398,81 @@ local function retreat_cell(ctx)
     return nil
 end
 
+function Bot.hit_at()
+    return survive.hit_at
+end
+
+function survive.flee(ctx, life)
+    local okV, v = pcall(ctx.me.get_vitals, ctx.me)
+    local max = okV and type(v) == "table" and v.life and tonumber(v.life.max) or 0
+    if max <= 1 then return false end
+    local draining = false
+    for _, name in ipairs({ "poison", "bleeding" }) do
+        local ok, has = pcall(ctx.me.has_buff, ctx.me, name)
+        if ok and has == true then draining = true end
+    end
+    local limit = survive.fleeing and 0.6 or 0.4
+    if not draining or life / max >= limit then
+        if survive.fleeing then core.log(string.format("Bot: poison or bleeding is over, going on (life %d%%)", math.floor(life / max * 100))) end
+        survive.fleeing, survive.flee_cell = nil, nil
+        return false
+    end
+    local near = false
+    for _, t in ipairs(require("snapshot").threats({ range = 60, limit = 30 }) or {}) do
+        if t.targetable ~= false and (t.health_percent == nil or t.health_percent > 0) then near = true end
+    end
+    if not near then return false end
+    if not survive.fleeing then
+        survive.fleeing = true
+        core.log(string.format("Bot: poison or bleeding at %d%% life, getting away from the enemies", math.floor(life / max * 100)))
+        survive.report()
+    end
+    if not survive.flee_cell or Move.dist(ctx.pos, survive.flee_cell) < 6 then
+        survive.flee_cell, survive.flee_at = retreat_cell(ctx), nil
+    end
+    if not survive.flee_cell then return false end
+    if not survive.flee_at or ctx.now - survive.flee_at > 300 then
+        Move.issue(survive.flee_cell)
+        survive.flee_at = ctx.now
+    end
+    survive.dest, survive.still_at = nil, ctx.now
+    Bot.status = "poisoned or bleeding, getting away"
+    return true
+end
+
+function survive.side_cell(ctx, target)
+    local base = math.atan2(ctx.pos.y - target.y, ctx.pos.x - target.x)
+    local radius = math.max(14, math.min(30, Move.dist(ctx.pos, target)))
+    local fallback = nil
+    survive.side = -(survive.side or -1)
+    for _, turn in ipairs({ 1.0, 1.4, -1.0, -1.4, 1.8, -1.8 }) do
+        local a = base + turn * survive.side
+        local ok, c = pcall(core.nav.find_walkable_cell, math.floor(target.x + math.cos(a) * radius), math.floor(target.y + math.sin(a) * radius), 6, { reachable = true })
+        if ok and type(c) == "table" and Move.dist(ctx.pos, c) > 8 then
+            local cell = { x = c.x, y = c.y }
+            local okD, danger = pcall(core.nav.get_danger, cell)
+            local risky = okD and type(danger) == "table" and danger.in_danger == true
+            if not risky then return cell end
+            fallback = fallback or cell
+        end
+    end
+    return fallback
+end
+
 function Bot.survive_watch(ctx)
     local now = ctx.now
-    local hp = pool(ctx.me)
+    local hp, life, es = pool(ctx.me)
+    if hp then survive.record(ctx, life, es) end
+    if hp and survive.flee(ctx, life) then
+        survive.hp = hp
+        return true
+    end
     if hp and survive.hp and hp < survive.hp - 1 then survive.hit_at = now end
     survive.hp = hp
     if not survive.pos or Move.dist(survive.pos, ctx.pos) > 3 then
-        survive.pos, survive.still_at = { x = ctx.pos.x, y = ctx.pos.y }, now
+        survive.pos, survive.still_at, survive.still_hp = { x = ctx.pos.x, y = ctx.pos.y }, now, hp
     end
+    if hp and (not survive.still_hp or hp > survive.still_hp) then survive.still_hp = hp end
     local tid = Bot.pilot.target_id()
     local te = tid and core.object_manager.get_entity(tid)
     local tp = te and te:get_position()
@@ -370,6 +493,17 @@ function Bot.survive_watch(ctx)
         return true
     end
     survive.dest = nil
+    if hp and tp and now - survive.hit_at < 400 and now - survive.still_at > 500 and survive.still_hp - hp > survive.still_hp * 0.12 then
+        local cell = survive.side_cell(ctx, tp)
+        if cell then
+            survive.dest, survive.dest_at, survive.issued_at = cell, now, now
+            survive.still_at, survive.still_hp = now, hp
+            Move.issue(cell)
+            Bot.status = "losing life while standing, stepping aside"
+            core.log("Bot: losing life while standing, stepping around the target")
+            return true
+        end
+    end
     if now - survive.hit_at > 800 or now - survive.still_at < 1200 or now - survive.dealt_at < 1500 then return false end
     if tp and Move.dist(ctx.pos, tp) > 6 and now - survive.dealt_at > 1500 then
         if now - survive.issued_at > 300 then
@@ -467,6 +601,9 @@ local function start_map(area, now)
         rare_kills = 0, loot = 0, value = 0, deaths = 0, exit_reason = nil, entered_at = os.time(),
     }
     Bot.event("entered " .. tostring(Bot.map.name))
+    Bot.relog_failed = nil
+    local okN, name = pcall(function() return core.object_manager.get_local_player():get_name() end)
+    if okN and type(name) == "string" and name ~= "" then pcall(core.storage.set, "bot_char", name) end
 end
 
 local function finish_map(reason)
@@ -477,7 +614,8 @@ local function finish_map(reason)
     Bot.session.maps = Bot.session.maps + 1
 end
 
-local evading = { cell = nil, until_at = 0, logged = -math.huge }
+local evading = { cell = nil, until_at = 0, logged = -math.huge, starts = {}, calm_until = -math.huge }
+local EVADE_AHEAD = 60
 Bot.patterns = Patterns
 
 local ROLL_DISTANCE = 20
@@ -577,6 +715,11 @@ local function evade(ctx)
         evading.cell = nil
         return false
     end
+    local travelling = Move.travelling(ctx.now, ctx.pos)
+    if not d.high and (travelling or ctx.now < evading.calm_until) then
+        evading.cell = nil
+        return false
+    end
     if ctx.now - evading.logged > 2000 then
         evading.logged = ctx.now
         local kinds = {}
@@ -586,8 +729,20 @@ local function evade(ctx)
     local target = nil
     local tid = Bot.pilot.target_id()
     if tid then target = core.object_manager.get_entity(tid) end
-    local safe = core.nav.find_safe_cell(ctx.pos, { target = target, max_distance = 30, reachable = true })
+    local safe = travelling and Move.safe_ahead(ctx.pos, EVADE_AHEAD) or core.nav.find_safe_cell(ctx.pos, { target = target, max_distance = 30, reachable = true })
     if not safe or not safe.safe then return false end
+    if not d.high and not evading.cell then
+        local recent = { ctx.now }
+        for _, at in ipairs(evading.starts) do
+            if ctx.now - at < 8000 then recent[#recent + 1] = at end
+        end
+        evading.starts = recent
+        if #recent >= 3 then
+            evading.starts, evading.calm_until = {}, ctx.now + 5000
+            core.log("Bot: walked out of the same ground effect three times, staying on the task")
+            return false
+        end
+    end
     local boss = target ~= nil and target:get_rarity() == "unique"
     if e.stay_in_range and not d.high and target then
         local okT, tp = pcall(target.get_position, target)
@@ -637,8 +792,9 @@ local function want_exit(ctx)
     local c = ctx.cfg.clearing
     local m = Bot.map
     local elapsed = (ctx.now - m.started) / 1000
-    if c.time_limit > 0 and elapsed > c.time_limit * 60 + 60 then return "time limit (emergency)" end
-    if c.time_limit > 0 and elapsed > c.time_limit * 60 then return "time limit" end
+    local limited = c.time_limit > 0 and tostring(ctx.area:get_id() or ""):find("^Delirium_Act1Town") == nil and ctx.area:get_id() ~= "MapUberBoss_Delirium" and not require("bot.expfarmer").at_barrier(ctx)
+    if limited and elapsed > c.time_limit * 60 + 60 then return "time limit (emergency)" end
+    if limited and elapsed > c.time_limit * 60 then return "time limit" end
     if m.deaths >= c.max_deaths then return "too many deaths" end
     if m.sub then return nil end
     local ex = Bot.by_id.expedition
@@ -654,6 +810,7 @@ local function want_exit(ctx)
     local done = goals(ctx)
     if done then
         m.done_since = m.done_since or ctx.now
+        if sp and Bot.enabled(sp) and sp.stone_pending(ctx, m.done_since) then return nil end
         if Bot.unwalk_since and ctx.now - Bot.unwalk_since < 15000 then return nil end
         if ctx.now - m.started > 3000 and ctx.now - m.done_since >= 1000 then return "map done" end
         return nil
@@ -683,7 +840,7 @@ local function start_relog(ctx, why)
         return
     end
     if Bot.map then Bot.map.relogs = (Bot.map.relogs or 0) + 1 end
-    Bot.relogging = { at = ctx.now, why = why }
+    Bot.relogging = { at = ctx.now, why = why, name = ctx.me:get_name() }
     Bot.event("relogging: " .. why)
 end
 
@@ -692,6 +849,7 @@ local function poll_relog(now)
     if not r then return false end
     if now - r.at > 90000 then
         Bot.relogging = nil
+        Bot.relog_failed = true
         Bot.stop("relog did not finish")
         return true
     end
@@ -705,6 +863,56 @@ local function poll_relog(now)
         end
         return true
     end
+    if stage == core.stage.CHARACTER_SELECT and r.name then
+        if not Act.every("relog_enter", 3000, now) then return true end
+        local okC, chars = pcall(core.login.get_characters)
+        local row = nil
+        for _, ch in ipairs(okC and type(chars) == "table" and chars or {}) do
+            if ch.name == r.name then row = ch end
+        end
+        local okS, whyS = false, "character not listed"
+        local okD, whyD = core.login.relog(r.name)
+        if okD or whyD == "pending" then
+            core.log("Bot: relog: entering " .. r.name .. " directly -> " .. tostring(okD) .. " " .. tostring(whyD))
+            r.entered = r.entered or okD == true
+            Bot.status = "relogging (entering " .. r.name .. ")"
+            return true
+        end
+        if whyD ~= r.direct_why then
+            r.direct_why = whyD
+            core.log("Bot: relog: direct entry refused: " .. tostring(whyD) .. ", listed " .. tostring(row ~= nil) .. ", league " .. tostring(row and row.league))
+        end
+        local picked = row ~= nil and (row.selected or r.picked == true)
+        if row and not picked then
+            okS, whyS = core.login.select(r.name)
+            r.picked = okS == true
+        elseif row then
+            okS, whyS = core.login.play()
+            if not okS and whyS == "nothing_selected" and r.picked == true then
+                okS, whyS = core.input.press_key(0x0D)
+                whyS = whyS or "with the enter key"
+            end
+            if okS or whyS ~= "not_focused" then r.picked = false end
+        end
+        core.log("Bot: relog: " .. (picked and "entering" or "selecting") .. " " .. r.name .. " -> " .. tostring(okS) .. " " .. tostring(whyS))
+        Bot.status = "relogging (entering " .. r.name .. ")"
+        r.entered = r.entered or (picked and okS == true)
+        return true
+    end
+    if r.entered then
+        if stage == core.stage.IN_GAME and not core.is_loading() then
+            local me = core.object_manager.get_local_player()
+            local name = me and me:is_valid() and me:get_name() or nil
+            if not name then return true end
+            Bot.relogging = nil
+            if r.name and name ~= r.name then
+                Bot.stop("relog entered the wrong character " .. tostring(name))
+                return true
+            end
+            Bot.event("relog done")
+        end
+        return true
+    end
     local ok, why = core.login.relog()
     if not ok and why == "already_logging_out" and stage == core.stage.IN_GAME and r.ticket == nil then
         r.stuck_since = r.stuck_since or now
@@ -713,6 +921,9 @@ local function poll_relog(now)
             if okL then
                 r.ticket = ticket or true
                 Bot.event("relog: logging out directly")
+            elseif Act.every("relog_exit", 15000, now) then
+                local okE, whyE = core.chat.command("exit", nil, { direct = true, confirm = true })
+                core.log("Bot: relog: logout stuck, /exit to the character selection -> " .. tostring(okE) .. " " .. tostring(whyE))
             end
         end
     end
@@ -894,7 +1105,8 @@ local function exit_map(ctx, reason)
         Bot.map.resume = false
         finish_map(reason)
     end
-    if stat(ctx.me, "disable_player_portals") >= 1 then
+    if exit_state.asked_map ~= Bot.map then exit_state.asked_map, exit_state.asked_since = Bot.map, ctx.now end
+    if stat(ctx.me, "disable_player_portals") >= 1 or ctx.now - exit_state.asked_since > 20000 then
         Bot.map.resume = false
         finish_map(reason)
         if leave_without_portal(ctx, reason) then
@@ -961,14 +1173,21 @@ local function map_tick(ctx)
     for _, t in ipairs(list) do
         if not Tasks.blacklist[t.key] and not Tasks.done[t.key] and t.module.id ~= "clear" and (t.collect or t.module.id == "loot" or (t.score or 0) > 2) then loot_waiting = true end
     end
+    if loot_waiting then
+        Bot.map.waiting_at = ctx.now
+    elseif reason == "map done" and Bot.map.waiting_at and ctx.now - Bot.map.waiting_at < 2500 then
+        reason = nil
+    end
     local hostile = reason ~= nil and reason ~= "too many deaths" and reason ~= "time limit (emergency)" and (enemies_near(CLEAR_BEFORE_PORTAL) > 0 or ritual_running())
     if reason and not hostile and not (loot_waiting and reason == "map done") then
         exit_map(ctx, reason)
         return
     end
     local task = Tasks.choose(list)
+    if task then Bot.map.idle_since = nil end
     if not task then
         if reason then exit_map(ctx, reason) return end
+        Bot.map.idle_since = Bot.map.idle_since or ctx.now
         Bot.status = "nothing to do"
         local done = goals(ctx)
         if not done and Bot.by_id.clear and not Bot.map.dumped then
@@ -978,7 +1197,11 @@ local function map_tick(ctx)
             core.log("Bot: nothing to do, state follows (" .. tostring(path or why) .. ")")
             for line in string.gmatch((ok and text or tostring(text)) .. "\n", "([^\n]*)\n") do core.log("Bot state: " .. line) end
         end
-        if not done and ctx.now - Bot.map.started > 15000 then
+        if not done and Bot.by_id.clear and Bot.by_id.clear.frontier_pending(ctx.now) then
+            Bot.status = "waiting for the map graph"
+            return
+        end
+        if not done and ctx.now - Bot.map.started > 15000 and ctx.now - Bot.map.idle_since > 2500 then
             local m = Bot.map
             local boss_open = tostring(ctx.area:get_id()):find("ExpeditionSubArea_", 1, true) == 1 and ctx.now - m.started < 600000
             if (boss_open or (m.retries or 0) < 3) and (not m.retry_at or ctx.now - m.retry_at > 15000) then
@@ -1082,6 +1305,50 @@ function Bot.start()
     Bot.event("started (" .. tostring(Store.cfg().strategy) .. ", profile " .. Store.profile_name() .. ")")
 end
 
+local LOGIN_TRIES, LOGIN_RETRY_MS, LOGIN_SETTLE_MS = 3, 20000, 5000
+local login = { since = nil, at = -math.huge, tries = 0 }
+
+local function poll_login(now)
+    local stage = core.get_stage()
+    if stage == core.stage.IN_GAME then login.tries = 0 end
+    if stage ~= core.stage.LOGIN then
+        login.since = nil
+        return false
+    end
+    Bot.relogging = nil
+    if Store.cfg().movement.auto_login == false then
+        Bot.stop("disconnected, automatic login is off")
+        return true
+    end
+    if not login.since then
+        login.since = now
+        Bot.event("disconnected, at the login screen")
+    end
+    if now - login.since < LOGIN_SETTLE_MS then
+        Bot.status = "logging in again"
+        return true
+    end
+    if login.tries > 0 and now - login.at < LOGIN_RETRY_MS then
+        Bot.status = "logging in again (try " .. login.tries .. ")"
+        return true
+    end
+    if login.tries >= LOGIN_TRIES then
+        Bot.stop("could not log in again after " .. LOGIN_TRIES .. " tries")
+        return true
+    end
+    if not Act.every("login_key", 1000, now) then return true end
+    local ok, why = core.input.press_key(0x0D)
+    if ok then
+        login.tries = login.tries + 1
+        login.at = now
+        core.log("Bot: login try " .. login.tries .. " sent")
+        Bot.status = "logging in again (try " .. login.tries .. ")"
+    else
+        Bot.status = "cannot log in again: " .. tostring(why) .. (why == "not_focused" and " (bring the game window to the front)" or "")
+    end
+    return true
+end
+
 function Bot.stop(reason)
     if not Bot.running then return end
     if reason ~= "relog did not finish" then pcall(core.storage.set, "autorun", nil) end
@@ -1130,6 +1397,12 @@ function Bot.tick(now)
         core.movement.set_dodge_roll_state(false)
     end
     if not Bot.running then return end
+    if poll_login(now) then return end
+    if not Bot.relogging and core.get_stage() == core.stage.CHARACTER_SELECT and not Bot.relog_failed then
+        local okN, name = pcall(core.storage.get, "bot_char")
+        Bot.relogging = { at = now, why = "character selection", name = okN and type(name) == "string" and name or nil }
+        Bot.event("relogging: at the character selection")
+    end
     if poll_relog(now) then return end
     local input = core.input.get_state()
     if not input.game_focused and not Store.cfg().movement.background then
@@ -1140,11 +1413,33 @@ function Bot.tick(now)
         Bot.status = "paused: panic key"
         return
     end
-    if input.game_paused then
+    if not input.game_paused then Bot.paused_since = nil end
+    if input.game_paused then Bot.paused_since = Bot.paused_since or now end
+    local shopping = input.game_paused and core.game_ui.is_open("favours") == true and now - Bot.paused_since < 40000
+    if input.game_paused and not shopping then
         if core.game_ui.is_open("expedition_remnant") == true then
             if Act.every("close_remnant", 500, now) then core.game_ui.close("expedition_remnant", { queued = true }) end
             Bot.status = "closing the rune window"
             return
+        end
+        local here = core.object_manager.get_current_area()
+        if here and here:is_town() ~= true and here:is_hideout() ~= true then
+            for _, panel in ipairs({ "world_map", "atlas", "endgame_atlas" }) do
+                if core.game_ui.is_open(panel) == true then
+                    if Act.every("close_world_panel", 1500, now) then
+                        local r, why = core.game_ui.close_panels()
+                        core.log("Bot: " .. panel .. " is open in the map and pauses the game, closing it: " .. tostring(r and r.closed or why))
+                    end
+                    Bot.status = "closing the world map"
+                    return
+                end
+            end
+        end
+        if here and here:is_town() ~= true and here:is_hideout() ~= true and now - Bot.paused_since > 20000 then
+            if Act.every("close_paused_panels", 5000, now) then
+                local r, why = core.game_ui.close_panels()
+                core.log("Bot: the game is paused for over 20 s, closing the open windows: " .. tostring(r and table.concat(r.shown or {}, ", ") or why))
+            end
         end
         Bot.status = "waiting: game paused"
         return
@@ -1229,6 +1524,7 @@ function Bot.on_death()
     if Bot.map then Bot.map.deaths = Bot.map.deaths + 1 end
     Stats.add_death()
     Bot.event("died")
+    pcall(survive.report)
 end
 
 function Bot.on_entity_died(e)
@@ -1263,6 +1559,34 @@ function Bot.note_loot(value)
 end
 
 local remote = { seen = nil, at = -math.huge }
+
+local wander = { rows = {}, at = -math.huge, logged = -math.huge }
+
+local function wander_watch(now)
+    if not Bot.running or Bot.phase ~= "map" then
+        wander.rows = {}
+        return
+    end
+    if now - wander.at < 1000 then return end
+    wander.at = now
+    local me = core.object_manager.get_local_player()
+    local p = me and me:get_position()
+    if not p then return end
+    local rows = wander.rows
+    rows[#rows + 1] = { x = p.x, y = p.y }
+    if #rows > 45 then table.remove(rows, 1) end
+    if #rows < 45 or now - wander.logged < 45000 then return end
+    local walked, x1, x2, y1, y2 = 0, math.huge, -math.huge, math.huge, -math.huge
+    for i, r in ipairs(rows) do
+        if i > 1 then walked = walked + Move.dist(rows[i - 1], r) end
+        x1, x2, y1, y2 = math.min(x1, r.x), math.max(x2, r.x), math.min(y1, r.y), math.max(y2, r.y)
+    end
+    local size = math.max(x2 - x1, y2 - y1)
+    if size < 25 or (walked > size * 6 and size < 300) then
+        wander.logged = now
+        core.log(string.format("Bot: wandering check: walked %.0f cells in 45 s inside %.0f cells at %.0f,%.0f, status %s", walked, size, p.x, p.y, tostring(Bot.status)))
+    end
+end
 
 function Bot.poll_remote(now)
     if now - remote.at < 500 then return end
@@ -1314,13 +1638,15 @@ function Bot.poll_remote(now)
                 local ex = Bot.by_id.exchange
                 if ex and ex.scan_start then ex.scan_start() end
             elseif action == "devset" then
-                local k, v = cmd:match("^%a+%s+([%w_]+)=(.-)|")
+                local k, v = cmd:match("^%a+%s+([%w_%.]+)=(.-)|")
                 if k then
                     local val = v
                     if v == "true" then val = true elseif v == "false" then val = false elseif tonumber(v) then val = tonumber(v) end
-                    Store.module("device")[k] = val
+                    local id, key = k:match("^([%w_]+)%.([%w_]+)$")
+                    local target = id == "evade" and Store.cfg().evade or Store.module(id or "device")
+                    target[key or k] = val
                     Store.touch()
-                    core.log("Bot: device setting " .. k .. " = " .. tostring(val))
+                    core.log("Bot: " .. (id or "device") .. " setting " .. (key or k) .. " = " .. tostring(val))
                 end
             elseif action == "lootspot" then
                 local x, y = cmd:match("^%a+%s+(%d+),(%d+)|")
@@ -1328,6 +1654,8 @@ function Bot.poll_remote(now)
                     require("bot.modules.loot").add_spot(tonumber(x), tonumber(y))
                     core.log("Bot: going back for loot at " .. x .. "," .. y)
                 end
+            elseif action == "page" then
+                Bot.ui_page = tonumber(cmd:match("^%a+%s+(%d+)|"))
             elseif action == "sprint" then
                 local on = cmd:match("^%a+%s+(%a+)|") == "on"
                 Store.cfg().evade.sprint_travel = on
@@ -1352,6 +1680,7 @@ function Bot.poll_remote(now)
     end
     local exm = Bot.by_id.exchange
     if exm and exm.scan_tick then exm.scan_tick() end
+    pcall(wander_watch, now)
     if remote.arm and Bot.running and Bot.map and not Bot.map.finished then
         remote.arm = false
         Bot.stop_after_map = true

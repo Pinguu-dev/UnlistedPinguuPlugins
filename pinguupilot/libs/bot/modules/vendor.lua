@@ -31,7 +31,7 @@ local M = {
         all_tabs = false,
         stash_tabs = "",
         rules = { R(GEAR, {}, { { field = "rarity", op = "<=", value = "rare" }, { field = "identified", op = "==", value = true } }) },
-        ignore = { R({}, {}, { { field = "value", op = ">=", value = 0.2 } }, { all = true }) },
+        ignore = { R({}, {}, { { field = "value", op = ">=", value = 60 } }, { all = true }) },
     },
 }
 

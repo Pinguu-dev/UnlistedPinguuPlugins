@@ -1,6 +1,6 @@
 id = "pinguupilot"
 name = "Pinguu-Pilot"
-version = "3.2.0"
+version = "3.2.1"
 author = "Pinguu"
 description = "Every skill gets a handler that decides when and where to cast it, plus combos, travel skills to the cursor and auto flasks."
 icon = "crosshair"
@@ -8,4 +8,4 @@ entry = "main.lua"
 sdk = "8"
 default_enabled = true
 tick = "urgent"
-screens = ["in_game", "escape_menu", "loading", "character_select"]
+screens = ["in_game", "escape_menu", "loading", "character_select", "login"]

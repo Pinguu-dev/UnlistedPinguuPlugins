@@ -243,7 +243,7 @@ function M.propose(ctx, out)
             out[#out + 1] = {
                 key = "ritual:" .. k .. ":" .. cs .. (held and ":held" or ""), kind = "altar", label = label, cell = { x = a.x, y = a.y },
                 entity_id = a.id, data = { loc = { x = a.x, y = a.y } }, repeatable = true,
-                score = ctx.score(110, prio, Move.dist(ctx.pos, a)),
+                collect = true, score = ctx.score(110, prio, Move.dist(ctx.pos, a)),
             }
         end
     end
@@ -262,7 +262,7 @@ function M.propose(ctx, out)
         if f and not ctx.tasks.blacklist["ritual_explore:" .. tostring(f.id)] then
             out[#out + 1] = {
                 key = "ritual_explore:" .. tostring(f.id), kind = "goto", label = "Explore for Ritual altars", cell = f.cell,
-                data = { near = 15 }, score = 100 * ctx.priority("ritual_explore"),
+                data = { near = 15 }, collect = true, score = 100 * ctx.priority("ritual_explore"),
             }
         end
     end
@@ -297,7 +297,7 @@ function M.propose(ctx, out)
             if cell then
                 out[#out + 1] = {
                     key = "ritual_revisit:" .. k, kind = "goto", label = "Go to the failed Ritual altar for a nav grid update", cell = cell,
-                    data = { near = 15 }, repeatable = true, score = ctx.score(100, prio, Move.dist(ctx.pos, cell)),
+                    data = { near = 15 }, repeatable = true, collect = true, score = ctx.score(100, prio, Move.dist(ctx.pos, cell)),
                 }
             end
         end

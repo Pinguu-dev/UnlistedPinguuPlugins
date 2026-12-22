@@ -77,7 +77,11 @@ return Pickup.module({
     end,
     finished = function(e)
         local m = find(e)
-        return m == nil or m.released == true or not targetable(e)
+        if m and m.released == true then return true end
+        local me = core.object_manager.get_local_player()
+        local a, b = me and me:get_position(), e:get_position()
+        if not a or not b or (a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 > 60 * 60 then return false end
+        return not targetable(e)
     end,
     run = function(e, task, ctx)
         local mc = ctx.mcfg("essence")

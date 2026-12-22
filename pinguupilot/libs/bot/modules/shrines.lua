@@ -50,6 +50,12 @@ local function targetable(e)
     return ok and v ~= false
 end
 
+local function encased(e)
+    if not tostring(e:get_path() or ""):find("EncasedShrine", 1, true) then return false end
+    local ok, it = pcall(e.get_interaction, e)
+    return ok and type(it) == "table" and it.available == false
+end
+
 return Pickup.module({
     id = "shrines",
     name = "Shrines",
@@ -65,7 +71,7 @@ return Pickup.module({
             local e = sh.entity
             local id = tostring(sh.id or "")
             local name = tostring(sh.name or sh.id or "Shrine")
-            if e and targetable(e) and sh.available ~= false and not skip[id:lower()] and not skip[name:lower()] then
+            if e and targetable(e) and not encased(e) and sh.available ~= false and not skip[id:lower()] and not skip[name:lower()] then
                 local row = Pickup.entity_row(e, "Shrine: " .. name, 100)
                 if row then out[#out + 1] = row end
             end

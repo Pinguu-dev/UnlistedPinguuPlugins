@@ -1,3 +1,4 @@
+local Items = require("bot.items")
 local Rules = {}
 
 Rules.FIELDS = {
@@ -34,6 +35,7 @@ local function cond_ok(item, c)
     local f = field_by_id[c.field]
     if not f then return true end
     local v = item[c.field]
+    if c.field == "value" and item.row then v = Items.value_ex(item.row) end
     if f.kind == "rarity" then
         return compare(RARITY[tostring(v or "normal"):lower()], c.op, RARITY[tostring(c.value or "normal"):lower()])
     end

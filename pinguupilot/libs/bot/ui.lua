@@ -301,6 +301,8 @@ local function editor(id)
 end
 
 local function pretty_class(id)
+    local known = Items.class_labels()[id]
+    if known then return known end
     local s = tostring(id):gsub("(%l)(%u)", "%1 %2"):gsub("(%a)(%d)", "%1 %2")
     return s
 end
@@ -428,7 +430,7 @@ local function rule_body(id, rule, opts)
     local ach, all = kit.toggle("Every item (only the conditions count)", rule.all == true)
     if ach then rule.all = all; Store.touch() end
     if not rule.all then
-        local classes = Items.classes()
+        local classes = Items.pick_classes()
         local labels = { "Add an item class..." }
         for _, c in ipairs(classes) do labels[#labels + 1] = pretty_class(c) end
         local cch, ci = kit.dropdown("add_class", labels, 1, { width = 260, search = true })
@@ -564,6 +566,152 @@ local function draw_loot()
     end)
 end
 
+local INV_COLS, INV_ROWS = 12, 5
+local INV_REFRESH_MS = 500
+local RARITY_COLORS = {
+    normal = { 200, 200, 200, 255 }, magic = { 136, 136, 255, 255 }, rare = { 255, 255, 119, 255 }, unique = { 200, 110, 50, 255 },
+}
+local inv = { at = -math.huge, rows = nil, sel = nil }
+
+local function faded(color, alpha)
+    return { color[1], color[2], color[3], alpha }
+end
+
+local function inventory_rows()
+    local now = core.get_update_time()
+    if now - inv.at < INV_REFRESH_MS then return inv.rows end
+    inv.at = now
+    local ok, rows = pcall(core.inventory.get_items, "main")
+    inv.rows = ok and type(rows) == "table" and rows or nil
+    if inv.rows then
+        table.sort(inv.rows, function(a, b)
+            if (a.y or 0) ~= (b.y or 0) then return (a.y or 0) < (b.y or 0) end
+            return (a.x or 0) < (b.x or 0)
+        end)
+    end
+    return inv.rows
+end
+
+local function short_number(v)
+    if v >= 100 then return string.format("%.0f", v) end
+    return string.format("%.1f", v)
+end
+
+local function inventory_grid(rows, selected)
+    local th = core.ui.theme()
+    local cell = math.max(24, math.min(52, math.floor((kit.width() or 480) / INV_COLS)))
+    kit.canvas(cell * INV_COLS, cell * INV_ROWS, function(p)
+        for y = 0, INV_ROWS - 1 do
+            for x = 0, INV_COLS - 1 do
+                p:rect(x * cell + 1, y * cell + 1, cell - 2, cell - 2, { color = faded(th.raised, 110), rounding = 4, border = faded(th.muted, 45), border_width = 1 })
+            end
+        end
+        for _, row in ipairs(rows) do
+            if row.x and row.y then
+                local x, y = row.x * cell + 1, row.y * cell + 1
+                local w, h = (row.w or 1) * cell - 2, (row.h or 1) * cell - 2
+                local color = RARITY_COLORS[tostring(row.rarity or "normal")] or RARITY_COLORS.normal
+                local over, clicked = p:hit(x, y, w, h)
+                local on = selected ~= nil and row.item_id == selected.item_id
+                p:rect(x, y, w, h, {
+                    color = faded(color, (on or over) and 60 or 28), rounding = 4,
+                    border = on and th.accent or faded(color, over and 230 or 110), border_width = on and 2 or 1,
+                })
+                local art = Items.icon(row)
+                if art then p:image(x + 3, y + 3, art, { width = w - 6, height = h - 6 }) end
+                if (row.stack or 1) > 1 then p:text(x + 4, y + 2, tostring(row.stack), { size = 12, font = "semibold", color = th.text, shadow = true }) end
+                local ex = Items.value_ex(row)
+                if ex and ex >= 0.1 then
+                    p:text(x + w - 3, y + h - 15, short_number(ex) .. " ex", { size = 11, font = "semibold", color = th.text, align = "right", shadow = true })
+                end
+                if clicked then inv.sel = row.item_id end
+            end
+        end
+    end)
+end
+
+local function yes_no(v)
+    return v and "Yes" or "No"
+end
+
+local function add_item_rule(list, rule)
+    rule.key = "stash_rules_item_" .. tostring(#list + 1) .. "_" .. tostring(math.floor(core.get_update_time()))
+    table.insert(list, 1, rule)
+    editor("stash_rules").open = rule.key
+    Store.touch()
+end
+
+local function inventory_details(row, list)
+    local item = Items.normalize(row, false)
+    local rarity = tostring(row.rarity or "normal")
+    kit.text(tostring(item.name or item.base or "?"), { color = RARITY_COLORS[rarity] })
+    kit.kv("Item class", row.class and pretty_class(row.class) or "?")
+    kit.kv("Base", tostring(item.base or "?"))
+    kit.kv("Rarity", (rarity:gsub("^%l", string.upper)))
+    if row.ilvl then kit.kv("Item level", row.ilvl) end
+    if item.tier or row.tier then kit.kv("Waystone tier", item.tier or row.tier) end
+    if (row.max_stack or 1) > 1 or item.stack > 1 then kit.kv("Stack size", item.stack) end
+    kit.kv("Size (width x height)", item.width .. " x " .. item.height)
+    kit.kv("Identified", yes_no(item.identified))
+    kit.kv("Corrupted", yes_no(item.corrupted))
+    local ex = Items.value_ex(row)
+    kit.kv("Market value", ex and (short_number(ex) .. " ex") or "no price")
+    local any = false
+    for _, m in ipairs(row.mods or {}) do
+        for _, line in ipairs(Items.mod_lines(m)) do
+            if not any then
+                any = true
+                kit.space(4)
+                kit.text("MODS", { muted = true })
+            end
+            kit.text(tostring(line) .. (m.implicit and "  (implicit)" or m.name and ("  (" .. m.name .. ")") or ""))
+        end
+    end
+    kit.space(4)
+    local rule = Rules.first(list, item)
+    if rule then
+        kit.kv("Stash rule", rule_title(rule))
+        kit.kv("Goes to", rule.tabs and rule.tabs ~= "" and rule.tabs or "dump tabs")
+    else
+        kit.kv("Stash rule", "none, goes to the dump tabs")
+    end
+    kit.space(4)
+    if row.class and kit.button("Rule for this class", { kind = "primary", icon = W.icon("plus") }) then
+        add_item_rule(list, Rules.rule({ row.class }, {}, {}, { tabs = "" }))
+    end
+    if item.base then
+        if row.class then kit.same_line() end
+        if kit.button("Rule for this base", { kind = "secondary", icon = W.icon("plus") }) then
+            add_item_rule(list, Rules.rule({}, { item.base }, {}, { tabs = "" }))
+        end
+    end
+end
+
+local function draw_inventory(list)
+    core.imgui.push_id("inventory_view")
+    local rows = inventory_rows()
+    if not rows then
+        kit.text("Your inventory shows up here once you are in game.", { muted = true })
+    elseif #rows == 0 then
+        kit.text("Your inventory is empty.", { muted = true })
+    else
+        local selected = nil
+        for _, row in ipairs(rows) do
+            if row.item_id == inv.sel then selected = row end
+        end
+        selected = selected or rows[1]
+        kit.columns({ 3, 2 }, function(i)
+            if i == 1 then
+                kit.text("Click an item to see everything a rule can check.", { muted = true })
+                inventory_grid(rows, selected)
+            else
+                inventory_details(selected, list)
+            end
+        end)
+    end
+    core.imgui.pop_id()
+end
+
 local function draw_stash()
     local sm = Store.module("stash")
     local vm = Store.module("vendor")
@@ -571,6 +719,7 @@ local function draw_stash()
     if ch then view.stash = i end
     kit.space(4)
     if view.stash == 1 then
+        kit.card("Your inventory", function() draw_inventory(sm.rules) end)
         kit.card("Stashing", function()
             kit.grid(2, function(k)
                 if k == 1 then
@@ -889,6 +1038,7 @@ local function draw_combat()
             end)
             kit.card("Movement", function()
                 W.toggle(c.movement, "background", "Keep running in the background", "The bot keeps going while you are in another window (direct actions work without focus)")
+                W.toggle(c.movement, "auto_login", "Log in again after a disconnect", "While the bot runs: presses Enter on the login screen (saved login details, up to 3 tries). The game window must be in front")
                 key_button(c.movement, "portal_key", "Portal key", "Your in-game key for 'Use Portal' (only used when Unlisted cannot open the portal directly)")
                 W.toggle(c.movement, "mouse_fallback", "Use the mouse when direct actions are refused",
                     "Off: walking, looting and clicking objects only run as direct game actions, the cursor is never moved")
@@ -998,6 +1148,10 @@ function UI.workspace()
     local theme = core.ui.theme()
     header(theme)
     kit.space(6)
+    if Bot.ui_page then
+        tab = Bot.ui_page
+        Bot.ui_page = nil
+    end
     local _, t = kit.tabs("bot_tabs", TABS, tab)
     tab = t
     kit.space(4)

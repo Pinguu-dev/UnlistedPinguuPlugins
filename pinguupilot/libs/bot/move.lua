@@ -335,6 +335,32 @@ local function nearest_index(pos, cells)
 end
 Move.nearest_index = nearest_index
 
+function Move.travelling(now, pos)
+    if not goal or now - last_call > 1500 then return false end
+    if not path then return job ~= nil and dist(pos, goal) > 6 end
+    if #path == 0 then return false end
+    return dist(pos, path[#path]) > 6
+end
+
+function Move.safe_ahead(pos, limit)
+    if not path then return nil end
+    local first = nearest_index(pos, path)
+    local walked, prev, checked = 0, pos, 0
+    for i = first, #path do
+        local c = path[i]
+        if c.via then return nil end
+        local step = dist(prev, c)
+        walked, checked, prev = walked + step, checked + step, c
+        if walked > limit then return nil end
+        if checked >= 3 or i == #path then
+            checked = 0
+            local g = core.nav.get_danger({ x = math.floor(c.x), y = math.floor(c.y) })
+            if g and not g.in_danger then return { x = c.x, y = c.y, safe = true } end
+        end
+    end
+    return nil
+end
+
 local function segment_nearest(pos)
     local first = math.min(Move.progress or 1, #path)
     local last = #path

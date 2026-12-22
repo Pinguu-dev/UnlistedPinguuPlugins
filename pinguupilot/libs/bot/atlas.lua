@@ -112,8 +112,18 @@ local function passable(mc, n, is_dest)
     return mc.dest_start == true and is_dest(n) and A.base_ok(n)
 end
 
+local REVISIT_LIMIT = 2
+A.revisits = {}
+
+local function revisitable(mc, n, blacklist, is_dest)
+    local s = n.state or {}
+    return mc.dest_start == true and s.completed == true and s.traversable == true and not s.in_progress and not s.failed
+        and not blacklist[n.id] and (A.revisits[n.id] or 0) < REVISIT_LIMIT and is_dest(n) and A.base_ok(n)
+end
+
 local function startable(mc, n, tier, blacklist, is_dest)
     if runnable(mc, n, tier, blacklist) then return true end
+    if is_dest and revisitable(mc, n, blacklist, is_dest) then return true end
     return mc.dest_start == true and is_dest(n) and open_state(n, tier, blacklist) and A.base_ok(n)
 end
 
@@ -349,15 +359,22 @@ local function is_present(r, rows, xy)
     return r.x ~= nil and r.y ~= nil and xy[r.x .. "," .. r.y] == true
 end
 
+local STATIC_TRIES = 3
+
 local function load_static(sel, nodes, count, now)
+    tiles.static_tries = tiles.static_tries or {}
     local rows, xy = present_rows(nodes)
     local loading = false
     local tried = 0
     for _, r in ipairs(P.load_rows(sel)) do
-        if r.x and r.y and not is_present(r, rows, xy) then
+        local key = tostring(r.x) .. "," .. tostring(r.y)
+        if r.x and r.y and not is_present(r, rows, xy) and (tiles.static_tries[key] or 0) < STATIC_TRIES then
             if tried >= 3 then break end
             tried += 1
-            loading = request_tile(r.x, r.y, count, now) or loading
+            if request_tile(r.x, r.y, count, now) then
+                loading = true
+                tiles.static_tries[key] = (tiles.static_tries[key] or 0) + 1
+            end
         end
     end
     return loading
@@ -524,15 +541,59 @@ local function progression(mc, nodes, tier, blacklist, now)
     local pmc = setmetatable({ dest_start = true }, { __index = mc })
     local dist, origin, by_id = search(nodes, pmc, tier, blacklist, is_dest)
     local best, bd, bs, pending = nil, math.huge, nil, {}
+    local seen = {}
     for _, g in ipairs(P.GROUPS) do
         local s = P.next_state(p, g)
         if s then
             local target = s.next(s, nodes, dist)
+            seen[#seen + 1] = s.name .. " = " .. (target and (tostring(target.area_name or target.area) .. " " .. (dist[target.id] and string.format("%.1f", dist[target.id]) or "unreachable")) or "no node")
             if target and dist[target.id] then
                 if dist[target.id] < bd then best, bd, bs = target, dist[target.id], s end
             else
                 pending[#pending + 1] = s
             end
+        end
+    end
+    local line = table.concat(seen, " | ")
+    for _, s in ipairs(pending) do
+        local t = s.next(s, nodes, dist)
+        if t and not dist[t.id] then
+            local function flags(n)
+                local f = {}
+                for k, v in pairs(n.state or {}) do if v == true or k == "unlock_met" then f[#f + 1] = k .. "=" .. tostring(v) end end
+                table.sort(f)
+                return tostring(n.area_name or n.area) .. " [" .. table.concat(f, ",") .. "] filter=" .. tostring(A.allowed(mc, n)) .. " blocked=" .. tostring(blacklist[n.id])
+            end
+            local text = "Bot: no route to " .. flags(t)
+            for _, c in ipairs(t.connections or {}) do text ..= " <- " .. (by_id[c] and flags(by_id[c]) or "not loaded") end
+            if text ~= tiles.route_line then
+                tiles.route_line = text
+                core.log(text)
+            end
+        end
+    end
+    if line ~= tiles.progress_line then
+        tiles.progress_line = line
+        core.log("Bot: progression candidates (" .. count .. " nodes): " .. line)
+    end
+    local hunt = tiles.hunt
+    if not hunt or now - hunt.seen > 45000 then
+        hunt = { start = now, seen = now }
+        tiles.hunt = hunt
+        tiles.attempts = {}
+        tiles.static_tries = {}
+        flood = { asked = {}, tickets = {}, count = 0, last = nil }
+    end
+    hunt.seen = now
+    if best and bd > 1.5 and #pending > 0 and now - hunt.start < 15000 then
+        if load_pending(count, now) then return nil, "loading the Atlas for closer progression targets", "wait" end
+        local names = {}
+        for _, s in ipairs(pending) do
+            if s.load and load_static(s.load, nodes, count, now) then names[#names + 1] = s.name end
+        end
+        if #names > 0 then
+            core.log("Bot: loading the Atlas for targets that may be closer: " .. table.concat(names, ", "))
+            return nil, "loading the Atlas for closer progression targets", "wait"
         end
     end
     if best then
@@ -550,7 +611,7 @@ local function progression(mc, nodes, tier, blacklist, now)
             end
         end
         if #guided > 0 then return nil, "loading the Atlas guided for: " .. table.concat(guided, ", "), "wait" end
-        if #unguided > 0 and load_more(count, now) then return nil, "loading the Atlas for: " .. table.concat(unguided, ", "), "wait" end
+        if #unguided > 0 and load_all(nodes, count, now) then return nil, "loading the Atlas for: " .. table.concat(unguided, ", "), "wait" end
     end
     local unlock = next_point_unlock(nodes, dist)
     if unlock then

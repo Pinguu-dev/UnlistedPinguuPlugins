@@ -1,5 +1,5 @@
 {
-  "lua.pinguupilot.bot_status": "running=false\nphase=idle\nstatus=stopped\ntask=-\nnote=nil\nmove=nil",
+  "lua.pinguupilot.bot_status": "running=false\nphase=idle\nstatus=stopped: No logbook stash tabs configured.\ntask=-\nnote=nil\nmove=nil\ne1=15:28:32 stopped: No logbook stash tabs configured.\ne2=15:28:32 Map Device: No logbook stash tabs configured.\ne3=15:28:08 resumed after a plugin reload\ne4=15:28:08 started (AlchAndGo, profile Default)",
   "lua.pinguupilot.range_circle": true,
   "lua.pinguupilot.orb_key": 5,
   "lua.pinguupilot.overlay_x": 26,

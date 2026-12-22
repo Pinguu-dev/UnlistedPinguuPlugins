@@ -344,6 +344,18 @@ local combat_key = new_hotkey(s.combat_key, s.combat_mode)
 local travel_key = new_hotkey(s.travel_key, s.travel_mode)
 local flask_key = new_hotkey(s.flask_key, s.flask_mode)
 
+do
+    local okH, saved = pcall(core.storage.get, "hotkey_resume")
+    if okH and type(saved) == "table" then
+        pcall(core.storage.set, "hotkey_resume", nil)
+        if os.time() - (tonumber(saved.at) or 0) < 60 then
+            combat_key.user = saved.combat == true
+            travel_key.user = saved.travel == true
+            flask_key.user = saved.flask == true
+        end
+    end
+end
+
 local function update_hotkey(h, focused)
     local mode = h.mode:get()
     if mode == 2 then
@@ -1061,6 +1073,7 @@ local rotation_hold = false
 
 local swap = { at = -math.huge, from = nil }
 local swap_failed = {}
+local swap_unused = {}
 
 local function set_sources()
     local ctx = core.combat.get_context({ unattended = true })
@@ -1131,6 +1144,8 @@ function runner.set_ok(h)
     local want = h.item.set
     if want == nil then return true, nil end
     local active = active_set()
+    local unused = swap_unused[h.item.uid]
+    if active ~= nil and active ~= want and unused and core.get_update_time() - unused < 3000 then return false, "not usable after the last weapon swap" end
     if active ~= nil and active ~= want and s.auto_swap:get() and not (swap_failed[want] and core.get_update_time() - swap_failed[want] < 3000) then return true, nil end
     if active ~= nil and active ~= want then return false, "weapon set " .. tostring(set_name(want)) .. " not active" end
     return true, nil
@@ -1588,10 +1603,14 @@ local function rotation_tick(tw)
                 local ok, why = false, nil
                 if inst then ok, why = safe(inst, "canUse", tw) end
                 if inst then inst.lastReason = ok and "ready" or tostring(why) end
-                if not ok then trace((item.name or item.id) .. " not usable right after the weapon swap: " .. tostring(why)) end
+                if not ok then
+                    swap_unused[uid] = core.get_update_time()
+                    trace((item.name or item.id) .. " not usable right after the weapon swap: " .. tostring(why))
+                end
                 if ok then
                     swap.stay = false
                     safe(inst, "use", tw, nil)
+                    if not cast.waiting then swap_unused[uid] = core.get_update_time() end
                     rotation.last = index
                     state.status = "Rotation: " .. (item.name or item.id) .. " [" .. tostring(inst.shortName) .. "] after weapon swap"
                     return
@@ -1740,7 +1759,9 @@ local function do_skills(me, now)
     local seq, action_name, busy = current_action(me)
     tick.seq, tick.action_name, tick.target_row, tick.busy = seq, action_name, target, busy
     local want_set = tonumber(eff.set) or 0
-    if want_set > 0 and target and active_set() ~= nil and active_set() ~= want_set and not swap_pending() then
+    if not (combat_key.on and target) and swap.from == nil then swap.for_uid = nil end
+    local for_skill = type(swap.for_uid) == "number" and active_set() == swap.want
+    if want_set > 0 and target and not for_skill and not cast.waiting and active_set() ~= nil and active_set() ~= want_set and not swap_pending() then
         swap_to(want_set, "rotation:" .. tostring(eff.uid))
     end
     tick.cond_ctx = make_context(me, target, me:get_vitals())
@@ -1962,6 +1983,7 @@ function on_area_change(area)
     aims = {}
     key_only = {}
     swap_failed = {}
+    swap_unused = {}
     bad_key = {}
     instances = {}
     info_cache = {}
@@ -2640,6 +2662,7 @@ local function show_settings(group)
 end
 
 function on_workspace()
+    if Bot.ui_page then page = 2 end
     local pch, pi = kit.segmented("copilot_page", { "Combat", "Map Bot" }, page)
     if pch then page = pi end
     kit.space(6)
@@ -2695,7 +2718,11 @@ end
 function on_unload(reason)
     pcall(BuffBook.flush)
     pcall(OrbMove.sprint_stop, "unloaded")
+    if reason == "reload" then
+        pcall(core.storage.set, "hotkey_resume", { at = os.time(), combat = combat_key.user == true, travel = travel_key.user == true, flask = flask_key.user == true })
+    end
     if reason == "reload" and Bot.running then
+        if Bot.by_id.clear then pcall(Bot.by_id.clear.save_explored) end
         pcall(core.storage.set, "bot_resume", { at = os.time(), stop_after = Bot.stop_after_map == true })
     end
 end

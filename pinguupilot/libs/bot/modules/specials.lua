@@ -20,7 +20,6 @@ local SIM_PATROL_RADIUS = 300
 local SIM_PORTAL_RANGE = 50
 
 local INTERACT = {
-    { path = "Act2/2_2/Objects/BossChainAnchor_" },
     { path = "Maps/Augury/Objects/DoorLever" },
     { path = "Crypt/Objects/CryptSecretDoorSwitch" },
     { path = "PrisonBossDoorLever" },
@@ -76,6 +75,8 @@ local AREAS = {
     MapCavernCity = "SacredReservoir",
     Delirium_Act1Town = "Simulacrum",
     Delirium_Act1Town_Quest = "Simulacrum",
+    MapUberBoss_Delirium = "WitheredWillow",
+    Abyss_Pinnacle = "WellOfSouls",
     BreachDomain_01 = "TwistedDomain",
     ChayulaLeague_Tower = "HiveFortress",
     RitualLeagueBoss = "CruxOfNothingness",
@@ -138,8 +139,79 @@ function M.on_area()
     seer = { done = false, tries = 0 }
 end
 
+local STONE_LOOK_MS = 8000
+local STONE_LIMIT_MS = 90000
+
+local ORACLE = "AbyssJusticeOracleIdentifier"
+
+local function oracle_pending(ctx, waited)
+    if ctx.area:get_id() ~= "Abyss_Pinnacle" or st.oracle_done then return false end
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = ORACLE }) or {}) do
+        local id = e:get_id()
+        local okN, npc = pcall(e.get_npc, e)
+        if id and okN and type(npc) == "table" and (npc.has_quest ~= true or (st.sends[id] or 0) >= 3) then
+            st.oracle_done = true
+            core.log("Bot: the Lurking Creature has nothing more to say, leaving")
+            return false
+        end
+        if id then
+            st.stone_hunt = false
+            return waited < STONE_LIMIT_MS
+        end
+    end
+    if waited > STONE_LIMIT_MS then
+        st.oracle_done = true
+        core.log("Bot: the Lurking Creature was not found, leaving")
+        return false
+    end
+    st.stone_hunt = true
+    return true
+end
+
+function M.stone_pending(ctx, done_since)
+    if oracle_pending(ctx, ctx.now - done_since) then return true end
+    if st.wisp_map == nil then
+        local ok, saved = pcall(core.storage.get, "wisp_map")
+        st.wisp_map = ok and type(saved) == "table" and saved.wisps == true and saved.area ~= "MapDerelictMansion" and saved.area == ctx.area:get_id() and os.time() - (tonumber(saved.at) or 0) < 3600
+        if st.wisp_map then core.log("Bot: wisp map, the Draiocht Hengestone has to be used before leaving") end
+    end
+    st.stone_hunt = false
+    if not st.wisp_map or st.stone_done then return false end
+    local present = false
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = "Endgame/AnomalyObject", sleeping = true }) or {}) do
+        local id = e:get_id()
+        present = true
+        if (st.sends[id] or 0) > 0 and e:is_targetable() ~= true then
+            st.stone_done = true
+            core.log("Bot: Draiocht Hengestone used")
+            return false
+        end
+        local p = e:get_position()
+        if p and not st.stone_logged then
+            st.stone_logged = true
+            core.log("Bot: Draiocht Hengestone at " .. p.x .. "," .. p.y .. ", targetable " .. tostring(e:is_targetable()))
+        end
+    end
+    local waited = ctx.now - done_since
+    local clear = ctx.bot.by_id.clear
+    local searched = waited > STONE_LOOK_MS and not present and clear ~= nil and clear.explore_exhausted()
+    if waited > STONE_LIMIT_MS or searched then
+        if not st.stone_missed then
+            st.stone_missed = true
+            core.log("Bot: Draiocht Hengestone not found, leaving without it")
+        end
+        return false
+    end
+    st.stone_hunt = waited > STONE_LOOK_MS
+    return true
+end
+
+function M.stone_hunting()
+    return st.stone_hunt == true
+end
+
 function M.want_exit()
-    return seer.done and "map done" or nil
+    return (seer.done or sim.done or st.leave) and "map done" or nil
 end
 
 function M.settings(mc, W)
@@ -284,9 +356,19 @@ local function targetable(e)
     return ok and v == true
 end
 
+local function reward_left_at(npc)
+    local left = core.storage.get("left_rewards")
+    if type(left) ~= "table" or not next(left) then return false end
+    local okP, pending = pcall(core.quests.get_pending_rewards)
+    for _, r in ipairs(okP and type(pending) == "table" and pending or {}) do
+        if left[r.offer] and r.npc == npc then return true end
+    end
+    return false
+end
+
 local function has_quest(e)
     local okN, n = pcall(e.get_npc, e)
-    return okN and type(n) == "table" and n.has_quest == true
+    return okN and type(n) == "table" and n.has_quest == true and not reward_left_at(n.id)
 end
 
 local function use(out, e, label, extra)
@@ -680,6 +762,193 @@ function MAP.CopperCitadel(ctx, out)
     end
     local bp = boss:get_position()
     if bp and reachable(bp, 3) then fight(ctx, out, "jamanra", boss, "Fighting Jamanra", { urgent = true }) end
+end
+
+local WILLOW = "Metadata/Monsters/DeliriumTangmazu/"
+local WILLOW_KEYS = {
+    ["Metadata/Items/Currency/Delirium/DeliriumPinnacleKey"] = true,
+    ["Metadata/Items/QuestItems/Gallows/Endgame/DeliriumPinnacleKeyQuest"] = true,
+}
+
+local function league_flag(name)
+    local ok, v = pcall(core.quests.is_league_flag_set, name)
+    return ok and v == true
+end
+
+local function willow_key(inventory)
+    for _, row in ipairs(core.inventory.get_item_rows(inventory) or {}) do
+        if WILLOW_KEYS[tostring(row.id)] then return row end
+    end
+    return nil
+end
+
+local function willow_mirror(ctx, mirror)
+    if not ctx.act.every("willow_mirror", 1200, ctx.now) then return end
+    local what, res, why
+    if league_flag("DeliriumPinnacleKeyUsed") then
+        what, res, why = "activating the mirror", core.world.activate_receptacle(mirror)
+    else
+        local cursor = core.cursor.get()
+        if cursor and cursor.empty == false then
+            if willow_key("cursor") then
+                what, res, why = "socketing the Raven's Reflection", core.world.socket_receptacle(mirror, 0)
+            else
+                local cell = core.inventory.find_space(cursor.w or 2, cursor.h or 4, "main")
+                if not cell then
+                    ctx.log_once("willow cursor", "Bot: no room to free the cursor for the Raven's Reflection")
+                    return
+                end
+                what, res, why = "freeing the cursor", core.inventory.place("main", cell.x, cell.y)
+            end
+        else
+            local row = willow_key("main")
+            if not row then return end
+            what, res, why = "picking up the Raven's Reflection", core.inventory.lift("main", row)
+        end
+    end
+    core.log("Bot: Withered Willow: " .. what .. " -> " .. (res and "ok" or tostring(why)))
+end
+
+function MAP.WitheredWillow(ctx, out)
+    for _, madox in ipairs(by_path("Metadata/NPC/League/Affliction/ElderMadoxHub")) do
+        local wants = has_quest(madox) or not league_flag("DeliriumHubCraftingBenchUnlocked")
+        if wants and not st.reward_left and targetable(madox) and (st.sends[madox:get_id()] or 0) < 3 or core.game_ui.is_open("reward") == true then
+            use(out, madox, "Talking to Elder Madox", { talk = true, urgent = true })
+            return
+        end
+    end
+    if not league_flag("SimulacrumDeliriumCompleted") or league_flag("EndgameDeliriumPinnacleBossDefeated") then return end
+    if not league_flag("EndgameDeliriumPinnacleBossOpened") then
+        if not league_flag("DeliriumPinnacleKeyUsed") and not willow_key("main") and not willow_key("cursor") then
+            ctx.log_once("willow key", "Bot: Withered Willow: no Raven's Reflection in the inventory")
+            return
+        end
+        for _, mirror in ipairs(by_path(WILLOW .. "Objects/TangmazuGrottoMirror", { range = 1500 })) do
+            live(out, "willow_mirror", nav_of(mirror), "Opening the mirror", 20, { urgent = true, at_target = function(c)
+                local e = core.object_manager.get_entity(mirror:get_id())
+                if e then willow_mirror(c, e) end
+            end })
+            return
+        end
+        return
+    end
+    local boss = boss_of({ WILLOW .. "TangmazuBoss.ao" })
+    if boss and boss:is_alive() then
+        local p = boss:get_position()
+        if p and reachable(p, 3) then
+            fight(ctx, out, "willow_boss", boss, "Fighting the Raven Trickster", { urgent = true })
+            return
+        end
+    end
+    for _, name in ipairs({ "GrottoTransition", "TangmazuMindEntranceAreaTransition_Animate" }) do
+        for _, e in ipairs(by_path(WILLOW .. "Objects/" .. name, { range = 1500 })) do
+            local p = e:get_position()
+            if p and targetable(e) and reachable(p, 8) then
+                st.sends[e:get_id()] = 0
+                use(out, e, "Using the " .. (name == "GrottoTransition" and "Grotto" or "Mind") .. " transition", { urgent = true })
+                return
+            end
+        end
+    end
+    for _, e in ipairs(by_path(WILLOW .. "Objects/MindSceneBlocking", { range = 1500 })) do
+        local p = e:get_position()
+        if p and reachable(p, 8) then
+            live(out, "willow_scene", nav_of(e), "Watching the Mind scene", 4, { urgent = true })
+            return
+        end
+    end
+end
+
+local LURKING = "Metadata/NPC/Hideout/JusticeOracleIdentifier/AbyssJusticeOracleIdentifier"
+local KULEMAK_FX = "Metadata/Effects/Spells/monsters_effects/League_Abyss/Kulemak/"
+local WOUNDS = {
+    { seen = "AbyssLurkingEndgameNorthCrackSeen", done = "EndgameAbyssDarkDomainBossDefeated" },
+    { seen = "AbyssLurkingEndgameSouthCrackSeen", done = "EndgameAbyssOverrunMapComplete" },
+    { seen = "AbyssLurkingEndgameEastCrackSeen", done = "EndgameAbyssLightlessVoidBossDefeated" },
+}
+
+local function lurking_creature(ctx, out)
+    for _, e in ipairs(by_path(LURKING, { range = 1500 })) do
+        local p = e:get_position()
+        local near = p and walkable_near(p.x, p.y, 25)
+        if near then
+            if targetable(e) then
+                use(out, e, "Talking to the Lurking Creature", { talk = true, urgent = true, stand = near })
+            else
+                live(out, "lurking_walk", near, "Moving to the Lurking Creature", 6, { urgent = true })
+            end
+            return e
+        end
+    end
+    return nil
+end
+
+local function well_jump(out)
+    for _, name in ipairs({ "AbyssJumpInteractableActivated", "AbyssJumpInteractableQuest" }) do
+        for _, e in ipairs(by_path("Metadata/MiscellaneousObjects/Abyss/" .. name, { range = 1500 })) do
+            local p = e:get_position()
+            if p and targetable(e) and reachable(p, 8) then
+                use(out, e, "Jumping down the Well", { urgent = true })
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function MAP.WellOfSouls(ctx, out)
+    for _, w in ipairs(WOUNDS) do
+        if not league_flag(w.done) then
+            if league_flag(w.seen) then
+                st.leave = "spoke to the Lurking Creature"
+                return
+            end
+            for _, e in ipairs(by_path(LURKING, { range = 1500 })) do
+                if not has_quest(e) and core.npc.get_dialog() == nil then
+                    st.leave = "the Lurking Creature has no quest"
+                    return
+                end
+            end
+            lurking_creature(ctx, out)
+            return
+        end
+    end
+    if league_flag("AbyssPinnacleBossKilledQuest") then return end
+    if league_flag("AbyssBossKilled1") then
+        hold(ctx, out, "kulemak_phase", "Waiting after the first Kulemak", { urgent = true })
+        return
+    end
+    if league_flag("AbyssPinnacleBossInitiatedQuest") then
+        if well_jump(out) then return end
+        if #by_ao(KULEMAK_FX .. "ven_degen.ao", { range = 1500 }) > 0 then
+            local x, y, n = 0, 0, 0
+            for _, e in ipairs(by_ao(KULEMAK_FX .. "ven_degen_inner.ao", { range = 1500 })) do
+                local p = e:get_position()
+                if p then x, y, n = x + p.x, y + p.y, n + 1 end
+            end
+            local cell = n > 0 and walkable_near(math.floor(x / n + 0.5), math.floor(y / n + 0.5), 25)
+            if cell then
+                live(out, "kulemak_circle", cell, "Staying inside the circle", 4, { urgent = true })
+                return
+            end
+        end
+        local boss = boss_of({ "Metadata/Monsters/LeagueAbyss/LichBoss/LichBoss.ao" })
+        if boss and boss:is_alive() then
+            fight(ctx, out, "kulemak", boss, "Fighting Kulemak", { urgent = true })
+            return
+        end
+    end
+    if flag("AbyssPinnacleKeyQuestHeld") then
+        if well_jump(out) then return end
+        for _, e in ipairs(by_path("Metadata/Terrain/Gallows/Leagues/Abyss/AbyssPinnacle/Objects/AbyssUberBossDoorQuest", { range = 1500 })) do
+            if targetable(e) then
+                use(out, e, "Opening the door to the arena", { urgent = true })
+                return
+            end
+        end
+        return
+    end
+    lurking_creature(ctx, out)
 end
 
 local BENEDICTUS_AOS = {
@@ -1096,6 +1365,7 @@ function MAP.Kingsmarch(ctx, out)
     EF.kingsmarch(ctx, out, {
         by_path = by_path, by_ao = by_ao, ents = ents, use = use, live = live, hold = hold, fight = fight,
         has_quest = has_quest, reachable = reachable, nav_of = nav_of, targetable = targetable, state_num = state_num, dist = dist_of,
+        near = function(e) return dist_of(ctx, e) end,
     })
 end
 
@@ -1106,18 +1376,23 @@ local function loot_pending(ctx)
     return false
 end
 
+local function sim_inside(p, radius)
+    local ok, v = pcall(core.nav.is_reachable, { x = math.floor(p.x), y = math.floor(p.y) }, radius or 0)
+    return ok and v == true
+end
+
 local function sim_patrol_point(ctx, center)
     if not sim.patrol or Move.dist(sim.patrol.center, center) > 20 then
         sim.patrol = { center = { x = center.x, y = center.y }, next = nil }
     end
     local pt = sim.patrol
-    if pt.next and Move.dist(ctx.pos, pt.next) >= 10 and reachable(pt.next, 0) then return pt.next end
+    if pt.next and Move.dist(ctx.pos, pt.next) >= 10 and sim_inside(pt.next) then return pt.next end
     pt.next = nil
     for _ = 1, 24 do
         local a = math.random() * math.pi * 2
         local r = math.random(0, math.floor(SIM_PATROL_RADIUS / 10)) * 10
         local p = { x = math.floor(center.x + r * math.cos(a)), y = math.floor(center.y + r * math.sin(a)) }
-        if reachable(p, 0) and Move.dist(ctx.pos, p) >= 10 then
+        if sim_inside(p) and Move.dist(ctx.pos, p) >= 10 then
             pt.next = p
             break
         end
@@ -1127,12 +1402,19 @@ local function sim_patrol_point(ctx, center)
 end
 
 function MAP.Simulacrum(ctx, out)
-    local mob = nearest_threat(ctx, 400)
+    local mob = nearest_threat(ctx, 400, function(r) return sim_inside(r, 8) end) or nearest_threat(ctx, 400)
     if mob then live(out, "sim_mob", { x = mob.x, y = mob.y }, "Killing monster", math.max(6, ctx.pilot.reach() * 0.6)) end
     local okS, s = pcall(core.league.simulacrum.get_state)
     if not okS or type(s) ~= "table" or not s.possible then return end
+    local init_id = s.initiator and s.initiator:get_id()
+    if init_id then
+        st.used[init_id] = nil
+        if (st.sends[init_id] or 0) >= SEND_LIMIT - 1 and targetable(s.initiator) then sim.need_shard = s.wave end
+        if not targetable(s.initiator) or (st.sends[init_id] or 0) >= SEND_LIMIT then st.sends[init_id] = nil end
+    end
     local mc = ctx.mcfg(M.id)
-    for _, choice in ipairs({ mc.sim_first or "None", mc.sim_second or "None" }) do
+    local skip_shards = ctx.area:get_id() == "Delirium_Act1Town_Quest" and sim.need_shard ~= s.wave
+    for _, choice in ipairs(skip_shards and {} or { mc.sim_first or "None", mc.sim_second or "None" }) do
         local path = SIM_SHARDS[choice]
         if path then
             for _, shard in ipairs(by_path(path, { range = 600 })) do
@@ -1148,8 +1430,27 @@ function MAP.Simulacrum(ctx, out)
         use(out, s.finalizer, "Interacting with the final mirror")
         return
     end
-    if s.finished then
+    if not mob then
+        for _, mirror in ipairs(by_path("Objects/SimulacrumEndMirror", { range = 1000 })) do
+            local over = state_num(mirror, "simulacrum_over")
+            if over and over > 0 and targetable(mirror) then
+                if not loot_pending(ctx) then use(out, mirror, "Interacting with the final mirror") end
+                return
+            end
+        end
+    end
+    if s.finished then sim.over = true end
+    if not sim.over and ctx.area:get_id() == "Delirium_Act1Town_Quest" then
+        local okF, set = pcall(core.quests.is_league_flag_set, "SimulacrumDeliriumCompleted")
+        sim.over = okF and set == true
+    end
+    if sim.over then
         if loot_pending(ctx) then return end
+        sim.finished_at = sim.finished_at or ctx.now
+        if ctx.now - sim.finished_at < 7000 then
+            hold(ctx, out, "sim_loot", "Waiting for the final mirror loot")
+            return
+        end
         local portal, pd = nil, math.huge
         for _, e in ipairs(by_path("Metadata/MiscellaneousObjects/MultiplexPortal", { range = 1000 })) do
             local d = dist_of(ctx, e)
@@ -1159,14 +1460,28 @@ function MAP.Simulacrum(ctx, out)
             live(out, "sim_portal_walk", nav_of(portal), "Moving to the portal", SIM_PORTAL_RANGE - 5)
         elseif portal and targetable(portal) then
             use(out, portal, "Final wave finished, exiting map")
+        elseif not portal then
+            if not sim.entrance then
+                local okE, exits = pcall(ctx.area.get_exits, ctx.area)
+                local ex = okE and type(exits) == "table" and exits[1] or nil
+                sim.entrance = ex and core.nav.find_walkable_cell(ex.x, ex.y, 300, { reachable = true }) or false
+                core.log("Bot: no portal here, entrance " .. (sim.entrance and (sim.entrance.x .. "," .. sim.entrance.y) or "unknown"))
+            end
+            if sim.entrance and not sim.at_entrance then
+                if Move.dist(ctx.pos, sim.entrance) <= 15 then
+                    sim.at_entrance = true
+                else
+                    live(out, "sim_entrance", sim.entrance, "Going back to the entrance portal", 10)
+                    return
+                end
+            end
+            sim.done = true
         end
         return
     end
-    if s.phase == "starting" then
-        hold(ctx, out, "sim_wait", "Waiting for wave to start")
-        return
-    end
-    if s.phase == "active" then
+    local ready = s.initiator and targetable(s.initiator)
+    if not mob and loot_pending(ctx) then return end
+    if s.phase == "active" or (s.phase == "starting" and not ready) then
         local center = nil
         if s.initiator then center = nav_of(s.initiator) end
         center = center or s.initiator_pos
@@ -1316,7 +1631,7 @@ local function map_scripts(ctx, out)
             end
             local sp = sl:get_position()
             if okT and targ == true and inter and sp and not seal_open then
-                out[#out + 1] = { id = sl:get_id(), x = sp.x, y = sp.y, kind = "interact", label = "Activate the Runic Seal", urgent = true }
+                out[#out + 1] = { id = sl:get_id(), x = sp.x, y = sp.y, kind = "interact", label = "Activate the Runic Seal", urgent = true, seal = true }
                 seal_open = true
             end
         end
@@ -1397,6 +1712,13 @@ local function other_quest_npcs(ctx, present, out)
         local id, p, path = e:get_id(), e:get_position(), tostring(e:get_path() or "")
         local own = false
         for _, part in ipairs(OWN_MODULE_NPCS) do own = own or path:find(part, 1, true) ~= nil end
+        local known = id and st.npcs[id]
+        if known and p and not own and not present[id] and not has_quest(e) then
+            present[id] = true
+            if known.wanted and (st.sends[id] or 0) > 0 then core.log("Bot: finished talking to " .. tostring(known.name)) end
+            if (st.sends[id] or 0) > 0 then known.done = true end
+            known.wanted = false
+        end
         if id and p and not own and not present[id] and has_quest(e) then
             present[id] = true
             local name = tostring(e:get_name() or "the NPC")
@@ -1408,7 +1730,14 @@ local function other_quest_npcs(ctx, present, out)
             end
             k.done = (st.sends[id] or 0) >= NPC_TALK_LIMIT
             k.wanted = not k.done
-            if k.wanted and targetable(e) and reachable(p, 8) then use(out, e, "Talking to " .. name, { talk = true }) end
+            k.seen_at = k.seen_at or ctx.now
+            if k.wanted and reachable(p, 8) then
+                if targetable(e) then
+                    use(out, e, "Talking to " .. name, { talk = true })
+                elseif ctx.now - k.seen_at < 20000 then
+                    live(out, "npc_wait_" .. tostring(id), nav_of(e), "Waiting for " .. name .. " to talk", 15)
+                end
+            end
         end
     end
 end
@@ -1457,7 +1786,8 @@ local function quest_npcs(ctx, out)
     end
     for id, k in pairs(st.npcs) do
         if not present[id] and k.wanted and not k.done and reachable(k, 8) then
-            if Move.dist(ctx.pos, k) <= 40 then
+            k.back_since = k.back_since or ctx.now
+            if Move.dist(ctx.pos, k) <= 40 or ctx.now - k.back_since > 60000 then
                 k.done = true
             else
                 live(out, "npc_back_" .. tostring(id), { x = k.x, y = k.y }, "Going back to " .. k.name, 30)
@@ -1561,7 +1891,7 @@ function M.propose(ctx, out)
     end
     if st.talk and ctx.now - st.talk.at < 60000 then
         local okD, d = pcall(core.npc.get_dialog)
-        if okD and type(d) == "table" then
+        if okD and type(d) == "table" or core.game_ui.is_open("reward") == true then
             out[#out + 1] = {
                 key = "special:dialog", kind = "dialog", label = "Finishing the conversation",
                 cell = { x = ctx.pos.x, y = ctx.pos.y }, data = { id = "dialog", kind = "dialog", choice = st.talk.choice },
@@ -1574,13 +1904,13 @@ function M.propose(ctx, out)
             st.ballista_ids = st.ballista_ids or {}
             st.ballista_ids[t.id] = true
         end
-        if not st.used[t.id] then
+        if t.seal or not st.used[t.id] then
             out[#out + 1] = {
                 key = "special:" .. tostring(t.id), kind = t.kind, label = t.label, entity_id = type(t.id) == "number" and t.id or nil,
                 cell = { x = t.x, y = t.y }, data = t,
                 score = (t.ballista and 1000000) or (t.urgent and 50000) or (t.fallback and 1) or 150 * ctx.priority("specials") * (t.mult or 1),
                 interrupt = t.ballista or t.urgent or nil,
-                repeatable = t.ballista or t.live or t.recheck or nil,
+                repeatable = t.kind == "interact" or t.live or t.recheck or nil,
             }
         end
     end
@@ -1594,6 +1924,40 @@ local function listed(id)
 end
 
 local function dialog_step(ctx, choice)
+    if core.game_ui.is_open("reward") == true then
+        if st.reward_left then
+            if ctx.act.every("specials_reward_close", 800, ctx.now) then
+                local okI, whyI = core.input.press_action("close_panels")
+                ctx.log_once("reward close " .. tostring(whyI), "Bot: closing the reward window with the close key -> " .. tostring(okI) .. " " .. tostring(whyI))
+            end
+            return true
+        end
+        if ctx.act.every("specials_reward", 1500, ctx.now) then
+            local ids = {}
+            local okC, choices = pcall(core.quests.get_reward_choices)
+            for _, ch in ipairs(okC and type(choices) == "table" and choices or {}) do ids[#ids + 1] = tostring(ch.id) end
+            local key = table.concat(ids, ",")
+            st.reward_tries = st.reward_key == key and (st.reward_tries or 0) + 1 or 1
+            st.reward_key = key
+            if st.reward_tries > 3 then
+                st.reward_left = true
+                local okW, win = pcall(core.quests.get_reward_window)
+                local offer = okW and type(win) == "table" and win.offer
+                if offer then
+                    local left = core.storage.get("left_rewards")
+                    left = type(left) == "table" and left or {}
+                    left[offer] = true
+                    core.storage.set("left_rewards", left)
+                end
+                st.talk = nil
+                core.log("Bot: this quest reward needs a choice, left for you: " .. key)
+                return true
+            end
+            local okR, res, why = pcall(core.quests.take_all_rewards)
+            core.log("Bot: taking the quest rewards -> " .. (okR and res and "ok" or tostring(okR and why or res)))
+        end
+        return true
+    end
     local okD, d = pcall(core.npc.get_dialog)
     if not okD or type(d) ~= "table" then return false end
     if choice then
@@ -1635,6 +1999,7 @@ function M.run(task, ctx)
         task.cell = { x = x.x, y = x.y }
         local res, why = Move.to(ctx, task.cell, task.key, { near = t.near or 6, urgent = t.urgent })
         if res == "fail" then return "fail", why end
+        if x.at_target and Move.dist(ctx.pos, task.cell) <= (t.near or 6) + 4 then x.at_target(ctx) end
         return "running", t.label
     end
     if t.kind == "walk" then
@@ -1664,10 +2029,32 @@ function M.run(task, ctx)
     if t.ballista and not boss_kneeling() then return "done", "the boss stood up" end
     local e = core.object_manager.get_entity(t.id)
     if not e or e:is_targetable() ~= true then
-        st.used[t.id] = true
-        return "done", "used"
+        local sent = (st.sends[t.id] or 0) > 0
+        if sent and not (t.talk and e and has_quest(e)) then
+            if not t.seal then st.used[t.id] = true end
+            return "done", "used"
+        end
+        if not e or not listed(t.id) then return "done", "not usable yet" end
+        st.wait_usable = st.wait_usable or {}
+        local resW, whyW = Move.to(ctx, task.cell, task.key, { near = 12, urgent = t.urgent })
+        if resW == "fail" then return "fail", whyW end
+        if resW == "arrived" then
+            st.wait_usable[t.id] = st.wait_usable[t.id] or ctx.now
+            if ctx.now - st.wait_usable[t.id] > 20000 then
+                st.used[t.id] = true
+                core.log("Bot: " .. t.label .. ": never became usable, giving up")
+                return "done", "never became usable"
+            end
+        end
+        return "running", "waiting until it can be used"
     end
-    local res, why = ctx.act.interact(ctx, e, task.key, { force = true, retry_ms = 900 })
+    if st.wait_usable then st.wait_usable[t.id] = nil end
+    if t.stand and Move.dist(ctx.pos, t.stand) > 6 then
+        local resS, whyS = Move.to(ctx, t.stand, task.key, { near = 4, urgent = t.urgent })
+        if resS == "fail" then return "fail", whyS end
+        if resS ~= "arrived" then return "running", "moving" end
+    end
+    local res, why = ctx.act.interact(ctx, e, task.key, { force = true, retry_ms = 900, range = t.stand and 40 or nil })
     if res == "fail" then
         st.used[t.id] = true
         return "fail", why
@@ -1675,7 +2062,7 @@ function M.run(task, ctx)
     if res == "sent" then
         if t.talk then st.talk = { at = ctx.now, choice = t.choice } end
         st.sends[t.id] = (st.sends[t.id] or 0) + 1
-        if st.sends[t.id] >= SEND_LIMIT then
+        if st.sends[t.id] >= SEND_LIMIT and not t.seal then
             st.used[t.id] = true
             return "done", "no reaction"
         end

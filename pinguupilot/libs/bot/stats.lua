@@ -25,6 +25,10 @@ end
 
 function Stats.add_map(m)
     local seconds = math.floor((core.get_update_time() - m.started) / 1000)
+    if seconds >= 30 or m.exit_reason then
+        data.last_left = { name = tostring(m.name), at = os.time() }
+        save()
+    end
     if seconds < 30 then return end
     local row = {
         name = tostring(m.name), seconds = seconds, kills = m.kills, rares = m.rare_kills, loot = m.loot,

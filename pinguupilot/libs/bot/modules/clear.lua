@@ -65,6 +65,15 @@ local st = fresh()
 
 M.keep_on_resume = true
 
+function M.save_explored()
+    local area = core.object_manager.get_current_area()
+    local inst = area and area:get_instance_id()
+    if not inst or not st.tiles_done then return end
+    local list = {}
+    for id in pairs(st.tiles_done) do list[#list + 1] = id end
+    core.storage.set("explored_tiles", { at = os.time(), instance = inst, tiles = list })
+end
+
 function M.on_area()
     st = fresh()
 end
@@ -98,6 +107,23 @@ local function tile_rows(ctx)
     st.depth = {}
     st.tiles_done = st.tiles_done or {}
     st.tiles_done_n = st.tiles_done_n or 0
+    if not st.explored_loaded then
+        st.explored_loaded = true
+        local okS, saved = pcall(core.storage.get, "explored_tiles")
+        if okS and type(saved) == "table" then
+            pcall(core.storage.set, "explored_tiles", nil)
+            local okI, inst = pcall(ctx.area.get_instance_id, ctx.area)
+            if okI and inst and saved.instance == inst and os.time() - (tonumber(saved.at) or 0) < 60 then
+                for _, id in ipairs(saved.tiles or {}) do
+                    if not st.tiles_done[id] and rows[id] then
+                        st.tiles_done[id] = true
+                        if rows[id].walkable then st.tiles_done_n += 1 end
+                    end
+                end
+                core.log("Bot: explored tiles restored after the reload: " .. #(saved.tiles or {}))
+            end
+        end
+    end
     local hint_path = BOSS_HINT_TILES[ctx.area:get_id() or ""]
     st.hint_tiles = {}
     for i, t in ipairs(rows) do
@@ -334,6 +360,11 @@ local function request_completion_mobs(ctx)
         if not u.skip and not u.child and not ctx.bot.is_ignored(id) then
             local cell, ok = closest_reachable(u, CLOSEST_REACHABLE_LIMIT)
             if ok then
+                u.good_cell, u.good_at = cell, ctx.now
+            elseif u.good_cell and ctx.now - u.good_at < 8000 then
+                cell, ok = u.good_cell, true
+            end
+            if ok then
                 out[#out + 1] = { id = id, cell = cell, label = "Kill " .. tostring(u.name) .. " (map completion)", boss = true }
                 requested = true
             end
@@ -472,6 +503,8 @@ local function request_nearby(ctx, c)
     return out
 end
 
+local EXPLORE_KEEP_MS = 45000
+
 local function find_explore(ctx)
     if not st.terrain or ctx.now - (st.terrain_at or 0) > 30000 then
         st.terrain = ctx.area:get_terrain()
@@ -485,14 +518,29 @@ local function find_explore(ctx)
     if fr and fr.id and (st.tiles_done[fr.id] or ctx.tasks.blacklist["explore:" .. fr.id]) then fr = nil end
     if not fr or ctx.now - (fr.at or 0) > 1500 then
         Trace.log("clear find_frontier")
-        local res = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = true })
+        local res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = true })
         if res and res.id and ctx.tasks.blacklist["explore:" .. res.id] then
             mark_tile(res.id)
             Trace.log("clear find_frontier2")
-            res = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = true })
+            res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = true })
         end
-        if res and res.cell then
-            fr = { id = res.id, cell = { x = res.cell.x, y = res.cell.y }, at = ctx.now }
+        if not res and why ~= st.frontier_why then
+            st.frontier_why = why
+            core.log("Bot: no frontier: " .. tostring(why))
+        end
+        local pending = not res and (tostring(why):find("building", 1, true) or tostring(why):find("loading", 1, true))
+        if pending then
+            st.frontier_wait = st.frontier_wait or ctx.now
+            st.frontier = fr
+            return fr and fr.cell and fr or nil
+        end
+        st.frontier_wait = nil
+        st.exhausted = not res and tostring(why) == "no_frontier"
+        if res and res.cell and fr and fr.cell and fr.id ~= res.id and ctx.now - (fr.since or 0) < EXPLORE_KEEP_MS then
+            fr.at = ctx.now
+            ctx.log_once("explore keep " .. tostring(fr.id), "Bot: keeping explore target " .. fr.cell.x .. "," .. fr.cell.y .. ", the search would turn to " .. res.cell.x .. "," .. res.cell.y)
+        elseif res and res.cell then
+            fr = { id = res.id, cell = { x = res.cell.x, y = res.cell.y }, at = ctx.now, since = fr and fr.id == res.id and fr.since or ctx.now }
         else
             fr = { at = ctx.now }
         end
@@ -508,6 +556,10 @@ local EXPLORE_AREAS = {
     ExpeditionSubArea_UhtredBoss = true,
     ExpeditionSubArea_OlrothBoss = true,
 }
+
+local function is_simulacrum(ctx)
+    return tostring(ctx.area:get_id() or ""):find("Delirium_Act1Town", 1, true) == 1
+end
 
 local function rebuild(ctx)
     local c = ctx.cfg.clearing
@@ -536,8 +588,18 @@ local function rebuild(ctx)
         req.completion = completion
     end
     if c.kill_rares then req.rares = request_rares(ctx) end
+    local sp = ctx.bot.by_id.specials
+    if sp and sp.stone_hunting() then want_explore = true end
     if want_explore then req.explore = find_explore(ctx) end
     st.req = req
+end
+
+function M.explore_exhausted()
+    return st.exhausted == true
+end
+
+function M.frontier_pending(now)
+    return st.frontier_wait ~= nil and now - st.frontier_wait < 20000
 end
 
 function M.known_monsters()
@@ -604,7 +666,7 @@ end
 
 function M.complete(ctx)
     local c = ctx.cfg.clearing
-    if EF and EF.no_clearing(ctx.area:get_id()) then return false, {} end
+    if is_simulacrum(ctx) or EF and EF.no_clearing(ctx.area:get_id()) then return false, {} end
     local list = {}
     if c.require_completed then
         local o = objectives(ctx)
@@ -687,15 +749,30 @@ function M.propose(ctx, out)
     local c = ctx.cfg.clearing
     update_explored(ctx)
     local exped = ctx.bot.by_id.expedition
-    if EF and EF.no_clearing(ctx.area:get_id()) and not (exped and exped.in_sublevel(ctx)) then
+    if is_simulacrum(ctx) or EF and EF.no_clearing(ctx.area:get_id()) and not (exped and exped.in_sublevel(ctx)) then
+        local fr = st.req.explore
         st.req = { completion = {}, rares = {}, nearby = {}, hints = {}, explore = nil }
+        if EF and EF.searching(ctx) then
+            if (fr and st.tiles_done and st.tiles_done[fr.id]) or ctx.now - st.req_at >= REQUEST_MS then
+                st.req_at = ctx.now
+                fr = find_explore(ctx)
+            end
+            st.req.explore = fr
+            if fr and fr.cell and not st.tiles_done[fr.id] then
+                out[#out + 1] = {
+                    key = "explore:" .. tostring(fr.id), kind = "explore", label = "Explore for the quest target", cell = fr.cell, tile_id = fr.id,
+                    repeatable = true, score = score(ctx, "clear_explore", fr.cell),
+                }
+            end
+        end
         return
     end
     objectives(ctx)
     scan_boss(ctx)
     scan_entities(ctx)
     if c.kill_nearby then request_nearby(ctx, c) else st.req.nearby = {} end
-    if ctx.now - st.req_at >= REQUEST_MS then
+    local reached = st.req.explore and st.tiles_done and st.tiles_done[st.req.explore.id]
+    if reached or ctx.now - st.req_at >= REQUEST_MS then
         st.req_at = ctx.now
         rebuild(ctx)
     end

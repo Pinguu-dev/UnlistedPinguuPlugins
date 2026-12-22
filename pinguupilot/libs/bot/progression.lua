@@ -57,7 +57,7 @@ end
 local function lqf_req(name)
     return { key = "lqf:" .. name, test = function(r)
         local id = flag_id(name)
-        return id ~= nil and r.quest_flag == id
+        return id ~= nil and (r.quest_flag == id or r.blocked_flag == id)
     end }
 end
 
@@ -123,7 +123,7 @@ local function next_lqf_req(name)
     return by_predicate(function(n)
         local r = P.static_row(n)
         local id = flag_id(name)
-        return r ~= nil and id ~= nil and r.quest_flag == id
+        return r ~= nil and id ~= nil and (r.quest_flag == id or r.blocked_flag == id)
     end)
 end
 local function next_stat(key)
@@ -200,16 +200,37 @@ end
 
 local derelict = passive("AtlasQuestMansion_")
 
-local function mansion_next(_, nodes)
+local mansion_line = nil
+
+local function mansion_log(n, nodes, dist)
+    local function text(w)
+        local f = {}
+        for k, v in pairs(w.state or {}) do if v == true then f[#f + 1] = k end end
+        table.sort(f)
+        return tostring(w.area_name or w.area) .. " " .. w.x .. "," .. w.y .. " (" .. table.concat(f, ",") .. ") dist " .. tostring(dist and dist[w.id])
+    end
+    local parts = { "Bot: mansion " .. text(n) .. " unlock_met " .. tostring(n.state and n.state.unlock_met) }
+    for _, w in ipairs(nodes) do
+        if w.id ~= n.id and w.state and w.state.wisps then parts[#parts + 1] = text(w) end
+    end
+    local line = table.concat(parts, " | ")
+    if line ~= mansion_line then
+        mansion_line = line
+        core.log(line)
+    end
+end
+
+local function mansion_next(_, nodes, dist)
     local rows = rows_of(derelict).rows
     local loc = rows[1]
     if not loc or not loc.x then return nil, true end
     for _, n in ipairs(nodes) do
         if n.x == loc.x and n.y == loc.y then
             if n.state and n.state.traversable then return n, false end
+            mansion_log(n, nodes, dist)
             local wisps, wd = nil, math.huge
             for _, w in ipairs(nodes) do
-                if w.state and w.state.wisps then
+                if w.state and w.state.wisps and w.id ~= n.id and not w.state.completed and (not dist or dist[w.id]) then
                     local d = math.sqrt((w.x - loc.x) ^ 2 + (w.y - loc.y) ^ 2)
                     if d < wd and d < 20 then wisps, wd = w, d end
                 end
@@ -248,16 +269,16 @@ P.GROUPS = {
         st("Defeat the Arbiter of Divinity", lqf("EndgameArbiterOfDivinityKilled"), { next = next_id("MapUberBoss_Divinity"), dest = dest_id("MapUberBoss_Divinity") }),
     }),
     group("Abyssal Power", {
-        st("Speak to the Lurking Creature (North)", lqf("AbyssLurkingEndgameNorthCrackSeen"), { next = next_static(ABYSS_HUB), dest = dest_static(ABYSS_HUB) }),
+        st("Speak to the Lurking Creature (North)", lqf("AbyssLurkingEndgameNorthCrackSeen"), { next = next_static(ABYSS_HUB), dest = dest_static(ABYSS_HUB), load = ABYSS_HUB }),
         st("Close the Northern Abyssal Wounds", lqf("EndgameAbyssDarkDomainBossDefeated"), {
             next = next_static(lqf_req("AbyssLurkingEndgameNorthCrackSeen")), load = lqf_req("AbyssLurkingEndgameNorthCrackSeen"),
             checks = { module_on("abyss", "Abyss"), setting_on("abyss", "enter_dark_domain", "Abyss: Enter the Dark Domain is off") },
         }),
-        st("Speak to the Lurking Creature (South)", lqf("AbyssLurkingEndgameSouthCrackSeen"), { next = next_static(ABYSS_HUB), dest = dest_static(ABYSS_HUB), checks = { module_on("abyss", "Abyss") } }),
+        st("Speak to the Lurking Creature (South)", lqf("AbyssLurkingEndgameSouthCrackSeen"), { next = next_static(ABYSS_HUB), dest = dest_static(ABYSS_HUB), load = ABYSS_HUB, checks = { module_on("abyss", "Abyss") } }),
         st("Close the Southern Abyssal Wounds", lqf("EndgameAbyssOverrunMapComplete"), {
             next = next_static(lqf_req("AbyssLurkingEndgameSouthCrackSeen")), load = lqf_req("AbyssLurkingEndgameSouthCrackSeen"), checks = { module_on("abyss", "Abyss") },
         }),
-        st("Speak to the Lurking Creature (East)", lqf("AbyssLurkingEndgameEastCrackSeen"), { next = next_static(ABYSS_HUB), dest = dest_static(ABYSS_HUB) }),
+        st("Speak to the Lurking Creature (East)", lqf("AbyssLurkingEndgameEastCrackSeen"), { next = next_static(ABYSS_HUB), dest = dest_static(ABYSS_HUB), load = ABYSS_HUB }),
         st("Close the Eastern Abyssal Wounds", lqf("EndgameAbyssLightlessVoidBossDefeated"), {
             next = next_static(lqf_req("AbyssLurkingEndgameEastCrackSeen")), load = lqf_req("AbyssLurkingEndgameEastCrackSeen"),
             checks = { module_on("abyss", "Abyss"), setting_on("abyss", "enter_lightless_void", "Abyss: Enter the Lightless Void is off") },

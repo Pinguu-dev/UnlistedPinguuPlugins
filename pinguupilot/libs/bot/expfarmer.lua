@@ -30,6 +30,8 @@ local BARRIER = "Metadata/Monsters/CyclopsSpiderBoss/Objects/BarrierKeyHole"
 local CYCLOPS_AO = "Metadata/Monsters/CyclopsSpiderBoss/CyclopsSpiderBoss.ao"
 local QUEST_ITEMS = "Metadata/Items/QuestItems/Gallows/Endgame/"
 local BARRIER_DISTANCE = 30
+local BARRIER_KEY = QUEST_ITEMS .. "ExpeditionPinnacleKeyQuest"
+local BARRIER_TRIES = 15
 
 local LOGBOOK_STATES = { [27] = true, [42] = true, [57] = true, [77] = true }
 local BARRIER_STATES = { [6] = true, [7] = true }
@@ -52,6 +54,9 @@ local pending_quest = false
 local oc = nil
 local km = { key = nil, idle = 0, busy = nil }
 local last = { why = nil, stage = nil }
+local barrier = { tries = 0 }
+local skip_quest = false
+local reentered, reentered_map = nil, nil
 
 local function words(text)
     local out = {}
@@ -76,7 +81,7 @@ function EF.quest_state()
 end
 
 function EF.questline_active(mc)
-    if mc.exp_auto_quest == false then return false end
+    if mc.exp_auto_quest == false or skip_quest then return false end
     local s = EF.quest()
     if not s or s.complete == true then return false end
     local o = tonumber(s.order)
@@ -629,6 +634,12 @@ local function in_kingsmarch(ctx)
 end
 
 local function quest_npc(S, out, fallback)
+    for _, e in ipairs(S.ents({ kind = "npc", max_distance = 600 })) do
+        if S.targetable(e) and S.has_quest(e) then
+            S.use(out, e, "Talking to " .. tostring(e:get_name() or "the quest NPC"), { talk = true })
+            return true
+        end
+    end
     local q = EF.quest()
     local text = tostring(q and (q.message or q.text) or ""):lower()
     local wanted = text:match("^speak to (.+)") or text:match("^speak with (.+)") or text:match("^talk to (.+)")
@@ -651,7 +662,7 @@ end
 local function talk_to(S, out, path, label, choice, walk)
     for _, e in ipairs(S.by_path(path, { range = 600 })) do
         local p = e:get_position()
-        if p and S.reachable(p, 3) then
+        if p and (S.reachable(p, 3) or S.near(e) <= 20) then
             S.use(out, e, label, { talk = true, choice = choice })
             return true
         end
@@ -684,8 +695,75 @@ local function first_by_path(S, path)
     return S.by_path(path, { range = 600 })[1]
 end
 
+local function key_row(inventory)
+    for _, row in ipairs(core.inventory.get_item_rows(inventory) or {}) do
+        if row.id == BARRIER_KEY then return row end
+    end
+    return nil
+end
+
+local function barrier_filled(b)
+    local ok, rec = pcall(core.league.abyss.get_skull, b)
+    local slot = ok and type(rec) == "table" and rec.slots and rec.slots[1]
+    return slot and slot.filled == true or false
+end
+
+local function barrier_step(ctx, b)
+    local held, stored = key_row("cursor"), key_row("main")
+    local okR, rec, whyR = pcall(core.league.abyss.get_skull, b)
+    if not okR or type(rec) ~= "table" then whyR = okR and whyR or rec; rec = {} end
+    local slot = rec.slots and rec.slots[1]
+    local filled = slot ~= nil and slot.filled == true
+    if barrier.tries >= BARRIER_TRIES or not (held or stored or filled) and barrier.tries == 0 then
+        if held then
+            local at = core.inventory.find_space(held.w or 1, held.h or 1, "main")
+            if at then core.inventory.place("main", at.x, at.y) end
+        end
+        skip_quest = true
+        ctx.event("the barrier did not take the Triskelion Flame, skipping the Expedition quest and farming")
+        return false
+    end
+    barrier.tries = barrier.tries + 1
+    local what, okS, r, why = "reading the socket", false, whyR, nil
+    if filled then
+        what = "activating the barrier"
+        okS, r, why = pcall(core.world.activate_receptacle, b)
+    elseif slot and held then
+        what = "socketing the key"
+        okS, r, why = pcall(core.world.socket_receptacle, b, slot.index)
+    elseif slot and stored then
+        what = "taking the key"
+        okS, r, why = pcall(core.inventory.lift, "main", stored)
+    end
+    core.log("Bot: barrier try " .. barrier.tries .. ": " .. what .. " -> " .. (okS and type(r) == "table" and "sent" or tostring(okS and why or r)))
+    return true
+end
+
 local function km_handlers(ctx, out, S, o)
     if o == nil or is_ziggurat(o) or LOGBOOK_STATES[o] then return false end
+    for _, boss in ipairs(S.by_ao(CYCLOPS_AO, { kind = "monster", range = 600 })) do
+        local p = boss:is_alive() and S.targetable(boss) and boss:get_position()
+        if p and S.reachable(p, 3) then
+            S.fight(ctx, out, "km_cyclops", boss, "Killing the barrier guardian")
+            return true
+        end
+    end
+    local gate = first_by_path(S, BARRIER)
+    if gate and barrier_filled(gate) and S.state_num(gate, "barrier_down") ~= 1 then
+        if S.dist(ctx, gate) > BARRIER_DISTANCE then
+            S.live(out, "km_barrier_walk", S.nav_of(gate), "Walking to the barrier", BARRIER_DISTANCE * 0.5)
+            return true
+        end
+        if S.state_num(gate, "activated") == 1 then
+            S.hold(ctx, out, "km_barrier_anim", "Waiting for the barrier animation")
+            return true
+        end
+        if not skip_quest then
+            if ctx.act.every("ef_barrier_key", 800, ctx.now) and not barrier_step(ctx, gate) then return false end
+            S.hold(ctx, out, "km_barrier_key", "Activating the barrier")
+            return true
+        end
+    end
     if o == 1 then
         if talk_to(S, out, DANNIG, "Talking to Dannig", nil, false) then return true end
         return talk_to(S, out, BRAWN, "Talking to Brawn (Return to Ship)", "Return to Ship", true)
@@ -699,7 +777,7 @@ local function km_handlers(ctx, out, S, o)
             S.hold(ctx, out, "km_barrier_anim", "Waiting for the barrier animation")
             return true
         end
-        if down == 0 then
+        do
             for _, boss in ipairs(S.by_ao(CYCLOPS_AO, { kind = "monster", range = 600 })) do
                 if boss:is_alive() then
                     local p = boss:get_position()
@@ -723,9 +801,14 @@ local function km_handlers(ctx, out, S, o)
         local p = b:get_position()
         if p and S.dist(ctx, b) > BARRIER_DISTANCE then
             S.live(out, "km_barrier_walk", S.nav_of(b), "Walking to the barrier", BARRIER_DISTANCE * 0.5)
-        else
-            S.hold(ctx, out, "km_barrier_wait", "Waiting for you to put the Triskelion Flame into the Barrier")
+            return true
         end
+        if S.state_num(b, "activated") == 1 then
+            S.hold(ctx, out, "km_barrier_anim", "Waiting for the barrier animation")
+            return true
+        end
+        if ctx.act.every("ef_barrier_key", 800, ctx.now) and not barrier_step(ctx, b) then return false end
+        S.hold(ctx, out, "km_barrier_key", "Placing the Triskelion Flame into the Barrier")
         return true
     end
     local c = cycle_of(o)
@@ -741,10 +824,16 @@ local function km_handlers(ctx, out, S, o)
 end
 
 function EF.kingsmarch_done()
+    if skip_quest then return true end
     local mc = Store.module("device")
     if mc.strategy ~= EF.NAME or not EF.questline_active(mc) then return false end
     local o = EF.quest_state()
     return o ~= nil and (LOGBOOK_STATES[o] or is_ziggurat(o) or is_boss_hunt(o)) and true or false
+end
+
+function EF.searching(ctx)
+    if not in_kingsmarch(ctx) or not EF.quest_only(EF.KINGSMARCH) or EF.kingsmarch_done() then return false end
+    return km.key == (ctx.map and ctx.map.started or ctx.area:get_id()) and km.idle >= KM_IDLE_SCANS
 end
 
 function EF.no_clearing(area_id)
@@ -779,6 +868,12 @@ function EF.kingsmarch(ctx, out, S)
     end
 end
 
+function EF.at_barrier(ctx)
+    if not in_kingsmarch(ctx) or not EF.quest_only(EF.KINGSMARCH) then return false end
+    local o = EF.quest_state()
+    return o ~= nil and o >= 3 and o <= 7
+end
+
 function EF.want_exit(ctx)
     local mc = Store.module("device")
     if mc.strategy ~= EF.NAME then return nil end
@@ -786,12 +881,21 @@ function EF.want_exit(ctx)
     local km_here = id == EF.KINGSMARCH
     if not (km_here or id:find(LOGBOOK_PREFIX, 1, true) == 1 or id:find(SUBAREA_PREFIX, 1, true) == 1) then return nil end
     local m = ctx.map
-    if mc.exp_use_time_limit ~= false and m and m.started then
+    if mc.exp_use_time_limit ~= false and not EF.at_barrier(ctx) and m and m.started then
         local limit = tonumber(mc.exp_time_limit) or 10
         if limit > 0 and (ctx.now - m.started) / 1000 > limit * 60 then return "time limit (Expedition)" end
     end
     if km_here and m and m.started and km.key == m.started and km.idle >= KM_IDLE_SCANS and ctx.now - m.started > KM_MIN_MS then
-        return "Kingsmarch: nothing left to do for the quest"
+        if not EF.searching(ctx) then return "Kingsmarch: nothing left to do for the quest" end
+        local clear = ctx.bot.by_id.clear
+        if clear and clear.explore_exhausted() then
+            local s = EF.quest()
+            if reentered ~= EF.quest_state() or reentered_map == m.started then
+                reentered, reentered_map = EF.quest_state(), m.started
+                return "Kingsmarch: quest target not in this part, entering again"
+            end
+            ctx.bot.stop("Expedition quest: the target of this step was not found in the Ruins of Kingsmarch (" .. tostring(s and (s.message or s.text) or "?") .. ")")
+        end
     end
     return nil
 end
@@ -813,6 +917,9 @@ function EF.reset()
     settle = { start = nil, seen = -math.huge, centered = false }
     oc = nil
     pending_quest = false
+    barrier = { tries = 0 }
+    skip_quest = false
+    reentered, reentered_map = nil, nil
 end
 
 EF.LOGBOOK_ID = LOGBOOK_ID

@@ -1,94 +1,19 @@
-pos = 1415,822
+pos = 978,872
 clearing = require_completed=true kill_bosses=true kill_rares=true kill_nearby=true nearby=15 mob_limit=0 explore_pct=0
-map complete = true (flag MapComplete=nil, DefeatedBoss=nil, objectives open=nil)
+map complete = false (flag MapComplete=nil, DefeatedBoss=nil, objectives open=nil)
 boss = unknown (Area:get_boss returned nothing yet)
 requests = completion=0 rares=0 nearby=0 hints=0 explore=false
 hint tiles = 0
 frontier = building
-explored = 0.6094049904030711
-tiles explored = 635 / 1042
+explored = 0.23384615384615384
+tiles explored = 152 / 650
 floor = nil open=nil
-done = loot:2809
-done = exped_mob:2952
-done = exped_mob:3322
-done = exped_mob:3476
-done = exped_mob:4838
-done = loot:2965
-done = exped_mob:3772
-done = exped_mob:3279
-done = exped_mob:2991
-done = exped_mob:3061
-done = exped_mob:3280
-done = loot:5022
-done = exped_mob:2984
-done = loot:5205
-done = exped_mob:3285
-done = exped_mob:3057
-done = exped_mob:2848
-done = loot:2927
-done = exped_mob:3077
-done = loot:2967
-done = exped_mob:4595
-done = loot:2683
-done = exped_mob:4566
-done = loot:3242
-done = exped_mob:4120
-done = loot:2917
-done = exped_mob:5385
-done = loot:2685
-done = exped_mob:4122
-done = exped_mob:4706
-done = exped_mob:5110
-done = exped_mob:4762
-done = loot:5195
-done = exped_mob:4165
-done = loot:2692
-done = exped_mob:3278
-done = exped_mob:3073
-done = exped_mob:3075
-done = exped_mob:3424
-done = exped_mob:3074
-done = exped_mob:2993
-done = exped_mob:4562
-done = loot:5026
-done = loot:5267
-done = exped_mob:3059
-done = exped_mob:2948
-done = exped_chest:2766
-done = exped_mob:4834
-done = exped_mob:3475
-done = exped_mob:4116
-done = loot:3891
-done = exped_mob:4117
-done = loot:5290
-done = exped_mob:4596
-done = loot:2969
-done = loot:3898
-done = loot:2925
-done = exped_mob:4367
-done = exped_chest:2986
-done = exped_mob:4567
-done = exped_mob:4832
-done = exped_mob:3686
-done = exped_mob:3688
-done = loot:2968
-done = exped_mob:2844
-done = loot:3920
-done = exped_mob:3281
-done = exped_mob:4018
-done = loot:5023
-done = exped_mob:4544
-done = exped_mob:3058
-done = exped_mob:3366
-done = exped_mob:3770
-done = exped_mob:4761
-done = loot:2678
 objective = MapBoss completed=false
 objective = CorruptedNexus completed=false
 objective = Checkpoints completed=false
 objective = RareMonsters completed=false
 objective = Breach completed=false
-objective = Expedition completed=true
+objective = Expedition completed=false
 objective = Delirium completed=false
 objective = Ritual completed=false
 objective = Abyss completed=false
@@ -97,7 +22,7 @@ objective = Shrines completed=false
 objective = Strongboxes completed=false
 objective = Essences completed=false
 objective = RogueExiles completed=false
-objective = AzmeriSpirits completed=true
+objective = AzmeriSpirits completed=false
 objective = StoneCircles completed=false
 objective = Incursion completed=false
 objective = Expedition2 completed=false
