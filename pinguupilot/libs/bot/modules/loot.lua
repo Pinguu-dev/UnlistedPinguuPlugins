@@ -172,6 +172,8 @@ function M.visible()
     return st.list
 end
 
+local BOSS_GONE_CELLS = 60
+
 local function track_boss_loot(b, now)
     if b.multi == 1 and (b.final or 0) == 0 then
         core.log("Bot: boss loot waiting ignores a non-final boss of a multi-boss fight: " .. tostring(b.path))
@@ -213,7 +215,11 @@ local function scan_bosses(ctx)
     for id, b in pairs(st.bosses) do
         local e = core.object_manager.get_entity(id)
         if not e then
-            track_boss_loot(b, ctx.now)
+            if math.max(math.abs(ctx.pos.x - b.x), math.abs(ctx.pos.y - b.y)) <= BOSS_GONE_CELLS then
+                track_boss_loot(b, ctx.now)
+            else
+                st.bosses[id], st.checked[id] = nil, nil
+            end
         else
             local p = pos_of(e)
             if p then b.x, b.y = p.x, p.y end
@@ -395,7 +401,7 @@ local function picked_up(ctx, id)
     if not item then return end
     st.pending[id] = nil
     st.used[id] = true
-    ctx.bot.note_loot(item.value)
+    ctx.bot.note_loot(item)
     core.log("Bot: picked up " .. (item.stack > 1 and (item.stack .. "x ") or "") .. item.name)
 end
 
@@ -429,7 +435,10 @@ local function run_item(task, ctx)
     if res == "sent" then
         local row = e:get_item()
         st.pending = st.pending or {}
-        st.pending[task.entity_id] = { name = tostring(task.data and task.data.name), value = task.value, stack = row and tonumber(row.stack) or 1, at = ctx.now }
+        st.pending[task.entity_id] = {
+            name = tostring(task.data and task.data.name), stack = row and tonumber(row.stack) or 1, at = ctx.now,
+            value = Items.value(row) or 0, value_ex = Items.value_ex(row) or 0, visual_id = row and row.visual_id,
+        }
         task.state.tries = task.state.tries + 1
         if task.state.tries > MAX_TRIES then
             st.used[task.entity_id] = true

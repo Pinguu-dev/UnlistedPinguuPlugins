@@ -1,0 +1,22 @@
+{
+  "lua.pinguupilot.bot_status": "pos=1764,2657 goal=- path=idle\nrunning=true\nphase=idle\nstatus=waiting: game paused\ntask=-\nnote=nil\nmove=nil\ne1=21:23:42 resumed after a plugin reload\ne2=21:23:42 started (Story, profile Default)",
+  "lua.pinguupilot.range_circle": true,
+  "lua.pinguupilot.orb_key": 5,
+  "lua.pinguupilot.overlay_x": 26,
+  "lua.pinguupilot.hud": false,
+  "lua.pinguupilot.debug_log": false,
+  "lua.pinguupilot.overlay": false,
+  "lua.pinguupilot.overlay_y": 661,
+  "lua.pinguupilot.spam_when": 1,
+  "lua.pinguupilot.range": 75,
+  "lua.pinguupilot.check_buff": false,
+  "lua.pinguupilot.spam_ms": 60,
+  "lua.pinguupilot.orb_roll": true,
+  "lua.pinguupilot.spam_range": 30,
+  "lua.pinguupilot.mana_spam": true,
+  "lua.pinguupilot.life_spam": false,
+  "lua.pinguupilot.pack": true,
+  "lua.pinguupilot.combat_key": 86,
+  "lua.pinguupilot.sticky": false,
+  "lua.pinguupilot.combat_mode": 1
+}

@@ -4,7 +4,12 @@ local Tasks = {}
 local SWITCH_MARGIN = 1.3
 local costs = { at = -math.huge, pos = nil, map = {} }
 local FAILS_TO_BLACKLIST = 2
+local PATH_TRIES = 8
+local PATH_WAIT_MS = 10000
+local PATH_WAIT_MAX_MS = 60000
 
+Tasks.waiting = {}
+Tasks.path_fails = {}
 Tasks.current = nil
 Tasks.proposals = {}
 Tasks.done = {}
@@ -21,7 +26,14 @@ function Tasks.reset()
     Tasks.failed = {}
     Tasks.blacklist = {}
     Tasks.no_way = {}
+    Tasks.waiting = {}
+    Tasks.path_fails = {}
     Tasks.note = nil
+end
+
+function Tasks.path_blocked(note)
+    local text = tostring(note)
+    return text:find("no_way", 1, true) ~= nil or text:find("no path", 1, true) ~= nil or text:find("path search timed out", 1, true) ~= nil
 end
 
 function Tasks.score(base, priority, distance)
@@ -97,6 +109,7 @@ end
 
 local function usable(task)
     return task and task.key and not Tasks.done[task.key] and not Tasks.blacklist[task.key] and (task.score or 0) > 0
+        and (Tasks.waiting[task.key] == nil or core.get_update_time() >= Tasks.waiting[task.key])
 end
 
 function Tasks.collect(modules, ctx)
@@ -180,9 +193,13 @@ function Tasks.finish(task, status, note)
         end
     elseif status == "fail" then
         if tostring(note):find("no_way", 1, true) then Tasks.no_way[task.key] = true end
-        local n = (Tasks.failed[task.key] or 0) + 1
-        Tasks.failed[task.key] = n
-        local limit = task.max_fails or FAILS_TO_BLACKLIST
+        local counts, limit = Tasks.failed, task.max_fails or FAILS_TO_BLACKLIST
+        if task.retry_path and Tasks.path_blocked(note) then counts, limit = Tasks.path_fails, PATH_TRIES end
+        local n = (counts[task.key] or 0) + 1
+        counts[task.key] = n
+        if counts == Tasks.path_fails then
+            Tasks.waiting[task.key] = core.get_update_time() + math.min(PATH_WAIT_MS * 2 ^ (n - 1), PATH_WAIT_MAX_MS)
+        end
         if n >= limit or task.once then Tasks.blacklist[task.key] = true end
         if Tasks.on_fail then pcall(Tasks.on_fail, task, note, n >= limit or task.once) end
     end

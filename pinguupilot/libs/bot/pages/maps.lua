@@ -5,6 +5,7 @@ local Progression = require("bot.progression")
 local Ways = require("bot.waystones")
 local W = require("bot.widgets")
 local Parts = require("bot.parts")
+local Choices = require("bot.choices")
 local RowList = require("rowlist")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then EF = nil end
@@ -37,6 +38,17 @@ local TABLET_PICTURES = {
     abyss = "tablet_abyss", overseer = "tablet_boss", temple = "tablet_temple",
 }
 
+local FIRST = {
+    { "highest", "Highest tier" }, { "lowest", "Lowest tier" }, { "item_rarity", "Most item rarity" }, { "pack_size", "Most pack size" },
+    { "monster_rarity", "Most monster rarity" }, { "monster_effectiveness", "Most monster effectiveness" }, { "waystone_drop_chance", "Most waystone drop chance" },
+}
+local VALUES = {
+    { "min_item_rarity", "Item rarity", 300, "at least %d%% item rarity" }, { "min_pack_size", "Pack size", 300, "at least %d%% pack size" },
+    { "min_monster_rarity", "Monster rarity", 300, "at least %d%% monster rarity" }, { "min_waystone_drop", "Waystone drop chance", 1000, "at least %d%% waystone drop chance" },
+    { "min_monster_effectiveness", "Monster effectiveness", 300, "at least %d%% monster effectiveness" },
+}
+local MAX_TIER = 16
+
 local view, quest_group = 1, nil
 local open_spec, open_tablet = nil, nil
 local spec_keys, next_key = setmetatable({}, { __mode = "k" }), 0
@@ -55,7 +67,7 @@ local function hideout_goal(dm)
     W.number(dm, "hideout_min_ex", "Reward worth at least", { min = 0, max = 100000, unit = "ex", detail = "0 = every hideout" })
     W.toggle(dm, "hideout_unknown", "Also without a known price", "Rewards like 10x Currency have no market price")
     W.toggle(dm, "hideout_towers", "Use towers to uncover the Atlas", "A Precursor Tower uncovers a large area")
-    W.toggle(dm, "hideout_overlay", "Show the progress panel")
+    W.toggle(dm, "hideout_overlay", "Show the route in the overlay")
     kit.reveal("hideout_flip", dm.hideout_overlay == true, function()
         W.toggle(dm, "hideout_flip", "Flip its map", "When it is upside down compared to the Atlas")
     end)
@@ -88,7 +100,7 @@ local function expedition_goal(dm)
         W.tabs(dm, "exp_logbook_tabs", "Logbook tabs")
     end)
     Parts.more("expedition", "Sagas and more", function()
-        W.text(dm, "exp_sagas", "Sagas to use", "Names with commas between them")
+        Choices.pick(dm, "exp_sagas", "Sagas to use", "saga", { placeholder = "None" })
         kit.reveal("exp_sagas", (dm.exp_sagas or "") ~= "", function()
             W.toggle(dm, "exp_saga_any", "Sagas from any stash tab")
             kit.reveal("exp_saga_tabs", dm.exp_saga_any ~= true, function() W.tabs(dm, "exp_saga_tabs", "Saga tabs") end)
@@ -140,7 +152,7 @@ local function quest_goal(dm)
 end
 
 local GOAL_SETTINGS = {
-    ["Biome Farmer"] = function(dm) W.text(dm, "biomes", "Biomes", "With commas between them, e.g. Forest, Desert, Swamp") end,
+    ["Biome Farmer"] = function(dm) Choices.pick(dm, "biomes", "Biomes", "biome") end,
     ["Deliriousness Farmer"] = function(dm) W.number(dm, "max_delirium", "Deliriousness up to", { min = 0, max = 500 }) end,
     ["Jade Isles Rusher"] = function(dm) W.toggle(dm, "jade_only_unlock", "Only uncover them", "Does not run them") end,
     ["Expedition Farmer"] = expedition_goal,
@@ -191,8 +203,8 @@ local function draw_goals(dm)
             W.toggle(dm, "allow_unique", "Unique maps are fine")
             W.toggle(dm, "allow_citadels", "Citadels are fine")
             Parts.more("maps", "More options", function()
-                W.text(dm, "prefer_content", "Content it likes", "With commas, e.g. Breach, Ritual, Boss")
-                W.text(dm, "map_filter", "Maps it never runs", "With commas, e.g. Ghetto, Sun Temple")
+                Choices.pick(dm, "prefer_content", "Content it likes", "content", { placeholder = "Anything" })
+                Choices.pick(dm, "map_filter", "Maps it never runs", "map", { placeholder = "None", color = core.ui.theme().error })
                 W.toggle(dm, "sacred_bloom", "Use Sacred Bloom", "On maps with wisps, once per map")
                 W.number(dm, "atlas_load_limit_s", "Look at the Atlas for", { min = 5, max = 120, unit = "s" })
                 W.number(dm, "atlas_node_limit", "Look at up to", { min = 100, max = 20000, unit = "maps", detail = "The closest first" })
@@ -221,20 +233,61 @@ local function spec_text(sp)
     if sp.exalt then parts[#parts + 1] = "exalt" end
     if sp.vaal then parts[#parts + 1] = "corrupt" end
     if sp.omen_rolling then parts[#parts + 1] = "reroll bad mods" end
-    if (sp.blacklist or "") ~= "" then parts[#parts + 1] = "without " .. sp.blacklist end
+    for _, v in ipairs(VALUES) do
+        if (sp[v[1]] or 0) > 0 then parts[#parts + 1] = v[4]:format(sp[v[1]]) end
+    end
+    local with, without = Choices.describe("waystone", sp.required), Choices.describe("waystone", sp.blacklist)
+    if with then parts[#parts + 1] = "with " .. with end
+    if without then parts[#parts + 1] = "without " .. without end
     return table.concat(parts, ",  ")
+end
+
+local function tier_fields(sp)
+    local from, to = tostring(sp.tiers or ""):match("^%s*(%d+)%s*%-%s*(%d+)%s*$")
+    if not from then
+        W.text(sp, "tiers", "Tiers", "e.g. 5-16 or 1,2,3")
+        return
+    end
+    from, to = tonumber(from), tonumber(to)
+    local function save(a, b)
+        sp.tiers = a .. "-" .. b
+        Store.touch()
+    end
+    kit.field("From tier", function()
+        local ch, v = kit.number("tier_from", from, { min = 1, max = MAX_TIER })
+        if ch then save(v, math.max(v, to)) end
+    end)
+    kit.field("To tier", function()
+        local ch, v = kit.number("tier_to", to, { min = 1, max = MAX_TIER })
+        if ch then save(math.min(from, v), v) end
+    end)
+end
+
+local function first_field(sp)
+    kit.field("Take first", function()
+        local names, index = {}, 1
+        for i, f in ipairs(FIRST) do
+            names[i] = f[2]
+            if f[1] == sp.prefer then index = i end
+        end
+        local ch, i = kit.dropdown("prefer", names, index)
+        if ch then
+            sp.prefer = FIRST[i][1]
+            Store.touch()
+        end
+    end)
 end
 
 local function spec_body(sp)
     kit.grid(2, function(i)
         if i == 1 then
             W.text(sp, "name", "Name")
-            W.text(sp, "tiers", "Tiers", "e.g. 5-16 or 1,2,3")
-            W.segmented(sp, "prefer", "Take first", { "highest", "lowest" })
+            tier_fields(sp)
+            first_field(sp)
             W.toggle(sp, "keep", "Never sell these")
         else
             W.segmented(sp, "rarity", "Rarity", { "normal", "magic", "rare" })
-            W.toggle(sp, "preroll", "Craft them to that rarity")
+            W.toggle(sp, "preroll", "Craft them", "Until rarity, values and mods fit")
             W.toggle(sp, "exalt", "Use Exalted Orbs")
             kit.reveal("exalt", sp.exalt == true, function()
                 if not sp.exalt_max then sp.exalt_max = 6 end
@@ -242,18 +295,20 @@ local function spec_body(sp)
             end)
             W.toggle(sp, "vaal", "Corrupt with a Vaal Orb")
             W.toggle(sp, "omen_rolling", "Swap bad mods", "With Chaos Orbs and omens")
-            kit.reveal("omens", sp.omen_rolling == true, function() W.text(sp, "omens", "Omens", "Names with commas between them") end)
+            kit.reveal("omens", sp.omen_rolling == true, function()
+                Choices.pick(sp, "omens", "Omens", "omen", { detail = "Up to " .. Ways.MAX_OMENS })
+            end)
         end
     end, { min = 320 })
-    W.text(sp, "blacklist", "Mods it must not have", "Words with commas between them")
-    W.text(sp, "required", "Mods it must have", "Words with commas between them")
-    Parts.more("spec_min", "Minimum values", function()
-        W.number(sp, "min_item_rarity", "Item rarity", { min = 0, max = 300, unit = "%" })
-        W.number(sp, "min_monster_rarity", "Monster rarity", { min = 0, max = 300, unit = "%" })
-        W.number(sp, "min_pack_size", "Pack size", { min = 0, max = 300, unit = "%" })
-        W.number(sp, "min_monster_effectiveness", "Monster effectiveness", { min = 0, max = 300, unit = "%" })
-        W.number(sp, "min_waystone_drop", "Waystone drop chance", { min = 0, max = 1000, unit = "%" })
-    end)
+    local theme = core.ui.theme()
+    kit.section("It must have at least")
+    kit.grid(#VALUES, function(i)
+        local v = VALUES[i]
+        W.number(sp, v[1], v[2], { min = 0, max = v[3], step = 5, unit = "%" })
+    end, { min = 320 })
+    kit.section("Mods")
+    Choices.pick(sp, "required", "Must have", "waystone", { placeholder = "None", color = theme.success })
+    Choices.pick(sp, "blacklist", "Must not have", "waystone", { placeholder = "None", color = theme.error })
 end
 
 local function spec_card(dm)
@@ -291,13 +346,13 @@ local function draw_waystones(dm)
             Parts.intro("alchemy", "map", "Waystones and the currency to craft them are taken from your stash.")
             W.tabs(dm, "waystone_tabs", "Waystone tabs", nil, "Every map tab")
             W.toggle(dm, "stash_currency", "Take currency from the stash")
-            W.toggle(dm, "preroll_stash", "Craft some in advance")
+            W.toggle(dm, "preroll_stash", "Craft some in advance", "Off = crafts one when none fits")
             kit.reveal("preroll", dm.preroll_stash == true, function()
                 W.number(dm, "preroll_cap", "At most", { min = 1, max = 60, unit = "waystones" })
             end)
         end)
         kit.card("What it does with the rest", function()
-            W.text(dm, "global_blacklist", "Mods it never runs", "Words with commas, for all waystones")
+            Choices.pick(dm, "global_blacklist", "Mods it never runs", "waystone", { placeholder = "None", color = core.ui.theme().error, detail = "For all waystones" })
             W.toggle(dm, "vendor_blacklisted", "Sell those")
             W.toggle(dm, "vendor_unmatched", "Sell what fits nothing", "Waystones that are not in your list")
         end)
@@ -306,8 +361,9 @@ end
 
 local function tablet_text(t)
     local parts = { t.type and t.type ~= "" and t.type ~= "Any" and t.type .. " tablets" or "Any tablet" }
-    if (t.contains or "") ~= "" then parts[#parts + 1] = "with " .. t.contains end
-    if (t.blacklist or "") ~= "" then parts[#parts + 1] = "without " .. t.blacklist end
+    local with, without = Choices.describe("tablet", t.contains), Choices.describe("tablet", t.blacklist)
+    if with then parts[#parts + 1] = "with " .. with end
+    if without then parts[#parts + 1] = "without " .. without end
     if t.optional == false then parts[#parts + 1] = "no map without it" end
     return table.concat(parts, ",  ")
 end
@@ -334,8 +390,9 @@ local function draw_tablets(dm)
                 local event = RowList.draw("tablets", rows, { open = open_tablet, body = function(i)
                     local t = dm.tablets[i]
                     tablet_type(t)
-                    W.text(t, "contains", "Only with", "Part of its name or a mod, empty = any")
-                    W.text(t, "blacklist", "Never with", "Words with commas between them")
+                    Choices.pick(t, "contains", "Must have", "tablet", { placeholder = "Anything", color = core.ui.theme().success })
+                    Choices.pick(t, "blacklist", "Must not have", "tablet", { placeholder = "None", color = core.ui.theme().error })
+                    Choices.add_name(t, "contains", "Unique tablet", "Type its name and press Enter")
                     W.toggle(t, "optional", "Run the map without it", "When there is none left")
                     W.toggle(t, "roll", "Improve it with currency")
                     W.segmented(t, "regal", "Use Regal Orbs", { "off", "match", "complete" })

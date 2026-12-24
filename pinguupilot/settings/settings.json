@@ -1,5 +1,5 @@
 {
-  "lua.pinguupilot.bot_status": "pos=715,603 goal=- path=idle\nrunning=false\nphase=idle\nstatus=stopped\ntask=-\nnote=nil\nmove=nil",
+  "lua.pinguupilot.bot_status": "pos=1764,2657 goal=- path=idle\nrunning=true\nphase=idle\nstatus=waiting: game paused\ntask=-\nnote=nil\nmove=nil\ne1=21:23:49 resumed after a plugin reload\ne2=21:23:49 started (Story, profile Default)",
   "lua.pinguupilot.range_circle": true,
   "lua.pinguupilot.orb_key": 5,
   "lua.pinguupilot.overlay_x": 26,

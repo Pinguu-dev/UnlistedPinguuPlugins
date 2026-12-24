@@ -13,12 +13,13 @@ local STYLES = {
     FullClear = { title = "Clear everything", picture = "pack", text = "Explores almost the whole map. Slower, more loot." },
     BossRusher = { title = "Objectives only", picture = "boss", text = "Does just what the map asks for, then leaves." },
     ContentFarmer = { title = "League content", picture = "breach", text = "Turns on Breach, Ritual, Abyss and the rest and runs them all." },
+    Story = { title = "Story", picture = "book", text = "Plays the campaign with a new character. Acts 1 and 2 so far." },
 }
 local BOSS = { unknown = "Not found yet", none = "This map has none", alive = "Alive", dead = "Dead" }
 local EVENTS = 8
 
 local function style_card()
-    kit.card("How should it play a map?", function()
+    kit.card("How should it play?", function()
         local c = Store.cfg()
         local tiles = {}
         for i, st in ipairs(Bot.STRATEGIES) do
@@ -98,12 +99,23 @@ local function event_card()
     end)
 end
 
+local function overlay_card(o)
+    kit.card("Overlay", function()
+        W.toggle(o, "enabled", "Show it while the bot runs", "Move it on the Layout page")
+        kit.reveal("overlay", o.enabled == true, function()
+            W.segmented(o, "style", "Size", { "full", "small" })
+        end)
+        W.toggle(o, "way", "Show the way on the ground")
+    end)
+end
+
 function H.draw(theme)
     local c = Store.cfg()
     style_card()
     kit.columns({ 1, 1 }, function(col)
         if col == 1 then
             map_card(theme)
+            overlay_card(c.overlay)
             event_card()
         else
             fight_card(c.clearing)

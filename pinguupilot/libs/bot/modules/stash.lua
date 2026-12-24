@@ -116,24 +116,47 @@ local function vaal_restock_target()
     return math.max(0, math.floor(tonumber(ec.keep) or 0))
 end
 
-function M.to_stash(mc)
-    local rows = Items.main()
+local KEEP_WORDS = { Map = "waystones", TowerAugmentation = "tablets" }
+
+local function story_keeps(row)
+    local ok, Bot = pcall(require, "bot.init")
+    if not ok or type(Bot) ~= "table" or not Bot.story_on or not Bot.story_on() then return false end
+    return Bot.by_id.story.keeps(row)
+end
+
+local function split(mc)
     local keep = keep_names(mc)
-    local counts = {}
-    local out = {}
-    for _, row in ipairs(rows) do
-        local base = base_of(row)
+    local counts, out, stays = {}, {}, {}
+    for _, row in ipairs(Items.main()) do
         local cls = row.class
-        local limit_key = KEEP_CLASSES[cls]
-        local skip = st.ignored[item_key(row)] or ignored(mc, row) or keep[tostring(base)] or keep[tostring(row.name)]
-            or row.locked_in_place == true or keep_omen(row) or keep_vaal(row)
-        if not skip and limit_key then
+        local limit = KEEP_CLASSES[cls] and (mc[KEEP_CLASSES[cls]] or 0) or 0
+        local why = nil
+        if st.ignored[item_key(row)] then
+            why = "it did not fit into a tab"
+        elseif ignored(mc, row) or keep[tostring(base_of(row))] or keep[tostring(row.name)] then
+            why = "it is on your keep list"
+        elseif story_keeps(row) then
+            why = "you need it for the story"
+        elseif row.locked_in_place == true then
+            why = "it is locked in place"
+        elseif keep_omen(row) or keep_vaal(row) then
+            why = "the bot needs it"
+        elseif KEEP_CLASSES[cls] then
             counts[cls] = (counts[cls] or 0) + 1
-            if counts[cls] <= (mc[limit_key] or 0) then skip = true end
+            if counts[cls] <= limit then why = "you keep " .. limit .. " " .. KEEP_WORDS[cls] end
         end
-        if not skip then out[#out + 1] = row end
+        if why then stays[row.item_id or row] = why else out[#out + 1] = row end
     end
-    return out
+    return out, stays
+end
+
+function M.to_stash(mc)
+    return (split(mc))
+end
+
+function M.stays(mc, row)
+    local _, stays = split(mc)
+    return stays[row.item_id or row]
 end
 
 local function stash_tabs()

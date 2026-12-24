@@ -10,7 +10,7 @@ end
 local function act_area(ctx, mc)
     local ok, t = pcall(ctx.area.get_area_type, ctx.area)
     if not ok then return false end
-    return t == 2 or (t == 1 and mc.towns == true)
+    return t == 2 or (t == 1 and (mc.towns == true or ctx.bot.story_on()))
 end
 
 local function unlocked(id)

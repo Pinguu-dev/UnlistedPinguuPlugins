@@ -86,6 +86,8 @@ local ACTIVATION_TIMEOUT_MS = 10000
 local MAX_NODE_FAILS = 4
 local MAX_RUN_FAILS = 6
 local MAX_SENDS = 3
+local CRAFT_LIMIT = 15
+local TAB_WAIT_MS = 10000
 local OMEN_TOGGLE_WAIT = 1000
 local BLOOM_NAME = "Sacred Bloom"
 local MAX_BLOOM_TRIES = 3
@@ -217,22 +219,34 @@ local function tab_label(tab)
     return tostring(tab)
 end
 
+local function pages_of(s, all)
+    local filled, unread = {}, {}
+    for _, t in ipairs(all) do
+        if t.parent == s.record and t.record then
+            if (t.count or 0) > 0 or t.loaded then
+                filled[#filled + 1] = { record = t.record }
+            elseif not t.received then
+                unread[#unread + 1] = { record = t.record }
+            end
+        end
+    end
+    return #filled > 0 and filled or unread
+end
+
 local function expand_tabs(tabs)
     local out, all = {}, nil
     for _, tab in ipairs(tabs) do
         local okS, s = pcall(core.stash.get_tab_state, tab)
         local pages = {}
-        if okS and type(s) == "table" and (s.layout == "list" or s.layout == "breach") and not s.hidden and s.record then
+        if okS and type(s) == "table" and not s.hidden and s.record then
             if all == nil then
                 local okA, a = pcall(core.stash.get_tab_state)
                 all = okA and type(a) == "table" and a or {}
             end
-            for _, t in ipairs(all) do
-                if t.parent == s.record and t.record and (t.count or 0) > 0 then pages[#pages + 1] = { record = t.record } end
-            end
+            pages = pages_of(s, all)
         end
         if #pages > 0 then
-            if s.layout == "breach" then out[#out + 1] = tab end
+            if s.layout ~= "list" then out[#out + 1] = tab end
             for _, p in ipairs(pages) do out[#out + 1] = p end
         else
             out[#out + 1] = tab
@@ -255,12 +269,14 @@ local function withdraw_from(row, tab)
             return nil, "showing the tab"
         end
     end
-    return core.stash.withdraw(row, { tab = tab })
+    local res, why = core.stash.withdraw(row, { tab = tab })
+    if res or type(tab) ~= "table" or not tostring(why):find("tab", 1, true) then return res, why end
+    return core.stash.withdraw(row, { tab = tab, any_tab = true })
 end
 
 local function page_open(tab, row)
     if type(tab) ~= "table" then return true end
-    local ok, r = pcall(core.stash.withdraw, row, { tab = tab, dry_run = true })
+    local ok, r = pcall(core.stash.withdraw, row, { tab = tab, any_tab = true, dry_run = true })
     return ok and r ~= nil
 end
 
@@ -321,12 +337,10 @@ local function ensure_tabs(ctx, tabs, what)
     st.tab_tries = st.tab_tries or {}
     for _, tab in ipairs(expand_tabs(tabs)) do
         local key = what .. "|" .. tab_label(tab)
-        if (st.tab_tries[key] or 0) < 40 then
+        st.tab_tries[key] = st.tab_tries[key] or ctx.now
+        if ctx.now - st.tab_tries[key] < TAB_WAIT_MS then
             local r, note = ensure_tab(ctx, tab, what)
-            if r then
-                st.tab_tries[key] = (st.tab_tries[key] or 0) + 1
-                return r, note
-            end
+            if r then return r, note end
         end
     end
     return nil
@@ -436,14 +450,7 @@ local function apply_actions(ctx, mc, row, target_inv, actions, sig)
     return nil
 end
 
-local function preroll_stash(ctx, mc)
-    if mc.preroll_stash ~= true or st.preroll_done then return nil end
-    local open, note = ctx.act.open_stash(ctx)
-    if not open then return "running", note end
-    local tabs = waystone_tab_names(mc)
-    local r, n = ensure_tabs(ctx, tabs, "waystone")
-    if r then return r, n end
-    local global = global_words(mc)
+local function craftable(mc, tabs, global)
     local cands, finished = {}, 0
     for _, s in ipairs((loaded_rows(tabs))) do
         if tostring(s.row.class or "") == "Map" and s.row.record then
@@ -457,21 +464,109 @@ local function preroll_stash(ctx, mc)
             end
         end
     end
+    table.sort(cands, function(a, b)
+        if a.index ~= b.index then return a.index < b.index end
+        if a.pref ~= b.pref then return a.pref > b.pref end
+        return a.f.mods > b.f.mods
+    end)
+    return cands, finished
+end
+
+local function preroll_stash(ctx, mc)
+    if mc.preroll_stash ~= true or st.preroll_done then return nil end
+    local open, note = ctx.act.open_stash(ctx)
+    if not open then return "running", note end
+    local tabs = waystone_tab_names(mc)
+    local r, n = ensure_tabs(ctx, tabs, "waystone")
+    if r then return r, n end
     local cap = tonumber(mc.preroll_cap) or 10
+    local cands, finished = craftable(mc, tabs, global_words(mc))
     if finished >= cap then
         st.preroll_done = true
         return nil
     end
-    table.sort(cands, function(a, b)
-        if a.index ~= b.index then return a.index < b.index end
-        return a.pref > b.pref
-    end)
     for _, c in ipairs(cands) do
         local res, why = apply_actions(ctx, mc, c.row, { stash_tab = c.row.record }, c.actions, c.f.sig)
         if res then return "running", "pre-rolling waystones (" .. finished .. "/" .. cap .. "): " .. tostring(why) end
     end
     st.preroll_done = true
     return nil
+end
+
+local REFUSED = {
+    { "isn't one of the spec's tiers", "wrong tier" }, { "Corrupted", "corrupted" }, { "below minimum", "values too low" },
+    { "Blacklisted", "mods you do not want" }, { "Missing mod", "without the mods you want" },
+}
+
+local function refused_text(mc, tabs, global)
+    for _, s in ipairs(core.stash.get_tab_state() or {}) do
+        for _, tab in ipairs(tabs) do
+            local own = core.stash.get_tab_state(tab)
+            if own and (s.record == own.record or s.parent == own.record) then
+                core.log(string.format("Bot: stash tab %s record=%s parent=%s layout=%s count=%s received=%s loaded=%s shown=%s hidden=%s", tostring(s.name), tostring(s.record),
+                    tostring(s.parent), tostring(s.layout), tostring(s.count), tostring(s.received), tostring(s.loaded), tostring(s.shown), tostring(s.hidden)))
+            end
+        end
+    end
+    local seen, tally, order = 0, {}, {}
+    for _, s in ipairs((loaded_rows(tabs))) do
+        if tostring(s.row.class or "") == "Map" then
+            seen += 1
+            local f = W.facts(s.row)
+            local why = "not to be crafted"
+            for _, spec in ipairs(mc.specs or {}) do
+                if spec.enabled ~= false then
+                    local ev = W.evaluate(spec, f, global)
+                    if not ev.matches then
+                        for _, r in ipairs(REFUSED) do
+                            if ev.reason:find(r[1], 1, true) then why = r[2] break end
+                        end
+                    end
+                    if seen <= 5 then core.log("Bot: waystone T" .. tostring(f.tier) .. " rank " .. f.rank .. ", " .. f.mods .. " mods, record " .. tostring(s.row.record) .. ": " .. tostring(ev.reason)) end
+                    break
+                end
+            end
+            if not tally[why] then
+                tally[why] = 0
+                order[#order + 1] = why
+            end
+            tally[why] += 1
+        end
+    end
+    if seen == 0 then return "no waystones found in it" end
+    for i, why in ipairs(order) do order[i] = tally[why] .. " " .. why end
+    return seen .. " waystones, none fits: " .. table.concat(order, ", ")
+end
+
+local function craft_one(ctx, mc, tabs, global)
+    st.crafted = st.crafted or { count = 0, keys = {} }
+    local crafted = st.crafted
+    local cands = craftable(mc, tabs, global)
+    local names = {}
+    for _, started in ipairs({ true, false }) do
+        for _, c in ipairs(cands) do
+            local key = c.f.sig:match("^[^|]*") .. "@" .. tostring(c.row.record)
+            if (crafted.keys[key] == true) == started then
+                if not started and crafted.count >= CRAFT_LIMIT then
+                    return "fail", CRAFT_LIMIT .. " crafted waystones did not reach your wishes, lower the values or mods"
+                end
+                local res, why = apply_actions(ctx, mc, c.row, { stash_tab = c.row.record }, c.actions, c.f.sig)
+                if res then
+                    if not started and tostring(why):find("^using") then
+                        crafted.keys[key] = true
+                        crafted.count += 1
+                    end
+                    return "running", "crafting a waystone: " .. tostring(why)
+                end
+                for _, a in ipairs(c.actions) do names[tostring(a.name)] = true end
+            end
+        end
+    end
+    if #cands == 0 then return nil end
+    local missing = {}
+    for name in pairs(names) do missing[#missing + 1] = name end
+    table.sort(missing)
+    return "fail", "cannot craft a waystone, needed: " .. table.concat(missing, " or ")
 end
 
 local function prepare_waystone(ctx, mc)
@@ -492,9 +587,11 @@ local function prepare_waystone(ctx, mc)
             end
         end
         if not best then
+            local res, why = craft_one(ctx, mc, tabs, global)
+            if res then return res, why end
             local names = {}
             for i, t in ipairs(tabs) do names[i] = tab_label(t) end
-            return "fail", "no usable waystones in stash tabs: " .. table.concat(names, ", ")
+            return "fail", "stash tab " .. table.concat(names, ", ") .. ": " .. refused_text(mc, tabs, global)
         end
         if ctx.act.every("device_withdraw", 700, ctx.now) then
             local res, why = withdraw_from(best.row, best.tab)

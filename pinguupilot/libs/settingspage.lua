@@ -12,7 +12,7 @@ local KEYLESS_MODE = 2
 local RESET = {
     "combat_key", "combat_mode", "travel_key", "travel_mode", "rotation_key",
     "target_mode", "range", "sticky", "los", "attackable", "pack", "pack_radius", "pack_mode", "pack_beats",
-    "rotation_mode", "auto_swap", "hideout", "background", "key_fallback", "debug_log",
+    "rotation_mode", "auto_swap", "hideout", "background", "key_fallback", "use_combos", "debug_log",
     "overlay", "overlay_combat", "overlay_x", "overlay_y", "overlay_width", "hud", "range_circle", "target_circle",
 }
 
@@ -45,7 +45,7 @@ end
 
 local function keys_card(s)
     kit.card("Keys", function()
-        hotkey(s.combat_key, s.combat_mode, "Combat", "Casts your rotation and combos")
+        hotkey(s.combat_key, s.combat_mode, "Combat", "Casts your skills")
         hotkey(s.travel_key, s.travel_mode, "Travel", "Uses movement skills towards the mouse")
         kit.field("Next rotation", function() W.setting_key(s.rotation_key) end, { detail = "Switches the rotation used for everything else", wide = true })
     end)
@@ -76,6 +76,7 @@ local function fight_card(s)
         W.setting_toggle(s.hideout, "Also in the hideout")
         W.setting_toggle(s.background, "Also in the background", "Keeps fighting while this window is open")
         W.setting_toggle(s.key_fallback, "Use backup keys", "When direct casting is blocked")
+        W.setting_toggle(s.use_combos, "Use combos", "Skills in a fixed order, step by step. Adds a Combos tab")
         W.setting_toggle(s.debug_log, "Write every cast to the log", "Only for finding problems")
     end)
 end

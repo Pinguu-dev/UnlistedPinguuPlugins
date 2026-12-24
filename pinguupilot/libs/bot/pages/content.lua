@@ -42,6 +42,8 @@ local GROUPS = {
 }
 local ELSEWHERE = { loot = true, clear = true, device = true, stash = true, vendor = true, exchange = true, merchant = true, guildrestock = true, reforge = true }
 
+C.LOOKS = LOOKS
+
 local selected = "breach"
 local groups = nil
 

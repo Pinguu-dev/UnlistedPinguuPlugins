@@ -66,6 +66,7 @@ local M = Pickup.module({
                     local ex = ctx.bot.by_id.expedition
                     if ex and (not ex.sublevels(ctx) or ex.holding()) then t = nil end
                 end
+                if arena and t and p and not core.nav.find_walkable_cell(math.floor(p.x), math.floor(p.y), 20, { reachable = true, links = true }) then t = nil end
                 if t and p and (arena or (not quiet and not floor_open and not t.lands and not near_known(p))) and not path:find("BossElevatorTransitionUp", 1, true) then
                     local row = Pickup.entity_row(e, "Take " .. (name ~= "" and name or "Stairs"), arena and 300 or 120)
                     if row and arena then row.interrupt = true end
@@ -93,6 +94,17 @@ local M = Pickup.module({
         W.number(mc, "radius", "Search radius", { min = 20, max = 300, unit = "cells" })
     end,
 })
+
+function M.taken(p)
+    return near_known(p)
+end
+
+function M.unused(e, area_id)
+    local t = local_transition(e, area_id)
+    local p = t and not t.lands and e:get_position()
+    if not p or near_known(p) then return false end
+    return not tostring(e:get_path() or ""):find("BossElevatorTransitionUp", 1, true)
+end
 
 function M.on_teleport(at)
     if not at then return end

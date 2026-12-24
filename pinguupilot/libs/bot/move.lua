@@ -480,9 +480,14 @@ local SPRINT_START_MS = 1500
 local SPRINT_RETRY_MS = 5000
 local sprint = { on = false, wanted_at = -math.huge, started_at = 0, seen = false, fails = 0, blocked_until = -math.huge, ended = nil }
 
-local SPRINT_MIN_LEG = 100
-local SPRINT_MIN_GAIN = 40
-local SPRINT_BAN_MS = 20000
+local SPRINT_MIN_LEG = 35
+local SPRINT_MIN_WAY = 80
+local SPRINT_CHECK_MS = 1500
+local SPRINT_MIN_GAIN = 12
+local SPRINT_BAN_MS = 3000
+local SPRINT_SEARCH_MS = 800
+local SPRINT_NEAR_ENEMY = 20
+local SPRINT_LOOK_MS = 200
 
 local function path_left(pos)
     if not path or #path == 0 then return nil end
@@ -524,6 +529,10 @@ function Move.sprint_stop(why)
     end
     if not ok or not r then return end
     sprint.on = false
+    local okS, s = pcall(core.movement.get_sprint_state)
+    s = okS and type(s) == "table" and s or {}
+    local okA, an = pcall(function() return core.object_manager.get_local_player():get_animation() end)
+    core.log(string.format("Bot: sprint end %s after %.0f ms, seen %s, held=%s can=%s blocked=%s anim=%s last=%s", tostring(why), core.get_update_time() - sprint.started_at, tostring(sprint.seen), tostring(s.held), tostring(s.can_sprint), tostring(s.blocked), tostring(okA and an and an.name), tostring(Move.last_action)))
     if sprint.ended ~= why then
         sprint.ended = why
         core.log("Bot: sprint ended: " .. tostring(why))
@@ -534,19 +543,58 @@ function Move.poll_sprint(now)
     if sprint.on and now - sprint.wanted_at > SPRINT_EXPIRE_MS then Move.sprint_stop("not travelling") end
 end
 
-local function enemy_close(ctx, range)
+local function in_the_way(pos, target, r)
+    if not r.x or dist(pos, r) <= SPRINT_NEAR_ENEMY then return true end
+    if (r.x - pos.x) * (target.x - pos.x) + (r.y - pos.y) * (target.y - pos.y) <= 0 then return false end
+    local ok, hit = pcall(core.nav.raycast, { x = pos.x, y = pos.y }, { x = r.x, y = r.y }, { layer = "walk" })
+    return not (ok and type(hit) == "table" and hit.blocked == true)
+end
+
+local function look_for_enemies(ctx, target, range)
     local rows = require("snapshot").threats({ range = range, limit = 20 })
     if not rows then return true end
     for _, r in ipairs(rows) do
         if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and ctx.bot and ctx.bot.is_ignored(r.id))
-            and not (r.entity and tostring(r.entity:get_path() or ""):find("TormentedSpirits", 1, true)) then
+            and not (r.entity and tostring(r.entity:get_path() or ""):find("TormentedSpirits", 1, true)) and in_the_way(ctx.pos, target, r) then
             return true
         end
     end
     return false
 end
 
+local enemies = { at = -math.huge, near = false }
+
+local function enemy_close(ctx, target, range)
+    if ctx.now - enemies.at >= SPRINT_LOOK_MS then enemies = { at = ctx.now, near = look_for_enemies(ctx, target, range) } end
+    return enemies.near
+end
+
+local meter = { at = nil, last = nil, by = {} }
+
+local function measure(now, why)
+    meter.at = meter.at or now
+    local dt = meter.last and now - meter.last or 0
+    meter.last = now
+    if dt < 300 then meter.by[why] = (meter.by[why] or 0) + dt end
+    if now - meter.at < 30000 then return end
+    local rows = {}
+    for k, v in pairs(meter.by) do rows[#rows + 1] = string.format("%s %.1f s", k, v / 1000) end
+    table.sort(rows)
+    core.log("Bot: sprint meter: " .. table.concat(rows, " | "))
+    meter = { at = now, last = now, by = {} }
+end
+
+local sprint_step_raw
+
 local function sprint_step(ctx, pos, target, cell, ev)
+    local on = sprint_step_raw(ctx, pos, target, cell, ev)
+    local why = on and (sprint.seen and "sprinting" or "starting") or sprint.why or "?"
+    measure(ctx.now, why)
+    return on
+end
+
+sprint_step_raw = function(ctx, pos, target, cell, ev)
+    sprint.why = "ended"
     if not ev.sprint_travel or type(core.movement.set_sprint_held) ~= "function" then
         Move.sprint_stop("switched off")
         return false
@@ -556,22 +604,29 @@ local function sprint_step(ctx, pos, target, cell, ev)
         return false
     end
     if dist(pos, cell) < SPRINT_GOAL_GAP then
+        sprint.why = "goal close"
         Move.sprint_stop("close to the goal")
         return false
     end
-    if enemy_close(ctx, tonumber(ev.sprint_range) or 80) then
+    if enemy_close(ctx, target, tonumber(ev.sprint_range) or 80) then
+        sprint.why = "enemy near"
         Move.sprint_stop("enemy near")
         return false
     end
     sprint.wanted_at = ctx.now
     if sprint.on then
-        local left = path_left(pos)
-        if left and sprint.left and ctx.now - sprint.started_at > 1000 then
-            sprint.best = math.min(sprint.best or sprint.left, left)
-            if left > sprint.best + 15 or (ctx.now - sprint.started_at > 2000 and sprint.left - sprint.best < SPRINT_MIN_GAIN) then
-                sprint.blocked_until = ctx.now + SPRINT_BAN_MS
-                Move.sprint_stop("not getting closer")
-                return false
+        if sprint.seen then
+            local left = path_left(pos)
+            if sprint.path ~= path then
+                sprint.path, sprint.left, sprint.check_at = path, left, ctx.now
+            elseif left and sprint.left and ctx.now - sprint.check_at >= SPRINT_CHECK_MS then
+                if sprint.left - left < SPRINT_MIN_GAIN then
+                    core.log(string.format("Bot: sprint makes no headway: %.0f of %.0f cells left after %.1f s at %.0f,%.0f", left, sprint.left, (ctx.now - sprint.check_at) / 1000, pos.x, pos.y))
+                    sprint.blocked_until = ctx.now + SPRINT_BAN_MS
+                    Move.sprint_stop("not getting closer")
+                    return false
+                end
+                sprint.left, sprint.check_at = left, ctx.now
             end
         end
         local okS, s = pcall(core.movement.get_sprint_state)
@@ -603,12 +658,18 @@ local function sprint_step(ctx, pos, target, cell, ev)
         Move.sprint_stop(sprint.seen and "interrupted" or "did not start")
         return false
     end
+    sprint.why = ctx.now < sprint.blocked_until and "ban" or "next point near"
     if ctx.now < sprint.blocked_until or dist(pos, target) <= 12 then return false end
+    sprint.why = "roll not ready"
     if ctx.pilot and ctx.pilot.casting and ctx.pilot.casting() then return false end
     local okD, dr = pcall(core.movement.get_dodge_roll)
     if not (okD and type(dr) == "table" and dr.ready and clear_line(pos, target)) then return false end
+    sprint.why = "short way"
+    if (path_left(pos) or 0) < SPRINT_MIN_WAY then return false end
     local leg = sprint_leg(pos)
+    sprint.why = "no straight start"
     if not leg then return false end
+    sprint.why = "roll refused"
     if not Move.roll(ctx, leg, 350, true, true) then return false end
     local okH, r = pcall(core.movement.set_sprint_held, true, { force = true, queued = true })
     if not (okH and r) then
@@ -618,7 +679,7 @@ local function sprint_step(ctx, pos, target, cell, ev)
     end
     sprint.on, sprint.seen, sprint.started_at = true, false, ctx.now
     sprint.from = { x = pos.x, y = pos.y }
-    sprint.left, sprint.best = path_left(pos), nil
+    sprint.path = nil
     return true
 end
 
@@ -695,6 +756,7 @@ function Move.to(ctx, cell, key, opts)
             return "fail", "path search timed out"
         end
         Move.status = "searching a path"
+        if sprint.on and now - Move.wait_since < SPRINT_SEARCH_MS then sprint.wanted_at = now end
         if now - Move.wait_since > 1500 and sync_path(pos) then
             Move.wait_since = nil
             return "moving"
@@ -904,7 +966,7 @@ function Move.update_door_links(ctx)
         local okB, b = pcall(e.get_blockage, e)
         local closed = okB and type(b) == "table" and b.enabled == true and not b.locked
         local d = id and doors.links[id]
-        if id and closed and not d and not path:find("ForceField", 1, true) then
+        if id and closed and not d and not path:find("ForceField", 1, true) and not path:lower():find("block", 1, true) then
             if terrain == nil then
                 local okT, t = pcall(ctx.area.get_terrain, ctx.area)
                 terrain = okT and type(t) == "table" and t.region and t or false

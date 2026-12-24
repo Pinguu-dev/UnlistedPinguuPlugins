@@ -20,16 +20,21 @@ local function dodge_card(e)
                 if i == 1 then
                     W.toggle(e, "ground", "Ground effects")
                     W.toggle(e, "projectiles", "Projectiles")
-                    W.toggle(e, "beams", "Beams")
-                    W.toggle(e, "skills", "Monster skills")
+                    W.toggle(e, "attacks", "Slams, cones, novas and beams")
                     W.toggle(e, "melee", "Melee attacks")
                 else
                     W.toggle(e, "boss_patterns", "Boss attacks")
                     W.toggle(e, "volatile", "Volatile monsters")
                     W.toggle(e, "effect_patterns", "Exploding orbs")
                     W.toggle(e, "on_death", "Death explosions")
+                    W.toggle(e, "delayed", "Delayed blasts")
                 end
             end, { min = 240 })
+            if not Bot.dangers.live then kit.text("Slams, cones, novas and beams: " .. Bot.dangers.why, { muted = true }) end
+            Parts.more("attacks", "Whose attacks", function()
+                for _, r in ipairs(RARITIES) do W.toggle(e, "attack_" .. r, "From " .. NAMES[r] .. " monsters") end
+                W.number(e, "react", "Step away before the hit", { min = 0.3, max = 2.5, decimals = 1, step = 0.1, unit = "s", detail = "Earlier for big areas" })
+            end)
             Parts.more("evade", "Special fights and fine tuning", function()
                 W.toggle(e, "void_fog", "Amanamu's void fog")
                 kit.reveal("void_fog", e.void_fog == true, function()

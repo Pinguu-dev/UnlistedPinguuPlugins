@@ -3,8 +3,7 @@ local Store = require("bot.store")
 local Tasks = require("bot.tasks")
 local Move = require("bot.move")
 local W = require("bot.widgets")
-local Atlas = require("bot.atlas")
-local HuntView = require("bot.huntview")
+local Overlay = require("bot.overlay")
 local D = require("draw")
 
 local UI = {}
@@ -14,6 +13,7 @@ local kit = core.ui.kit
 local HEADER_H = 58
 local PAGES = {
     { "Home", require("bot.pages.home") },
+    { "Story", require("bot.pages.story") },
     { "Maps", require("bot.pages.maps") },
     { "Content", require("bot.pages.content") },
     { "Loot", require("bot.pages.loot") },
@@ -75,7 +75,7 @@ function UI.workspace()
     Store.flush()
 end
 
-local hud = nil
+local overlay_error = nil
 
 function UI.render(theme)
     local exped = Bot.by_id.expedition
@@ -86,34 +86,17 @@ function UI.render(theme)
             core.log_warning("Bot: expedition overlay: " .. tostring(err))
         end
     end
+    local ok, err = pcall(Overlay.render, theme)
+    if not ok and overlay_error ~= tostring(err) then
+        overlay_error = tostring(err)
+        core.log_warning("Bot: overlay: " .. overlay_error)
+    end
     if not Bot.running then return end
-    local device = Store.module("device")
-    if device.strategy == Atlas.HIDEOUT_HUNTER and device.hideout_overlay ~= false then
-        local ok, err = pcall(HuntView.render, theme, Bot, device)
-        if not ok and HuntView.error ~= tostring(err) then
-            HuntView.error = tostring(err)
-            core.log_warning("Bot: hideout panel: " .. tostring(err))
-        end
-    end
-    hud = hud or core.hud.panel({ id = "copilot_bot", title = "Map Bot", x = 24, y = 120, width = 260 })
-    hud:value("Status", Bot.status)
-    local cur = Tasks.current
-    hud:value("Task", cur and cur.label or "-")
-    local m = Bot.map
-    if m then
-        local c = Store.cfg().clearing
-        local elapsed = (core.get_update_time() - m.started) / 1000
-        if c.time_limit > 0 then
-            hud:meter("Time", math.min(1, elapsed / (c.time_limit * 60)), { text = W.fmt_time(elapsed) })
-        else
-            hud:value("Time", W.fmt_time(elapsed))
-        end
-        local clear = Bot.by_id.clear
-        if clear then hud:meter("Explored", clear.explored(), { text = string.format("%d%%", math.floor(clear.explored() * 100)) }) end
-    end
     local wp = core.render.world()
     if not wp then return end
-    if Move.path and #Move.path > 1 then
+    local cur = Tasks.current
+    local way = Store.cfg().overlay.way
+    if way and Move.path and #Move.path > 1 then
         local me = core.object_manager.get_local_player()
         local pos = me and me:get_position()
         if pos then
@@ -125,11 +108,11 @@ function UI.render(theme)
             end
         end
     end
-    if cur and cur.cell then
+    if way and cur and cur.cell then
         local w = core.nav.grid_to_world(cur.cell.x, cur.cell.y)
         if w then
             wp:ring(w.x, w.y, 60, { width = 5, glow = 14, color = theme.accent })
-            wp:text(w.x, w.y, cur.label, { size = 14, font = "semibold", color = theme.accent, lift = 160 })
+            wp:text(w.x, w.y, Overlay.task_title(cur.label), { size = 14, font = "semibold", color = theme.accent, lift = 160 })
         end
     end
     local loot = Bot.by_id.loot

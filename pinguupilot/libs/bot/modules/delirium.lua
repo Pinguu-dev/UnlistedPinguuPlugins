@@ -8,33 +8,53 @@ local M = {
     scope = "map",
     text = "Walks through the Delirium mirror, talks to Madox, triggers the Delirium spawners while the fog is up and uses the Grand Mirror on the Atlas.",
     defaults = {
-        enabled = true, max_distance = 0, spawners = true, skip_small = true, spawner_distance = 200,
+        enabled = true, max_distance = 0, spawners = true, skip_shards = false, spawner_distance = 200,
         grand_mirror = true, prefer_cleansed = false, prefer_corrupted = false, biome_priority = false,
     },
     priorities = { { key = "delirium", label = "Delirium Mirror", default = 4.0 } },
 }
 
+local MIRROR_SCORE = 5000
+local SHARD_SCORE = 200
+local SHARD_REACHED = 10
+local SHARD_SCAN_MS = 500
+local NOT_BY_WALKING = { "DoodadDaemonEyes", "DoodadDaemonSpikes", "DoodadDaemonPimple" }
+local FOG_OBJECTS = "Metadata/MiscellaneousObjects/Delirium/"
+
 local MADOX = { "Metadata/NPC/League/Affliction/ElderMadoxMapIntro", "Metadata/NPC/League/Affliction/ElderMadoxGigaMirror" }
 local SPAWNER_PATH = "Metadata/Monsters/LeagueDelirium/"
 local SMALL_SPAWNER = "Metadata/Monsters/LeagueDelirium/DoodadDaemons/DoodadDaemonShardPack"
 local GIGA_MIRROR = "Metadata/MiscellaneousObjects/Delirium/DeliriumGigaMirror"
+local MIRROR_PATH = "Metadata/Terrain/Gallows/Leagues/Delirium/Objects/DeliriumInitiator"
 local MIRROR_TIMEOUT_MS = 10000
+local MIRROR_SCAN_MS = 500
+local MIRROR_GONE_CELLS = 15
+local MIRROR_TOUCH_MS = 2000
+local MIRROR_GIVE_UP_MS = 8000
 local SELECT_TRIES = 10
 
-local st = { spawners_done = {}, madox = {} }
-
-function M.on_area()
-    st = { spawners_done = {}, madox = {} }
+local function fresh()
+    return { spawners_done = {}, madox = {}, mirrors = {}, shards = {}, logged = {} }
 end
 
-local function map_complete()
-    local list = core.league.get_objectives({ which = "required" })
-    return type(list) == "table" and #list == 0
+local st = fresh()
+
+function M.on_area()
+    st = fresh()
+end
+
+local function leaving(ctx)
+    if (tonumber(ctx.cfg.clearing.explore_pct) or 0) > 0 then return false end
+    local ok, done = pcall(core.quests.is_flag_set, "MapComplete")
+    return ok and done == true
 end
 
 local function is_spawner(e)
     local path = tostring(e:get_path() or "")
     if not path:find(SPAWNER_PATH, 1, true) then return false end
+    for _, name in ipairs(NOT_BY_WALKING) do
+        if path:find(name, 1, true) then return false end
+    end
     if path:find("DoodadDaemon", 1, true) then return true end
     local ok, types = pcall(e.get_types, e)
     for _, t in ipairs(ok and types or {}) do
@@ -43,10 +63,59 @@ local function is_spawner(e)
     return false
 end
 
+local function log_path(text, path)
+    if st.logged[path] then return end
+    st.logged[path] = true
+    core.log("Bot: " .. text .. ": " .. path)
+end
+
+local function scan_shards(ctx, mc)
+    if st.shards_at and ctx.now - st.shards_at < SHARD_SCAN_MS then return st.shards end
+    st.shards_at = ctx.now
+    st.shards = {}
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = SPAWNER_PATH, max_distance = mc.spawner_distance or 200, sleeping = true }) or {}) do
+        local id = e:get_id()
+        if id and not st.spawners_done[id] and is_spawner(e) then
+            local path = tostring(e:get_path() or "")
+            local p = e:get_position()
+            local skip = mc.skip_shards == true and path:find(SMALL_SPAWNER, 1, true) ~= nil
+            log_path(skip and "small Delirium mirror skipped" or "small Delirium mirror found", path)
+            if p and not skip then st.shards[#st.shards + 1] = { id = id, cell = p } end
+        end
+    end
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = FOG_OBJECTS }) or {}) do
+        log_path("other Delirium object", tostring(e:get_path() or ""))
+    end
+    return st.shards
+end
+
 local function interacted(mirror)
     local ok, sm = pcall(mirror.get_state_machine, mirror)
     if ok and type(sm) == "table" and sm.interacted ~= nil then return sm.interacted ~= 0 end
     return false
+end
+
+local function scan_mirrors(ctx)
+    if st.scanned and ctx.now - st.scanned < MIRROR_SCAN_MS then return end
+    st.scanned = ctx.now
+    local seen = {}
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = MIRROR_PATH, sleeping = true }) or {}) do
+        local id, p = e:get_id(), e:get_position()
+        if id and p then
+            seen[id] = true
+            local m = st.mirrors[id]
+            if not m then
+                m = {}
+                st.mirrors[id] = m
+                core.log("Bot: Delirium mirror found at " .. math.floor(p.x) .. ", " .. math.floor(p.y))
+            end
+            m.cell = p
+            m.used = m.used or interacted(e)
+        end
+    end
+    for id, m in pairs(st.mirrors) do
+        if not seen[id] and Move.dist(ctx.pos, m.cell) < MIRROR_GONE_CELLS then m.used = true end
+    end
 end
 
 function M.propose(ctx, out)
@@ -64,33 +133,27 @@ function M.propose(ctx, out)
             end
         end
     end
-    local s = core.league.delirium.get_state()
-    if s and s.possible and s.mirror and not s.in_fog and (s.state == nil or s.state == "ready") and not interacted(s.mirror) then
-        local p = s.mirror:get_position()
-        local d = p and Move.dist(ctx.pos, p) or math.huge
-        if p and (mc.max_distance <= 0 or d <= mc.max_distance) then
+    scan_mirrors(ctx)
+    for id, m in pairs(st.mirrors) do
+        local d = Move.dist(ctx.pos, m.cell)
+        if not m.used and (mc.max_distance <= 0 or d <= mc.max_distance) then
             out[#out + 1] = {
-                key = "delirium_mirror", kind = "mirror", label = "Delirium mirror", cell = p,
-                score = ctx.score(500, ctx.priority("delirium"), d),
+                key = "delirium_mirror:" .. id, kind = "mirror", label = "Delirium mirror", cell = m.cell, retry_path = true,
+                score = ctx.score(MIRROR_SCORE, ctx.priority("delirium"), d), interrupt = true, data = { id = id },
             }
         end
     end
-    if mc.spawners ~= false and s and (s.in_fog or s.state == "started") and not map_complete() then
-        for _, e in ipairs(core.object_manager.get_entities({ path_contains = SPAWNER_PATH, max_distance = mc.spawner_distance or 200 }) or {}) do
-            local id = e:get_id()
-            local path = tostring(e:get_path() or "")
-            if id and not st.spawners_done[id] and not (mc.skip_small and path:find(SMALL_SPAWNER, 1, true)) and is_spawner(e) then
-                local p = e:get_position()
-                if p then
-                    if Move.dist(ctx.pos, p) < 20 then
-                        st.spawners_done[id] = true
-                    else
-                        out[#out + 1] = {
-                            key = "delirium_spawner:" .. id, kind = "spawner", label = "Trigger a Delirium spawner", entity_id = id, cell = p,
-                            score = ctx.score(100, ctx.priority("delirium"), Move.dist(ctx.pos, p)), data = { id = id },
-                        }
-                    end
-                end
+    local s = core.league.delirium.get_state()
+    if mc.spawners ~= false and s and (s.in_fog or s.state == "started") and not leaving(ctx) then
+        for _, shard in ipairs(scan_shards(ctx, mc)) do
+            local d = Move.dist(ctx.pos, shard.cell)
+            if d < SHARD_REACHED then
+                st.spawners_done[shard.id] = true
+            elseif not st.spawners_done[shard.id] then
+                out[#out + 1] = {
+                    key = "delirium_spawner:" .. shard.id, kind = "spawner", label = "Small Delirium mirror", entity_id = shard.id, cell = shard.cell,
+                    score = ctx.score(SHARD_SCORE, ctx.priority("delirium"), d), data = { id = shard.id },
+                }
             end
         end
     end
@@ -338,34 +401,41 @@ function M.run(task, ctx)
         return giga(task, ctx, e)
     end
     if task.kind == "spawner" then
-        local res, why = Move.to(ctx, task.cell, task.key, { near = 12 })
+        local res, why = Move.to(ctx, task.cell, task.key, { near = SHARD_REACHED - 4 })
         if res == "arrived" then
             st.spawners_done[task.data.id] = true
-            return "done", "spawner triggered"
+            return "done", "walked through"
         end
         if res == "fail" then
             st.spawners_done[task.data.id] = true
             return "fail", why
         end
-        return "running", "walking to the spawner"
+        return "running", "walking to it"
     end
-    local s = core.league.delirium.get_state()
-    if not s or s.in_fog or (s.state and s.state ~= "ready") or (s.mirror and interacted(s.mirror)) then return "done", "fog started" end
-    local res, why = Move.to(ctx, task.cell, task.key, { near = 1.5 })
+    scan_mirrors(ctx)
+    local m = st.mirrors[task.data.id]
+    if not m or m.used then return "done", "fog started" end
+    local res, why = Move.to(ctx, m.cell, task.key, { near = 1.5 })
     if res == "fail" then return "fail", why end
     if res == "arrived" then
         task.state.arrived = task.state.arrived or ctx.now
-        if ctx.now - task.state.arrived > 2000 and s.mirror then ctx.act.interact(ctx, s.mirror, task.key) end
+        local waited = ctx.now - task.state.arrived
+        if waited > MIRROR_GIVE_UP_MS then
+            m.used = true
+            return "fail", "the mirror did not react"
+        end
+        local e = waited > MIRROR_TOUCH_MS and core.object_manager.get_entity(task.data.id)
+        if e then ctx.act.interact(ctx, e, task.key) end
     end
     return "running", "walking through the mirror"
 end
 
 function M.settings(mc, W)
     W.number(mc, "max_distance", "Mirrors within", { min = 0, max = 300, unit = "cells", detail = "0 = any distance" })
-    W.toggle(mc, "spawners", "Wake monsters in the fog", "Walks over the mirror shards while the fog is up")
+    W.toggle(mc, "spawners", "Small mirrors in the fog", "Walks through them, more monsters appear")
     core.ui.kit.reveal("delirium_spawners", mc.spawners == true, function()
-        W.toggle(mc, "skip_small", "Skip small shards")
-        W.number(mc, "spawner_distance", "Shards within", { min = 20, max = 400, unit = "cells" })
+        W.toggle(mc, "skip_shards", "Skip the smallest ones")
+        W.number(mc, "spawner_distance", "Small mirrors within", { min = 20, max = 400, unit = "cells" })
     end)
     W.toggle(mc, "grand_mirror", "Use the Grand Mirror", "Picks the Atlas node with the fewest jumps")
     W.toggle(mc, "prefer_cleansed", "Grand Mirror: prefer cleansed nodes")

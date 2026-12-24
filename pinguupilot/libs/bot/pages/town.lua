@@ -95,8 +95,10 @@ local function item_details(row, list)
     kit.text(tostring(item.name or item.base or "?"), { color = RARITY_COLORS[rarity] })
     kit.text((rarity:gsub("^%l", string.upper)) .. "  " .. (row.class and Editor.class_name(row.class) or ""), { muted = true })
     local rule = Rules.first(list, item)
-    kit.kv("Goes to", rule and rule.tabs and rule.tabs ~= "" and rule.tabs or "dump tabs")
-    kit.kv("Because of", rule and Editor.title(rule) or "no rule fits")
+    local stays = require("bot.modules.stash").stays(Store.module("stash"), row)
+    local tab = rule and rule.tabs and rule.tabs ~= "" and rule.tabs or "dump tabs"
+    kit.kv("Goes to", stays and "stays in your bag" or tab)
+    kit.kv("Because", stays or rule and Editor.title(rule) or "no rule fits")
     local ex = Items.value_ex(row)
     kit.kv("Worth", ex and short_number(ex) .. " ex" or "no price")
     if row.class and kit.button("Rule for all of this kind", { kind = "primary", icon = "plus" }) then

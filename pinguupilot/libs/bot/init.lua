@@ -4,6 +4,7 @@ local Tasks = require("bot.tasks")
 local Move = require("bot.move")
 local Act = require("bot.act")
 local Objectives = require("bot.objectives")
+local Dangers = require("bot.evade.dangers")
 local okP, Patterns = pcall(require, "bot.evade.runner")
 if not okP then
     core.log_warning("Bot: evade patterns unavailable: " .. tostring(Patterns))
@@ -13,7 +14,7 @@ end
 local Bot = {}
 
 Bot.MODULE_FILES = {
-    "clear", "loot", "chests", "breakables", "shrines", "strongbox", "essence", "breach", "ritual", "expedition", "abyss", "delirium",
+    "story", "clear", "loot", "chests", "breakables", "shrines", "strongbox", "essence", "breach", "ritual", "expedition", "abyss", "delirium",
     "exiles", "monoliths", "remnants", "doors", "transitions", "checkpoints", "waypoints", "wildwood", "vaal", "revive", "specials", "playerhideout",
     "questitems", "hideout", "vendor", "guildrestock", "stash", "reforge", "exchange", "merchant", "well", "omens", "vaaltemple", "device",
 }
@@ -61,6 +62,31 @@ Bot.STRATEGIES = {
     },
 }
 
+table.insert(Bot.STRATEGIES, {
+    name = "Story",
+    text = "Plays the campaign with a new character. Acts 1 and 2 so far.",
+    apply = function(c)
+        c.clearing.kill_rares, c.clearing.kill_nearby, c.clearing.nearby_distance = true, true, 35
+        c.clearing.objectives_only, c.clearing.explore_pct, c.clearing.time_limit = false, 0, 0
+    end,
+})
+
+local STORY_ALWAYS = { story = true, clear = true, doors = true, transitions = true, waypoints = true }
+local STORY_OPTIONAL = { loot = true, chests = true, breakables = true, shrines = true, checkpoints = true }
+local STORY_TOWN = { vendor = true, stash = true, well = true, questitems = true }
+local STORY_TOWN_MS = 60000
+local PLAYER_PANELS = { "inventory", "passive_tree", "character", "skill_panel", "skill_gem_craft", "support_gem_craft", "spirit_gem_craft" }
+local PLAYER_PANEL_MS = 600000
+
+function Bot.story_on()
+    return Store.cfg().strategy == "Story"
+end
+
+function Bot.fight_distance()
+    local from = Bot.story_on() and Store.module("story") or Store.cfg().clearing
+    return tonumber(from.fight_distance) or 0
+end
+
 Store.register("", {
     strategy = "AlchAndGo",
     hotkey = 0x75,
@@ -69,10 +95,12 @@ Store.register("", {
         kill_nearby = true, nearby_distance = 35, mob_limit = 0, max_deaths = 3, leave_when_full = true, town_when_full = true, wake_radius = 30,
         fight_distance = 10, objectives_only = false,
     },
+    overlay = { enabled = true, style = "full", way = true },
     evade = {
         enabled = true, white = false, magic = false, rare = false, unique = false, distance = 25,
         melee = true, on_death = true, volatile = true, projectiles = true, skills = true, ground = true,
         beams = true, predict = true, dodge = true, dodge_high_only = true, dodge_boss_only = false,
+        attacks = true, delayed = true, react = 1, attack_white = false, attack_magic = false, attack_rare = true, attack_unique = true,
         boss_patterns = true, effect_patterns = true, sanctum_patterns = true, ultimatum_patterns = true,
         void_fog = true, void_fog_high = false, void_fog_radius = 50,
         dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, roll_travel = false,
@@ -95,11 +123,15 @@ Bot.stop_after_map = false
 Bot.pilot = {
     casting = function() return false end,
     target_id = function() return nil end,
+    out_of_reach = function() return false end,
     reach = function() return 40 end,
 }
 Bot.map = nil
-Bot.session = { started = nil, maps = 0, deaths = 0 }
+Bot.session = { started = nil, maps = 0, deaths = 0, loot = 0, value = 0, value_ex = 0 }
 Bot.events = {}
+Bot.pickups = {}
+
+local PICKUPS = 6
 
 local logged = {}
 local function log_once(key, text)
@@ -188,6 +220,8 @@ Tasks.on_fail = function(task, note, given_up)
     end
 end
 
+Bot.by_id.story.attach(Bot)
+
 local Stats = require("bot.stats")
 Bot.stats = Stats
 
@@ -206,7 +240,11 @@ function Bot.enabled(m)
 end
 
 function Bot.allows(m)
-    return Objectives.allows(Bot.map, m.id, Bot.enabled(m))
+    if Bot.story_on() then
+        if m.id == "ritual" then return Bot.by_id.story.allows_ritual() end
+        return STORY_ALWAYS[m.id] == true or STORY_OPTIONAL[m.id] == true and Bot.enabled(m)
+    end
+    return m.id ~= "story" and Objectives.allows(Bot.map, m.id, Bot.enabled(m))
 end
 
 function Bot.priority(key)
@@ -240,16 +278,19 @@ local function configure_evade()
     local function per(r)
         local melee = e["melee_" .. r]
         if melee == nil then melee = e.melee end
+        if Dangers.live then melee = false end
         return { evade = e[r], distance = tonumber(e["distance_" .. r]) or d, melee = melee }
     end
     core.nav.set_evade_config({
         enabled = e.enabled,
         monsters = { white = per("white"), magic = per("magic"), rare = per("rare"), unique = per("unique") },
         predict_movement = e.predict, on_death = e.on_death, volatile = e.volatile,
-        ground_effects = e.ground, projectiles = e.projectiles, skills = e.skills, beams = e.beams,
+        ground_effects = e.ground, projectiles = e.projectiles and not Dangers.live, skills = e.skills, beams = e.beams,
     })
 end
 Bot.configure_evade = configure_evade
+Bot.dangers = Dangers
+Dangers.on_change = configure_evade
 
 local ignore = { seen = {}, ignored = {} }
 local IGNORE_GAP_MS = 1000
@@ -614,8 +655,9 @@ Bot.sub_area = sub_area
 local function start_map(area, now)
     Bot.map = {
         id = area:get_id(), name = area:get_name() or area:get_id(), started = now, kills = 0,
-        rare_kills = 0, loot = 0, value = 0, deaths = 0, exit_reason = nil, entered_at = os.time(),
+        rare_kills = 0, loot = 0, value = 0, value_ex = 0, deaths = 0, exit_reason = nil, entered_at = os.time(),
     }
+    Bot.map.story = Bot.story_on()
     Bot.event("entered " .. tostring(Bot.map.name))
     Bot.relog_failed = nil
     local okN, name = pcall(function() return core.object_manager.get_local_player():get_name() end)
@@ -626,6 +668,7 @@ local function finish_map(reason)
     if not Bot.map or Bot.map.finished then return end
     Bot.map.finished = true
     Bot.map.exit_reason = reason
+    if Bot.map.story then return end
     Stats.add_map(Bot.map)
     Bot.session.maps = Bot.session.maps + 1
 end
@@ -722,7 +765,8 @@ end
 local function evade(ctx)
     local e = ctx.cfg.evade
     if not e.enabled then return false end
-    local d = core.nav.get_danger(ctx.pos)
+    local d, why = core.nav.get_danger(ctx.pos)
+    if not d then log_once("evade " .. tostring(why), "Bot: dangers not readable: " .. tostring(why)) end
     if not d or not d.in_danger then
         if evading.cell and ctx.now < evading.until_at and Move.dist(ctx.pos, evading.cell) > 3 then
             Bot.status = "evading"
@@ -740,12 +784,14 @@ local function evade(ctx)
         evading.logged = ctx.now
         local kinds = {}
         for _, src in ipairs(d.sources or {}) do kinds[#kinds + 1] = tostring(src.kind) end
-        core.log("Bot: danger (" .. table.concat(kinds, ", ") .. (d.high and ", high" or "") .. ")")
+        local note = Dangers.note()
+        core.log("Bot: danger (" .. table.concat(kinds, ", ") .. (d.high and ", high" or "") .. ")" .. (note and " " .. note or ""))
     end
     local target = nil
     local tid = Bot.pilot.target_id()
     if tid then target = core.object_manager.get_entity(tid) end
     local safe = travelling and Move.safe_ahead(ctx.pos, EVADE_AHEAD) or core.nav.find_safe_cell(ctx.pos, { target = target, max_distance = 30, reachable = true })
+    if target and d.high and not (safe and safe.safe) then safe = core.nav.find_safe_cell(ctx.pos, { max_distance = 40, reachable = true }) end
     if not safe or not safe.safe then return false end
     if not d.high and not evading.cell then
         local recent = { ctx.now }
@@ -767,7 +813,7 @@ local function evade(ctx)
     end
     local boss_ok = not e.dodge_boss_only or boss
     local low_ok = not e.dodge_high_only or (e.dodge_low_near_boss and boss)
-    if e.dodge and boss_ok and (d.high or low_ok) then
+    if e.dodge and boss_ok and (d.high or low_ok) and not Dangers.can_walk(ctx.pos, safe) then
         local dr = core.movement.get_dodge_roll()
         if dr and dr.ready and Act.every("dodge", 900, ctx.now) then
             local spot, level = roll_spot(ctx.pos, safe)
@@ -801,10 +847,23 @@ end
 local function goals(ctx)
     local clear = Bot.by_id.clear
     if not clear then return false, {} end
-    return clear.complete(ctx)
+    local done, list = clear.complete(ctx)
+    if Bot.map then Bot.map.checklist = list end
+    return done, list
+end
+
+local function story_exit(ctx)
+    local story = Bot.by_id.story
+    story.refresh(ctx.mcfg("story"))
+    if Bot.map.deaths >= (ctx.mcfg("story").deaths or 10) then
+        Bot.stop("died " .. Bot.map.deaths .. " times in " .. tostring(Bot.map.name))
+        return nil
+    end
+    return story.need_town(ctx) and "inventory full" or nil
 end
 
 local function want_exit(ctx)
+    if Bot.story_on() then return story_exit(ctx) end
     local c = ctx.cfg.clearing
     local m = Bot.map
     local elapsed = (ctx.now - m.started) / 1000
@@ -1168,6 +1227,8 @@ local function map_tick(ctx)
         local okU, errU = pcall(Patterns.update, ctx, ctx.cfg.evade)
         if not okU then log_once("patterns", "Bot: evade patterns error: " .. tostring(errU)) end
     end
+    local okD, errD = pcall(Dangers.update, ctx, ctx.cfg.evade)
+    if not okD then log_once("dangers", "Bot: danger radar error: " .. tostring(errD)) end
     local sp = Bot.by_id.specials
     if sp and sp.hold_still then
         local okH, hold = pcall(sp.hold_still, ctx)
@@ -1182,6 +1243,7 @@ local function map_tick(ctx)
     if evade(ctx) then return end
     if unstuck(ctx) then return end
     local reason = want_exit(ctx)
+    if not Bot.running then return end
     if reason and Bot.by_id.device and Bot.by_id.device.hold_exit and Bot.by_id.device.hold_exit(reason) then
         reason = nil
         Bot.status = "Map is done, waiting for manual exit"
@@ -1210,6 +1272,7 @@ local function map_tick(ctx)
         if reason then exit_map(ctx, reason) return end
         Bot.map.idle_since = Bot.map.idle_since or ctx.now
         Bot.status = "nothing to do"
+        if Bot.story_on() then return end
         local done = goals(ctx)
         if not done and Bot.by_id.clear and not Bot.map.dumped then
             Bot.map.dumped = true
@@ -1250,6 +1313,35 @@ end
 
 local visit = { done = {}, area = nil }
 
+local function story_town(ctx)
+    local list = Tasks.collect({ Bot.by_id.story, Bot.by_id.waypoints, Bot.by_id.doors, Bot.by_id.clear }, ctx)
+    local task = Tasks.choose(list)
+    if not task then
+        Bot.status = "looking around in " .. tostring(ctx.area:get_name())
+        return
+    end
+    local st, note = Tasks.run(task, ctx)
+    Bot.status = task.label .. (note and (": " .. note) or "") .. (st and (" [" .. st .. "]") or "")
+end
+
+local function town_module(ctx, m)
+    if m.scope ~= "town" or not Bot.enabled(m) or visit.done[m.id] then return false end
+    if not Bot.story_on() then return true end
+    if not STORY_TOWN[m.id] then return false end
+    if m.id ~= "well" and m.id ~= "questitems" and not visit.sorting then
+        visit.sorting = Bot.by_id.story.bag_low()
+        if not visit.sorting then return false end
+    end
+    visit.since = visit.since or {}
+    visit.since[m.id] = visit.since[m.id] or ctx.now
+    if ctx.now - visit.since[m.id] > STORY_TOWN_MS then
+        visit.done[m.id] = true
+        Bot.event(m.name .. " took too long, going on")
+        return false
+    end
+    return true
+end
+
 local function town_tick(ctx)
     if visit.area ~= ctx.area:get_id() then
         visit = { done = {}, area = ctx.area:get_id(), arrived = ctx.now }
@@ -1280,7 +1372,7 @@ local function town_tick(ctx)
     end
     Bot.phase = "town"
     for _, m in ipairs(Bot.modules) do
-        if m.scope == "town" and Bot.enabled(m) and not visit.done[m.id] then
+        if town_module(ctx, m) then
             local need, why = true, nil
             if m.need then need, why = m.need(ctx) end
             if not need then
@@ -1303,6 +1395,7 @@ local function town_tick(ctx)
             end
         end
     end
+    if Bot.story_on() then return story_town(ctx) end
     Bot.status = "waiting in " .. ctx.area:get_name()
 end
 
@@ -1313,7 +1406,7 @@ function Bot.start()
     Bot.running = true
     Bot.stop_after_map = false
     Bot.phase = "idle"
-    Bot.session = { started = core.get_update_time(), maps = 0, deaths = 0 }
+    Bot.session = { started = core.get_update_time(), maps = 0, deaths = 0, loot = 0, value = 0, value_ex = 0 }
     Stats.session_start(Store.cfg(), core.get_update_time())
     Tasks.reset()
     Move.reset()
@@ -1386,6 +1479,7 @@ function Bot.stop(reason)
     Act.release_due(math.huge)
     Move.reset()
     if Patterns then pcall(Patterns.clear) end
+    pcall(Dangers.clear)
     Bot.event("stopped: " .. tostring(reason))
 end
 
@@ -1443,7 +1537,17 @@ function Bot.tick(now)
     if not input.game_paused then Bot.paused_since = nil end
     if input.game_paused then Bot.paused_since = Bot.paused_since or now end
     local ph = Bot.by_id.playerhideout
-    local shopping = input.game_paused and now - Bot.paused_since < 40000 and (core.game_ui.is_open("favours") == true or (ph ~= nil and ph.selecting()))
+    local story = Bot.story_on() and Bot.by_id.story
+    local shopping = input.game_paused and now - Bot.paused_since < 40000
+        and (core.game_ui.is_open("favours") == true or (ph ~= nil and ph.selecting()) or (story and (story.selecting() or core.game_ui.is_open("reward") == true)))
+    if story and input.game_paused and not shopping and now - Bot.paused_since < PLAYER_PANEL_MS then
+        for _, panel in ipairs(PLAYER_PANELS) do
+            if core.game_ui.is_open(panel) == true then
+                Bot.status = "waiting: you have a window open"
+                return
+            end
+        end
+    end
     if input.game_paused and not shopping then
         if core.game_ui.is_open("expedition_remnant") == true then
             if Act.every("close_remnant", 500, now) then core.game_ui.close("expedition_remnant", { queued = true }) end
@@ -1498,8 +1602,9 @@ function Bot.tick(now)
     if Bot.phase == "map" and Bot.survive_watch(ctx) then return end
     if Bot.phase == "map" and Bot.engage_watch(ctx) then return end
     for _, m in ipairs(Bot.modules) do
-        if m.takeover and Bot.enabled(m) then
+        if m.takeover and Bot.enabled(m) and (m.id == "story") == Bot.story_on() then
             local okT, stT, noteT = pcall(m.takeover, ctx)
+            if not Bot.running then return end
             if not okT then
                 log_once("takeover " .. m.id, "Bot: " .. m.id .. " error: " .. tostring(stT))
             elseif stT then
@@ -1579,11 +1684,14 @@ function Bot.on_entity_added(e)
     end
 end
 
-function Bot.note_loot(value)
-    if Bot.map then
-        Bot.map.loot = Bot.map.loot + 1
-        Bot.map.value = Bot.map.value + (value or 0)
+function Bot.note_loot(item)
+    for _, total in ipairs({ Bot.session, Bot.map }) do
+        total.loot += 1
+        total.value += item.value
+        total.value_ex += item.value_ex
     end
+    table.insert(Bot.pickups, 1, { name = item.name, stack = item.stack, value = item.value, value_ex = item.value_ex, visual_id = item.visual_id, at = os.time() })
+    Bot.pickups[PICKUPS + 1] = nil
 end
 
 local remote = { seen = nil, at = -math.huge }

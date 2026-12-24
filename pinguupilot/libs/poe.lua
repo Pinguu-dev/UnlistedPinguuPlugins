@@ -397,6 +397,13 @@ function Poe.hasLineOfSight(from, to, canFly)
     return not ray or not ray.blocked
 end
 
+function Poe.edge(fx, fy, tx, ty, size)
+    if not size or size < 8 then return tx, ty end
+    local d = math.sqrt((tx - fx) ^ 2 + (ty - fy) ^ 2)
+    if d <= size then return fx, fy end
+    return math.floor(tx + (fx - tx) * size / d + 0.5), math.floor(ty + (fy - ty) * size / d + 0.5)
+end
+
 function Poe.raycast(from, to, canFly)
     local ray = core.nav.raycast({ x = from.X, y = from.Y }, { x = to.X or to.x, y = to.Y or to.y }, { layer = canFly == false and "walk" or "projectile" })
     if ray and ray.blocked and ray.hit then return true, Poe.Loc(ray.hit.x, ray.hit.y) end

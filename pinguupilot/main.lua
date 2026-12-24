@@ -44,6 +44,7 @@ local s = {
     range_circle = ui.checkbox{ id = "range_circle", label = "Draw attack range around character", panel = P_GENERAL, default = false },
     target_circle = ui.checkbox{ id = "target_circle", label = "Mark current target", panel = P_GENERAL, default = true },
 
+    use_combos = ui.checkbox{ id = "use_combos", label = "Use combos", panel = P_GENERAL, default = false },
     combat_key = ui.keybind{ id = "combat_key", label = "Combat key", panel = P_KEYS, default = 0x06 },
     combat_mode = ui.dropdown{ id = "combat_mode", label = "Combat mode", panel = P_KEYS, options = MODES, default = 0 },
     travel_key = ui.keybind{ id = "travel_key", label = "Travel key (movement skills to the cursor)", panel = P_KEYS, default = 0 },
@@ -273,8 +274,11 @@ local function manual_rotation()
     return find_rotation(config.active_rotation) or config.rotations[1]
 end
 
+local own_skills = nil
+
 local function SK()
-    return (current_rotation or manual_rotation()).skills
+    local rot = current_rotation or manual_rotation()
+    return own_skills and own_skills(rot) or rot.skills
 end
 
 local function edited_rotation()
@@ -500,6 +504,12 @@ end
 local function has_sight(from, row)
     if not s.los:get() then return true end
     local ray = core.nav.raycast(from, { x = row.x, y = row.y }, { layer = "projectile" })
+    if not ray or not ray.blocked then return true end
+    local body = row.entity and row.entity:get_object_size()
+    local size = body and (body.footprint or body.size) or 0
+    if size < 8 then return false end
+    local x, y = Poe.edge(from.x, from.y, row.x, row.y, size)
+    ray = core.nav.raycast(from, { x = x, y = y }, { layer = "projectile" })
     return not ray or not ray.blocked
 end
 
@@ -801,6 +811,51 @@ end
 local function key_of(id, want)
     local row = row_of(id, want)
     return row and (row.skill_key or row.instance_id) or 0
+end
+
+local NO_ATTACK = { "townportal", "interact", "^move", "dodge", "sprint", "^melee", "^walk", "swap", "resurrect" }
+local own = { text = nil, list = nil, at = -math.huge, use = false }
+
+local function is_attack(id)
+    local low = id:lower()
+    for _, word in ipairs(NO_ATTACK) do
+        if low:find(word) then return false end
+    end
+    return true
+end
+
+own_skills = function(rot)
+    if not Bot.story_on() or not Bot.running then return nil end
+    local now = core.get_update_time()
+    if now - own.at < 500 then return own.use and own.list or nil end
+    own.at = now
+    own.use = true
+    for _, item in ipairs(rot.skills) do
+        if item.enabled and catalog.by_id[item.id] then
+            own.use = false
+            return nil
+        end
+    end
+    local ids, basic = {}, {}
+    for id, entry in pairs(catalog.by_id) do
+        local row = pick_row(entry)
+        if row and bar.keys[row_key(row)] then
+            local list = is_attack(id) and ids or id:lower():find("^melee") and basic or nil
+            if list then list[#list + 1] = id end
+        end
+    end
+    table.sort(ids)
+    table.sort(basic)
+    for _, id in ipairs(basic) do ids[#ids + 1] = id end
+    local text = table.concat(ids, ", ")
+    if text ~= own.text then
+        own.text, own.list = text, {}
+        for i, id in ipairs(ids) do
+            own.list[i] = { uid = "own:" .. id, id = id, name = catalog.by_id[id].name, enabled = true, target = 1, count = 1, conditions = {} }
+        end
+        core.log("Co-Pilot: story: none of your rotation skills are known here, using the skill bar: " .. text)
+    end
+    return own.list
 end
 
 local cds = { now = {} }
@@ -1363,12 +1418,18 @@ local function safe(inst, method, ...)
     return table.unpack(r, 2, r.n)
 end
 
+local NO_COMBOS = {}
+
+local function active_combos()
+    return s.use_combos:get() and config.combos or NO_COMBOS
+end
+
 local function active_items()
     local out = {}
     for _, item in ipairs(SK()) do
         if item.enabled and item.id then out[#out + 1] = item end
     end
-    for _, combo in ipairs(config.combos) do
+    for _, combo in ipairs(active_combos()) do
         if combo.enabled then
             for _, step in ipairs(combo.steps or {}) do
                 if step.id then out[#out + 1] = step end
@@ -1502,14 +1563,14 @@ local function reset_run()
 end
 
 local function find_combo(uid)
-    for _, c in ipairs(config.combos) do
+    for _, c in ipairs(active_combos()) do
         if c.uid == uid then return c end
     end
     return nil
 end
 
 local function try_start_combo(tw, target)
-    for _, combo in ipairs(config.combos) do
+    for _, combo in ipairs(active_combos()) do
         local first = combo.enabled and combo.steps and combo.steps[1]
         if first and first.id then
             local inst = instance_for(first)
@@ -1652,6 +1713,7 @@ local function rotation_tick(tw)
             end
         end
         if total > 0 and out == total then
+            state.out_at = core.get_update_time()
             trace(string.format("every skill says target out of range: distance %.1f, size %.1f, search range %d", tw:getDistanceToPlayer(), tw:getObjectSize(), s.range:get()))
         end
     end
@@ -1822,12 +1884,45 @@ Bot.pilot.casting = function()
     return false
 end
 Bot.pilot.target_id = function() return state.target_id end
+Bot.pilot.out_of_reach = function() return state.out_at ~= nil and core.get_update_time() - state.out_at < 300 end
 Bot.pilot.reach = function()
     local r = state.reach or s.range:get()
     local okC, cfg = pcall(Bot.cfg)
-    local fd = okC and type(cfg) == "table" and cfg.clearing and tonumber(cfg.clearing.fight_distance) or 0
+    local fd = okC and type(cfg) == "table" and Bot.fight_distance() or 0
     if fd > 0 then r = math.min(r, fd / 0.8) end
     return r
+end
+
+local CHARACTER_KEYS = { "rotations", "combos", "active_rotation" }
+
+local function deep_copy(v)
+    if type(v) ~= "table" then return v end
+    local out = {}
+    for k, x in pairs(v) do out[k] = deep_copy(x) end
+    return out
+end
+
+local function use_character(name)
+    if type(name) ~= "string" or name == "" or config.character == name then return end
+    if config.character == nil then
+        config.character = name
+        save()
+        return
+    end
+    local all = core.storage.get("character_rotations")
+    if type(all) ~= "table" then all = {} end
+    local old = {}
+    for _, k in ipairs(CHARACTER_KEYS) do old[k] = deep_copy(config[k]) end
+    all[config.character] = old
+    core.storage.set("character_rotations", all)
+    local mine = all[name]
+    for _, k in ipairs(CHARACTER_KEYS) do config[k] = deep_copy((mine or old)[k]) end
+    config.character = name
+    instances, current_rotation, edit_rotation_uid = {}, nil, nil
+    rotation.last, rotation.done, rotation.last_item, rotation.repeat_uid = 0, 0, nil, nil
+    reset_run()
+    save()
+    core.log("Co-Pilot: rotations of " .. name .. (mine and " loaded" or " started as a copy"))
 end
 
 local Trace = require("bot.trace")
@@ -1859,6 +1954,7 @@ function on_tick(stage)
     if in_game then
         local me0 = core.object_manager.get_local_player()
         if me0 and me0:is_valid() then
+            use_character(me0:get_name())
             local te = state.target_id and core.object_manager.get_entity(state.target_id)
             if not te then
                 local okT, t = pcall(core.object_manager.get_target)
@@ -2555,7 +2651,7 @@ local function draw_combos()
     end
 end
 
-local tab = 1
+local tab = "Rotation"
 local page = 1
 local settings_hidden = false
 
@@ -2584,24 +2680,26 @@ function on_workspace()
     if cast.blocked then
         kit.callout("warning", "Direct casting is refused right now: " .. tostring(cast.blocked) .. ". Skills and steps with a fallback key are pressed instead.", { title = "Direct casting blocked" })
     end
-    local _, t = kit.tabs("tabs", { "Rotation", "Combos", "Flasks", "Orbwalker", "Settings" }, tab)
-    tab = t
-    if tab == 3 then
+    local tabs = { "Rotation", "Flasks", "Orbwalker", "Settings" }
+    if s.use_combos:get() then table.insert(tabs, 2, "Combos") end
+    local _, t = kit.tabs("tabs", tabs, table.find(tabs, tab) or 1)
+    tab = tabs[t]
+    if tab == "Flasks" then
         require("flaskpage").draw(s)
         if dirty then save() end
         return
     end
-    if tab == 4 then
+    if tab == "Orbwalker" then
         require("orbpage").draw(s, orb.held, combat_key.on)
         if dirty then save() end
         return
     end
-    if tab == 5 then
+    if tab == "Settings" then
         require("settingspage").draw(s)
         if dirty then save() end
         return
     end
-    if tab == 1 then
+    if tab == "Rotation" then
         if #Registry.Errors > 0 then
             kit.callout("error", table.concat(Registry.Errors, "\n"), { title = "Skill handlers that failed to load" })
         end

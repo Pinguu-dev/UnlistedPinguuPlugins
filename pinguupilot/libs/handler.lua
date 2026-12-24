@@ -260,7 +260,10 @@ function SkillHandler:isInRange(target, range, checkLineOfSight, isFlyable)
     if not me then return false end
     local pLoc = me:getLocation()
     if range + size < pLoc:getDistanceXY(loc) then return false end
-    if checkLineOfSight and not Poe.hasLineOfSight(pLoc, loc, isFlyable) then return false end
+    if checkLineOfSight then
+        local x, y = Poe.edge(pLoc.X, pLoc.Y, loc.X or loc.x, loc.Y or loc.y, size)
+        if not Poe.hasLineOfSight(pLoc, Poe.Loc(x, y), isFlyable) then return false end
+    end
     return true
 end
 

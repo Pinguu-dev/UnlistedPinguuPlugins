@@ -1,9 +1,24 @@
 local Move = require("bot.move")
+local Tasks = require("bot.tasks")
 
 local Pickup = {}
 
 local SCAN_MS = 400
 local MAX_SENDS = 6
+local NEAR_CELLS = 40
+local HOLD_SCORE = 1e13
+local SPOT_MS = 3000
+local SPOT_CELLS = 20
+
+local function stand_at(st, id, t, now)
+    local s = st.spots[id]
+    if not s or now - s.at > SPOT_MS then
+        local c = core.nav.find_walkable_cell(t.x, t.y, SPOT_CELLS, { reachable = true, links = true })
+        s = { at = now, x = c and c.x or t.x, y = c and c.y or t.y }
+        st.spots[id] = s
+    end
+    return { x = s.x, y = s.y }
+end
 
 function Pickup.module(spec)
     local M = {
@@ -12,10 +27,10 @@ function Pickup.module(spec)
         priorities = { { key = spec.priority, label = spec.priority_label or spec.name, default = spec.priority_default or 1.0 } },
         settings = spec.settings,
     }
-    local st = { list = {}, at = -math.huge, used = {}, memory = {} }
+    local st = { list = {}, at = -math.huge, used = {}, memory = {}, near = {}, spots = {} }
 
     function M.on_area()
-        st = { list = {}, at = -math.huge, used = {}, memory = {} }
+        st = { list = {}, at = -math.huge, used = {}, memory = {}, near = {}, spots = {} }
         if spec.on_area then spec.on_area() end
     end
 
@@ -53,10 +68,15 @@ function Pickup.module(spec)
         for id, t in pairs(st.memory) do
             if not st.used[id] then
                 local far = Move.dist(ctx.pos, t)
+                local key = M.id .. ":" .. id
+                if far < NEAR_CELLS and Tasks.waiting[key] and not st.near[id] then
+                    st.near[id] = true
+                    Tasks.waiting[key] = nil
+                end
                 out[#out + 1] = {
-                    key = M.id .. ":" .. id, kind = M.id, label = (t.label or M.name) .. (far > 80 and " (remembered)" or ""), entity_id = id,
-                    cell = { x = t.x, y = t.y }, data = t, interrupt = t.interrupt and far <= 40, collect = spec.remember ~= false,
-                    score = ctx.score(t.base or 100, ctx.priority(spec.priority), far),
+                    key = key, kind = M.id, retry_path = true, label = (t.label or M.name) .. (far > 80 and " (remembered)" or ""), entity_id = id,
+                    cell = stand_at(st, id, t, ctx.now), data = t, interrupt = t.hold or t.interrupt and far <= 40, collect = spec.remember ~= false,
+                    score = t.hold and HOLD_SCORE or ctx.score(t.base or 100, ctx.priority(spec.priority), far),
                 }
             end
         end
@@ -68,11 +88,12 @@ function Pickup.module(spec)
             if spec.remember ~= false and task.data and Move.dist(ctx.pos, task.data) > 20 then
                 local res, why = Move.to(ctx, task.data, task.key .. ":back", { near = 12 })
                 if res == "fail" then
-                    st.used[task.entity_id] = true
+                    if not Tasks.path_blocked(why) then st.used[task.entity_id] = true end
                     return "fail", why
                 end
                 return "running", "walking back to " .. tostring(task.data.label or M.name)
             end
+            if spec.unfinished and spec.unfinished(task, ctx) then return "running", "waiting for it to show up again" end
             st.used[task.entity_id] = true
             return "done", "gone"
         end

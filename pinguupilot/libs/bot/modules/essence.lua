@@ -1,25 +1,18 @@
 local Pickup = require("bot.pickup")
 local Items = require("bot.items")
+local Crystals = require("bot.crystals")
+local Tasks = require("bot.tasks")
 
 local VAAL = "Vaal Orb"
 local CORRUPT_RANGE = 40
 local MAX_ORB_SENDS = 3
+local CLOSE_AFTER = 8
+local FIRST_TRIES = 6
+local RETRY_PAUSE_MS = 1500
+local GIVE_UP_MS = 180000
 
 local function find(e)
-    local okI, id = pcall(e.get_id, e)
-    if not okI then return nil end
-    for _, m in ipairs(core.league.essence.get_monoliths() or {}) do
-        if m.entity then
-            local ok, mid = pcall(m.entity.get_id, m.entity)
-            if ok and mid == id then return m end
-        end
-    end
-    return nil
-end
-
-local function targetable(e)
-    local ok, v = pcall(e.is_targetable, e)
-    return ok and v ~= false
+    return Crystals.get(e:get_id())
 end
 
 local function corrupt_step(e, m, task, ctx)
@@ -63,38 +56,52 @@ return Pickup.module({
     text = "Opens essences. Can corrupt them with a Vaal Orb first.",
     priority = "essence", priority_label = "Essence", priority_default = 1.0,
     defaults = { enabled = true, corrupt = false, keep = 5 },
+    on_area = Crystals.reset,
     scan = function(ctx, mc)
         local out = {}
-        for _, m in ipairs(core.league.essence.get_monoliths() or {}) do
-            if m.entity and not m.released and targetable(m.entity) then
-                local names = {}
-                for _, es in ipairs(m.essences or {}) do names[#names + 1] = tostring(es.name) end
-                local row = Pickup.entity_row(m.entity, "Essence: " .. table.concat(names, ", "), 100)
-                if row then out[#out + 1] = row end
+        for id, c in pairs(Crystals.update(ctx.now, ctx.pos)) do
+            if not c.opened and #c.names > 0 then
+                out[#out + 1] = { id = id, x = c.x, y = c.y, label = "Essence: " .. table.concat(c.names, ", "), base = 100, hold = c.clicked_at ~= nil }
             end
         end
         return out
     end,
-    finished = function(e)
-        local m = find(e)
-        if m and m.released == true then return true end
-        local me = core.object_manager.get_local_player()
-        local a, b = me and me:get_position(), e:get_position()
-        if not a or not b or (a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 > 60 * 60 then return false end
-        return not targetable(e)
+    finished = function(e, task, ctx)
+        Crystals.update(ctx.now, ctx.pos)
+        local c = find(e)
+        return c ~= nil and c.opened == true
+    end,
+    unfinished = function(task, ctx)
+        Crystals.update(ctx.now, ctx.pos)
+        local c = Crystals.get(task.entity_id)
+        return c ~= nil and not c.opened
     end,
     run = function(e, task, ctx)
         local mc = ctx.mcfg("essence")
         local m = find(e)
+        local clicks = m and m.clicks or 0
+        if m and m.clicked_at and ctx.now - m.clicked_at > GIVE_UP_MS then
+            task.once = true
+            return "fail", "the essence does not open after " .. clicks .. " clicks"
+        end
+        if task.state.pause and ctx.now < task.state.pause then return "running", "opening essence (" .. clicks .. " clicks)" end
         task.state.orb_sends = task.state.orb_sends or 0
         if mc.corrupt and m and not m.corrupted and not task.state.orb_done and task.state.orb_sends < MAX_ORB_SENDS then
             local st, note = corrupt_step(e, m, task, ctx)
             if st then return st, note end
         end
-        local res, why = ctx.act.interact(ctx, e, task.key, { force = true, retry_ms = 400 })
-        if res == "fail" then return "fail", why end
-        if res == "sent" then task.state.clicks = (task.state.clicks or 0) + 1 end
-        return "running", "opening essence (" .. tostring(task.state.clicks or 0) .. " clicks)"
+        local res, why = ctx.act.interact(ctx, e, task.key, { force = true, retry_ms = 400, close_after = CLOSE_AFTER })
+        if res == "fail" then
+            if clicks == 0 or Tasks.path_blocked(why) then
+                task.max_fails = FIRST_TRIES
+                return "fail", why
+            end
+            task.state.pause = ctx.now + RETRY_PAUSE_MS
+        elseif res == "sent" then
+            Crystals.clicked(task.entity_id, ctx.now)
+            clicks += 1
+        end
+        return "running", "opening essence (" .. clicks .. " clicks)"
     end,
     settings = function(mc, W)
         W.toggle(mc, "corrupt", "Corrupt essences", "Uses a Vaal Orb on the essence before opening it, whenever one is in the inventory")

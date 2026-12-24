@@ -8,7 +8,6 @@ local MARGIN = 26
 local TRAIL_RANGE = 8
 local MIN_SPAN = 4
 
-local panel = nil
 local layout = {}
 local reward = {}
 
@@ -24,22 +23,6 @@ local function fit(p, text, width, opts)
     if p:measure(text, opts) <= width then return text end
     while #text > 1 and p:measure(text .. "...", opts) > width do text = text:sub(1, -2) end
     return text .. "..."
-end
-
-local function wrap(p, text, width, lines, opts)
-    local out, line = {}, ""
-    for word in text:gmatch("%S+") do
-        local longer = line == "" and word or line .. " " .. word
-        if line == "" or #out == lines - 1 or p:measure(longer, opts) <= width then
-            line = longer
-        else
-            out[#out + 1] = line
-            line = word
-        end
-    end
-    out[#out + 1] = line
-    for i, l in ipairs(out) do out[i] = fit(p, l, width, opts) end
-    return out
 end
 
 function V.headline(phase, in_map, inside, chest)
@@ -73,14 +56,6 @@ local function draw_steps(p, theme, phase)
         if i == phase then p:circle(x, 10, 3.5, { color = color }) end
         if i == 3 and total > 0 and phase >= 3 then name = name .. " " .. done .. "/" .. total end
         p:text(x, 22, name, { size = 11, font = i == phase and "semibold" or "regular", color = i == phase and theme.text or theme.muted, align = "center" })
-    end
-end
-
-local function draw_now(p, theme, headline, status)
-    local w = p:size()
-    p:text(0, 0, fit(p, headline, w, { size = 13, font = "semibold" }), { size = 13, font = "semibold", color = theme.text })
-    for i, line in ipairs(wrap(p, status, w, 2, { size = 11 })) do
-        p:text(0, 4 + i * 14, line, { size = 11, color = theme.text2 })
     end
 end
 
@@ -200,15 +175,16 @@ function V.next_text(phase)
     return "-"
 end
 
-function V.render(theme, bot, mc)
+function V.draw(panel, theme, bot, mc)
     local ph = bot.by_id.playerhideout
     local chest, inside = ph.chest_state(), ph.inside()
     local phase = H.phase(chest, inside)
     local headline = V.headline(phase, bot.phase == "map", inside, chest)
-    local status = tostring(bot.status)
-    panel = panel or core.hud.panel({ id = "copilot_hideout", title = "Player Hideouts", x = -24, y = 200, width = 260 })
+    panel:canvas(18, function(p)
+        local w = p:size()
+        p:text(0, 1, fit(p, headline, w, { size = 12, font = "semibold" }), { size = 12, font = "semibold", color = theme.text })
+    end)
     panel:canvas(38, function(p) draw_steps(p, theme, phase) end)
-    panel:canvas(48, function(p) draw_now(p, theme, headline, status) end)
     panel:value("Reward", reward_text())
     panel:value("Next", V.next_text(phase))
     panel:canvas(MAP_HEIGHT, function(p) draw_map(p, theme, phase, mc.hideout_flip == true) end)

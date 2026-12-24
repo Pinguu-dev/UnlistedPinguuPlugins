@@ -1,0 +1,1351 @@
+local Move = require("bot.move")
+local Tasks = require("bot.tasks")
+local Accept = require("bot.accept")
+local ACTS = { require("bot.story.act1"), require("bot.story.act2") }
+
+local M = {
+    id = "story",
+    name = "Story",
+    icon = "book-open",
+    scope = "map",
+    text = "Plays the campaign: quests, bosses, rewards and the way between the areas.",
+    defaults = {
+        enabled = true, charm = "ruby", deaths = 10, empty_bag = true, fight_distance = 0,
+        varric = true, campsite = true, beira = true, devourer = true, areagne = true, brambleghast = true, ervig = true, ritual = true,
+        dryadic = true, crowbell = true, lute = true, tools = true, gallows = true, candlemass = true,
+        ring = "ruby", warcache = true, bellchest = true, balbala = true, kabala = true, offering = true, bones = true, hollow = true,
+        letter = true, twins = true, vases = true, sisters = true,
+    },
+    priorities = { { key = "story", label = "Story", default = 1.0 } },
+}
+
+local WAYPOINT = "Metadata/MiscellaneousObjects/Waypoint"
+local GEMS = { "Metadata/Items/Gems/SkillGemUncut", "Metadata/Items/Gems/SupportGemUncut", "Metadata/Items/Gems/ReservationGemUncut" }
+local WEAPONS = {}
+for _, class in ipairs({
+    "Flail", "Two Hand Mace", "Two Hand Axe", "Two Hand Sword", "Staff", "Bow", "One Hand Sword", "One Hand Mace", "One Hand Axe",
+    "Wand", "Dagger", "Claw", "Sceptre", "Warstaff", "Spear", "Crossbow",
+}) do WEAPONS[class] = true end
+
+local QUEST_MS = 500
+local STEP_MS = 400
+local SEEN_MS = 300
+local NEAR_WAYPOINT = 120
+local PORTAL_TRIES_MS = 20000
+local PORTAL_PAUSE_MS = 120000
+local TUTORIALS_DONE = 18
+local BASE, TILE_BASE, WAY_BASE, GUARD_BASE, NOW = 300, 300, 250, 30, 1e6
+local DIALOG_IDLE_MS = 1500
+local USE_MS = 800
+local TOWN_FREE_CELLS = 12
+local RESET_EXPLORE_MS = 20000
+local HOLD_MS = 3000
+local TILE_FAILS = 2
+local TILE_PAUSE_MS = 60000
+local SIDE_CELLS = 8
+local SIDE_RANGE = 60
+local MAP_CLOSE_MS = 2500
+local REWARD_TRIES = 6
+local STAIRS_NEAR = 10
+local STAIRS_MS = 20000
+local STAIRS_BASE = 900
+local REWARD_PAUSE_MS = 4000
+local ACT_MS = 1000
+local PENDING_MS = 1000
+local PENDING_LOST_MS = 30000
+local CARAVAN_MS = 500
+local TABLE_SENDS = 3
+local MAP_OPEN_MS = 4000
+local STALL_MS = 20000
+local PIN_WAIT_MS = 1500
+local MAP_READY_MS = 2500
+local DETOUR_MS = 20000
+local PINS_SQL = "select s.unk_48 as marker, s.unk_98 as place, (select max(_row) from gd_MapPins where Act = 2) as last from gd_CaravanStops s join gd_WorldAreas w on w._row = s.Area where w.Id = ?"
+local UNDERWAY_MS = 60000
+local AROUND_CELLS = 150
+local AROUND_MS = 30000
+local EXIT_SEEN_CELLS = 12
+local EXIT_EMPTY_MS = 1500
+local CLOSED_MS = 60000
+local MAX_CLICKS = 12
+local CLICK_REST_MS = 60000
+local TOPIC_TRIES = 2
+
+local quests, flags = {}, {}
+local kept = { quests = {}, flags = {} }
+local act_now = { at = -math.huge, index = 1 }
+local pending = { at = -math.huge, rows = {}, lost = {} }
+local caravan_seen = { at = -math.huge }
+local closed = {}
+local step_cache = { at = -math.huge, index = nil }
+local unknown = {}
+
+local function fresh()
+    return { clicks = {}, said = {}, table_sends = 0, stairs = {}, reward_again = -math.huge, visited = {}, paused = {}, exits = {}, altars = {}, explore = false, dialog_since = nil, no_portal_until = -math.huge, portal_since = nil, note = nil, reset_at = -math.huge, rewards = 0 }
+end
+
+local st = fresh()
+local seen_cache = { at = -math.huge, by = {} }
+local travel = { panel_until = -math.huge, sent_at = -math.huge }
+local bot = nil
+
+local function log_unknown(what)
+    if unknown[what] then return end
+    unknown[what] = true
+    core.log_warning("Bot: story: " .. what)
+end
+
+local S = {}
+
+function S.quest(name)
+    local now = core.get_update_time()
+    local q = quests[name]
+    if q and now - q.at < QUEST_MS then return q.order end
+    local r, why = core.quests.get_state(name)
+    if r == nil and why ~= nil then
+        if not tostring(why):find("loading", 1, true) then log_unknown("quest " .. name .. " not readable: " .. tostring(why)) end
+        return kept.quests[name]
+    end
+    quests[name] = { at = now, order = r and r.order or nil }
+    kept.quests[name] = quests[name].order
+    return quests[name].order
+end
+
+function S.flag(name)
+    local now = core.get_update_time()
+    local f = flags[name]
+    if f and (f.set or now - f.at < QUEST_MS) then return f.set end
+    local v, why = core.quests.is_flag_set(name)
+    if v == nil then
+        if not tostring(why):find("loading", 1, true) then log_unknown("flag " .. name .. " not readable: " .. tostring(why)) end
+        return kept.flags[name] == true
+    end
+    flags[name] = { at = now, set = v == true }
+    kept.flags[name] = v == true
+    return v == true
+end
+
+function S.pending(offer)
+    local now = core.get_update_time()
+    if now - pending.at >= PENDING_MS then
+        pending.at = now
+        pending.rows = core.quests.get_pending_rewards() or pending.rows
+    end
+    if pending.lost[offer] then return nil end
+    for _, r in ipairs(pending.rows) do
+        if r.offer == offer then return r end
+    end
+    return nil
+end
+
+local function act()
+    local now = core.get_update_time()
+    if now - act_now.at >= ACT_MS then
+        act_now.at = now
+        for i = #ACTS, 2, -1 do
+            local seen = core.quests.is_flag_set("Visited-" .. ACTS[i].start)
+            if seen == nil then break end
+            if seen or i == 2 then
+                act_now.index = seen and i or 1
+                break
+            end
+        end
+    end
+    return ACTS[act_now.index]
+end
+
+local function does_of(step)
+    if type(step.does) == "function" then return step.does(S) end
+    return step.does or {}
+end
+
+function M.act()
+    return act()
+end
+
+local function closed_way(area)
+    if next(closed) == nil or area == act().town then return false end
+    local way = M.path(act().town, area)
+    local at = way and closed[way[2]]
+    return at ~= nil and core.get_update_time() - at < CLOSED_MS
+end
+
+function M.open(step)
+    if step.option and S.cfg[step.option] == false then return false, "off" end
+    if step.unless and step.unless(S) then return false, "done" end
+    if step.flag and S.flag(step.flag) then return false, "done" end
+    if step.quest then
+        local order = S.quest(step.quest)
+        if order == nil then
+            if step.started then return false, "later" end
+        elseif order < step.min then
+            return false, "done"
+        end
+    end
+    if step.when and not step.when(S) then return false, "done" end
+    if step.later and step.later(S) then return false, "later" end
+    if closed_way(step.area) then return false, "later" end
+    return true
+end
+
+function M.current(now)
+    if not S.cfg then return nil end
+    if now - step_cache.at >= STEP_MS or step_cache.act ~= act() then
+        step_cache.at, step_cache.index, step_cache.act = now, nil, act()
+        for i, step in ipairs(act().steps) do
+            if M.open(step) then
+                step_cache.index = i
+                break
+            end
+        end
+    end
+    local i = step_cache.index
+    return i and act().steps[i] or nil, i
+end
+
+function M.refresh(cfg)
+    S.cfg = cfg
+end
+
+function M.progress(now)
+    local step, index = M.current(now)
+    local steps = act().steps
+    if not step then return #steps, #steps end
+    local done, total = 0, 0
+    for i, s in ipairs(steps) do
+        if not (s.option and S.cfg[s.option] == false) then
+            total += 1
+            if i < index then done += 1 end
+        end
+    end
+    return done, total, step
+end
+
+function M.on_area()
+    st = fresh()
+    step_cache.at = -math.huge
+    quests, flags = {}, {}
+    seen_cache = { at = -math.huge, by = {} }
+end
+
+function M.selecting()
+    return core.get_update_time() < travel.panel_until
+end
+
+function M.explores()
+    return st.explore == true
+end
+
+function M.allows_ritual()
+    local step = M.current(core.get_update_time())
+    return step ~= nil and step.ritual == true
+end
+
+local function area_name(id)
+    local ok, row = pcall(core.data.get, "WorldAreas:" .. id)
+    return ok and type(row) == "table" and row.Name or id
+end
+
+local function plain(path)
+    return (tostring(path or ""):gsub("@.*$", ""))
+end
+
+local function listed(key, filter)
+    local now = core.get_update_time()
+    if now - seen_cache.at >= SEEN_MS then seen_cache = { at = now, by = {} } end
+    if not seen_cache.by[key] then seen_cache.by[key] = core.object_manager.get_entities(filter) or {} end
+    return seen_cache.by[key]
+end
+
+local function objects(path)
+    local out, wanted = {}, path:lower()
+    for _, e in ipairs(listed("path:" .. path, { path_contains = path })) do
+        if plain(e:get_path()):lower() == wanted then out[#out + 1] = e end
+    end
+    return out
+end
+
+local function by_model(ao)
+    return listed("ao:" .. ao, { ao_path = ao })
+end
+
+local function spot(p, range)
+    return core.nav.find_walkable_cell(math.floor(p.x), math.floor(p.y), range or 20, { reachable = true, links = true })
+end
+
+local function add(ctx, out, t)
+    t.key = "story:" .. t.key
+    t.repeatable = true
+    t.retry_path = true
+    t.collect = true
+    t.score = t.score or ctx.score(t.base or BASE, ctx.priority("story"), 0)
+    out[#out + 1] = t
+    return true
+end
+
+local function add_goto(ctx, out, key, label, p, base, near)
+    return add(ctx, out, { key = key, kind = "goto", label = label, cell = { x = p.x, y = p.y }, base = base, data = { near = near or 6 } })
+end
+
+local function add_use(ctx, out, e, label)
+    local p = ctx.act.position(e)
+    if not p then return false end
+    local cell, side = spot(p), nil
+    if not cell or Move.dist(cell, p) > SIDE_CELLS then
+        side = spot(p, SIDE_RANGE)
+        if not side and Move.dist(ctx.pos, p) > SIDE_RANGE then return false end
+        cell = side or p
+    end
+    local npc = e:get_kind() == "npc"
+    return add(ctx, out, {
+        key = (npc and "talk:" or "click:") .. e:get_id(), kind = npc and "talk" or "click", label = label, entity_id = e:get_id(),
+        cell = { x = cell.x, y = cell.y }, data = { side = side and { x = side.x, y = side.y } or nil },
+    })
+end
+
+local function free_item(row, wanted)
+    if type(wanted) == "string" then return row.id == wanted end
+    for _, prefix in ipairs(wanted) do
+        if tostring(row.id):sub(1, #prefix) == prefix then return true end
+    end
+    return false
+end
+
+local DO = {}
+
+local function loot(ctx, out, wanted, step)
+    local found = false
+    for _, e in ipairs(listed("items", { kind = "item" })) do
+        local row = e:get_item()
+        local p = row and free_item(row, wanted) and ctx.act.position(e)
+        if p then found = add(ctx, out, { key = "item:" .. e:get_id(), kind = "item", label = "Take " .. tostring(row.name), entity_id = e:get_id(), cell = spot(p) or p, base = BASE * 2 }) end
+    end
+    return found
+end
+
+function DO.gems(ctx, out) return loot(ctx, out, GEMS) end
+function DO.loot(ctx, out, d) return loot(ctx, out, d[2]) end
+
+local function state_of(e)
+    local sm = e:get_state_machine()
+    return type(sm) == "table" and sm or {}
+end
+
+function DO.fight(ctx, out, d, step)
+    local found = false
+    for _, e in ipairs(by_model(d[2])) do
+        if e:get_kind() == "monster" and e:is_alive() ~= false and e:is_hostile() ~= false and not (d.gone and state_of(e)[d.gone] == 1) then
+            local p = ctx.act.position(e)
+            local cell = p and spot(p, 80)
+            if cell then
+                found = add(ctx, out, { key = "fight:" .. e:get_id(), kind = "fight", label = "Fight " .. tostring(e:get_name() or step.name), entity_id = e:get_id(), cell = { x = cell.x, y = cell.y }, boss = true })
+            end
+        end
+    end
+    return found
+end
+
+local function clicked_enough(ctx, e)
+    local c = st.clicks[e:get_id()]
+    if not c or c.n < MAX_CLICKS then return false end
+    if ctx.now - c.at < CLICK_REST_MS then return true end
+    st.clicks[e:get_id()] = nil
+    return false
+end
+
+function DO.click(ctx, out, d, step)
+    local found = false
+    for _, e in ipairs(objects(d[2])) do
+        if clicked_enough(ctx, e) then
+            ctx.log_once("story click " .. d[2], "Bot: story: " .. d[2] .. " does not react, trying something else")
+        elseif e:is_targetable() == true then
+            found = add_use(ctx, out, e, step.name) or found
+        elseif d[1] ~= "wake" and d[3] and not d.skip then
+            local p = ctx.act.position(e)
+            local cell = p and spot(p, 30)
+            if cell then found = add_goto(ctx, out, "wait:" .. e:get_id(), step.name, cell, BASE) end
+        end
+    end
+    return found
+end
+
+DO.talk = DO.click
+
+function DO.pending(ctx, out, d, step)
+    local seen = false
+    for _, r in ipairs(pending.rows) do
+        if r.offer == d[2] and not pending.lost[d[2]] and DO.click(ctx, out, { "click", r.npc, true }, step) then return true end
+        seen = seen or r.offer == d[2]
+    end
+    if not seen then return false end
+    st.pending_since = st.pending_since or ctx.now
+    if ctx.now - st.pending_since > PENDING_LOST_MS then
+        pending.lost[d[2]] = true
+        core.log("Bot: story: nobody here gives the reward " .. d[2] .. ", going on")
+    end
+    return false
+end
+
+local function goto_entity(ctx, out, e, key, label, near)
+    local p = ctx.act.position(e)
+    local cell = p and spot(p, 60)
+    return cell ~= nil and add_goto(ctx, out, key .. ":" .. e:get_id(), label, cell, BASE, near)
+end
+
+local function animation_of(e)
+    local a = e:get_animation()
+    return type(a) == "table" and a.name or nil
+end
+
+function DO.stay(ctx, out, d, step)
+    for _, e in ipairs(by_model(d[2])) do
+        local p = ctx.act.position(e)
+        if p and Move.dist(ctx.pos, p) > d[3] then return goto_entity(ctx, out, e, "stay", "Staying with " .. tostring(e:get_name() or "them"), d[3] * 0.4) end
+    end
+    return false
+end
+
+function DO.gate(ctx, out, d, step)
+    for _, gate in ipairs(by_model(d[2])) do
+        local b, p = gate:get_blockage(), ctx.act.position(gate)
+        if p and b and b.enabled then
+            local best, bd = nil, math.huge
+            for _, e in ipairs(by_model(d[3])) do
+                local q = ctx.act.position(e)
+                local dist = q and Move.dist(q, p) or math.huge
+                if dist < bd then best, bd = e, dist end
+            end
+            if best and goto_entity(ctx, out, best, "gate", "Holding the gate", 12) then return true end
+        end
+    end
+    return false
+end
+
+function DO.playing(ctx, out, d, step)
+    for _, e in ipairs(by_model(d[2])) do
+        if animation_of(e) == d[3] then return goto_entity(ctx, out, e, "watch", step.name, 30) end
+    end
+    return false
+end
+
+function DO.shelter(ctx, out, d, step)
+    if #by_model(d[2]) == 0 then return false end
+    for _, e in ipairs(by_model(d[3])) do
+        if goto_entity(ctx, out, e, "shelter", "Hiding from the sandstorm", 3) then
+            out[#out].interrupt = true
+            return true
+        end
+    end
+    return false
+end
+
+function DO.release(ctx, out, d, step)
+    for _, e in ipairs(by_model(d[2])) do
+        if animation_of(e) == d[3] then
+            for _, helper in ipairs(by_model(d[4])) do
+                if helper:is_targetable() == true then return add_use(ctx, out, helper, step.name) end
+            end
+        end
+    end
+    return false
+end
+
+local function caravan_state(now)
+    if now - caravan_seen.at >= CARAVAN_MS then
+        local s, why = core.caravan.get_state()
+        caravan_seen = { at = now, state = s, why = why }
+    end
+    return caravan_seen.state, caravan_seen.why
+end
+
+local function at_stop(now, to)
+    local s = caravan_state(now)
+    return s ~= nil and s.current_stop ~= nil and s.current_stop.area_id == to
+end
+
+local function wait_for_caravan(ctx, out)
+    if core.game_ui.is_open("world_map") == true and ctx.now - travel.sent_at > MAP_OPEN_MS then ctx.act.close_panels(ctx.now) end
+    return add(ctx, out, { key = "caravan wait", kind = "goto", label = "Waiting for the caravan", cell = { x = ctx.pos.x, y = ctx.pos.y }, base = WAY_BASE, data = { near = 200 } })
+end
+
+local function underway(ctx, to, how)
+    travel.sent_at, travel.sent_to, st.pins, st.table_sends = ctx.now, to, nil, 0
+    core.log("Bot: story: the caravan goes to " .. to .. " (" .. how .. ")")
+    return "done", "the caravan is on its way"
+end
+
+local function send_caravan(ctx, out, to, again)
+    local s, why = caravan_state(ctx.now)
+    if not s then
+        ctx.log_once("story caravan", "Bot: story: caravan not readable: " .. tostring(why))
+        return false
+    end
+    if not again and (at_stop(ctx.now, to) or travel.sent_to == to and ctx.now - travel.sent_at < UNDERWAY_MS) then return wait_for_caravan(ctx, out) end
+    if travel.sent_to ~= to and ctx.now - travel.sent_at < DETOUR_MS then return wait_for_caravan(ctx, out) end
+    for _, row in ipairs(s.stops or {}) do
+        if row.area_id == to and row.can_travel == false and not again then
+            if st.pins and st.pins.clicked == to then
+                underway(ctx, to, "clicked, map closed")
+                return wait_for_caravan(ctx, out)
+            end
+            ctx.log_once("story stop " .. to, "Bot: story: the caravan cannot go to " .. area_name(to) .. " yet")
+            closed[to] = ctx.now
+            return false
+        end
+    end
+    for _, e in ipairs(objects(act().map_table)) do
+        local p = ctx.act.position(e)
+        local cell = p and (spot(p) or p)
+        if cell then
+            return add(ctx, out, { key = "caravan:" .. to, kind = "caravan", label = "Send the caravan to " .. area_name(to), entity_id = e:get_id(), cell = { x = cell.x, y = cell.y }, data = { to = to } })
+        end
+    end
+    return false
+end
+
+function DO.caravan(ctx, out, d, step)
+    return send_caravan(ctx, out, d[2])
+end
+
+function DO.wake(ctx, out, d, step)
+    local immune = false
+    for _, e in ipairs(by_model(d[3])) do
+        if e:is_alive() ~= false and e:cannot_be_damaged() == true then immune = true end
+    end
+    return immune and DO.click(ctx, out, d, { name = "Wake the boss" })
+end
+
+local function next_stairs(ctx)
+    if not st.stair_rows then
+        local rows = ctx.area:get_exits()
+        if type(rows) ~= "table" then return nil end
+        st.stair_rows = rows
+        local known = {}
+        for _, r in ipairs(rows) do
+            if not r.area then known[#known + 1] = r.x .. "," .. r.y .. (spot(r) and " reachable" or "") .. (r.arena and " arena" or "") .. (r.disabled and " closed" or "") end
+        end
+        core.log("Bot: story: stairs here: " .. table.concat(known, " | "))
+    end
+    local best, bd, key = nil, math.huge, nil
+    for _, r in ipairs(st.stair_rows) do
+        local id = "stairs " .. r.x .. "," .. r.y
+        if not r.area and r.disabled ~= true and not st.visited[id] and not bot.by_id.transitions.taken(r) then
+            local cell = spot(r)
+            local dist = cell and Move.dist(ctx.pos, cell) or math.huge
+            if dist < bd then best, bd, key = cell, dist, id end
+        end
+    end
+    return best, key
+end
+
+function DO.stairs(ctx, out, d, step)
+    local best, bd = nil, math.huge
+    for _, e in ipairs(listed("transitions", { kind = "transition" })) do
+        local id, p = e:get_id(), ctx.act.position(e)
+        if p and e:is_targetable() == true and bot.by_id.transitions.unused(e, ctx.area:get_id()) and spot(p) then
+            local dist = Move.dist(ctx.pos, p)
+            if dist < STAIRS_NEAR then st.stairs[id] = st.stairs[id] or ctx.now end
+            if dist < bd and (not st.stairs[id] or ctx.now - st.stairs[id] < STAIRS_MS) then best, bd = e, dist end
+        end
+    end
+    if best then
+        if not add_use(ctx, out, best, "Take the stairs") then return false end
+        out[#out].score = ctx.score(STAIRS_BASE, ctx.priority("story"), 0)
+        return true
+    end
+    local cell, key = next_stairs(ctx)
+    if not cell then return false end
+    add_goto(ctx, out, key, "Go to the stairs", cell, STAIRS_BASE, 4)
+    out[#out].data.tile = key
+    return true
+end
+
+function DO.follow(ctx, out, d, step)
+    for _, e in ipairs(by_model(d[2])) do
+        local p = ctx.act.position(e)
+        local cell = p and spot(p, 30)
+        if cell then return add_goto(ctx, out, "follow:" .. e:get_id(), step.name, cell, BASE, 12) end
+    end
+    return false
+end
+
+function DO.near(ctx, out, d, step)
+    for _, e in ipairs(objects(d[2])) do
+        local p = ctx.act.position(e)
+        local cell = p and spot(p, 40)
+        if cell then return add_goto(ctx, out, "near:" .. e:get_id(), step.name, cell, GUARD_BASE, 10) end
+    end
+    return false
+end
+
+function DO.guard(ctx, out, d, step)
+    for _, e in ipairs(objects(d[2])) do
+        local t = e:get_transitionable()
+        if e:is_targetable() ~= true and t and t.state == 1 then
+            local p = ctx.act.position(e)
+            local cell = p and spot(p, 30)
+            if cell then return add_goto(ctx, out, "guard:" .. e:get_id(), "Hold the obelisk", cell, GUARD_BASE, 12) end
+        end
+    end
+    return false
+end
+
+function DO.blocked(ctx, out, d, step)
+    for _, e in ipairs(objects(d[2])) do
+        local b = e:get_blockage()
+        local p = b and b.enabled and ctx.act.position(e)
+        local cell = p and spot(p, 30)
+        if cell and Move.dist(ctx.pos, cell) > 8 then return add_goto(ctx, out, "gate:" .. e:get_id(), step.name, cell, BASE) end
+    end
+    return false
+end
+
+function DO.icon(ctx, out, d, step)
+    for _, i in ipairs(core.map.get_icons({ icons = { d[2] } }) or {}) do
+        local cell = spot(i, 30)
+        if cell and Move.dist(ctx.pos, cell) > 8 then return add_goto(ctx, out, "icon:" .. i.x .. "," .. i.y, step.name, cell, BASE) end
+    end
+    return false
+end
+
+local function tile_goal(ctx, step)
+    local g = st.goal
+    if not g then return nil end
+    if g.step ~= step or st.visited[g.id] then
+        st.goal = nil
+        return nil
+    end
+    local key = "story:tile:" .. g.id
+    local fails = (Tasks.path_fails[key] or 0) + (Tasks.failed[key] or 0)
+    if fails >= TILE_FAILS or Tasks.blacklist[key] then
+        core.log("Bot: story: no way to the hint at " .. g.cell.x .. "," .. g.cell.y .. ", trying another one")
+        st.paused[g.id] = ctx.now + TILE_PAUSE_MS
+        Tasks.path_fails[key], Tasks.failed[key], Tasks.waiting[key], Tasks.blacklist[key] = nil, nil, nil, nil
+        st.goal = nil
+        return nil
+    end
+    Tasks.waiting[key] = nil
+    return g
+end
+
+local function nearest_tile(ctx, rows, path, skip)
+    local best, bd = nil, math.huge
+    for i, t in ipairs(rows) do
+        if t.path == path and t.cell and not skip[i] and not st.visited[i] and ctx.now >= (st.paused[i] or 0) then
+            local dist = Move.dist(ctx.pos, t.cell)
+            if dist < bd and spot(t.cell, 6) then best, bd = i, dist end
+        end
+    end
+    return best
+end
+
+local NONE = {}
+
+local function look_around(ctx, cell)
+    if Move.dist(ctx.pos, cell) > AROUND_CELLS or not ctx.act.every("story_around", AROUND_MS, ctx.now) then return end
+    local rows = {}
+    for _, e in ipairs(core.object_manager.get_entities({ max_distance = AROUND_CELLS, path_contains = "/Objects/" }) or {}) do
+        local p = ctx.act.position(e)
+        if p and #rows < 25 then
+            rows[#rows + 1] = string.format("%s %d,%d%s%s", plain(e:get_path()):match("([^/]+)$") or "?", p.x, p.y, e:is_targetable() == true and " usable" or "", spot(p) and " reachable" or "")
+        end
+    end
+    core.log("Bot: story: around " .. math.floor(ctx.pos.x) .. "," .. math.floor(ctx.pos.y) .. ": " .. table.concat(rows, " | "))
+end
+
+function DO.tile(ctx, out, d, step)
+    local g = tile_goal(ctx, step)
+    if not g then
+        local rows, done = bot.by_id.clear.tiles(ctx)
+        if not rows then return false end
+        local best = nearest_tile(ctx, rows, d[2], done)
+        if not best and d[2]:find("Arena", 1, true) then best = nearest_tile(ctx, rows, d[2], NONE) end
+        if not best then return false end
+        g = { step = step, id = best, cell = { x = rows[best].cell.x, y = rows[best].cell.y } }
+        st.goal = g
+    end
+    add_goto(ctx, out, "tile:" .. g.id, step.name, g.cell, TILE_BASE)
+    out[#out].data.tile = g.id
+    look_around(ctx, g.cell)
+    return true
+end
+
+function DO.ritual(ctx)
+    local s = core.league.ritual.get_state()
+    return type(s) == "table" and s.in_ritual == true
+end
+
+function DO.altars(ctx, out, d, step)
+    local open, n = nil, 0
+    for _, e in ipairs(objects(d[2])) do
+        local id = e:get_id()
+        if state_of(e).current_state == 3 then st.altars[id] = true elseif not open then open = e end
+    end
+    for _ in pairs(st.altars) do n += 1 end
+    if open then
+        if open:is_targetable() == true then return add_use(ctx, out, open, "Ritual altar " .. (n + 1) .. " of " .. d[3]) end
+        local p = ctx.act.position(open)
+        local cell = p and spot(p, 30)
+        if cell then return add_goto(ctx, out, "altar:" .. open:get_id(), "Ritual altar " .. (n + 1) .. " of " .. d[3], cell, GUARD_BASE, 15) end
+    end
+    if n >= d[3] then return false end
+    return DO.tile(ctx, out, { "tile", d[4] }, step)
+end
+
+function DO.boss_altar(ctx, out, d, step)
+    for _, e in ipairs(objects(d[2])) do
+        if e:is_targetable() == true and (state_of(e).boss_killed or 0) == 0 then return add_use(ctx, out, e, "Call the King in the Mists") end
+        local p = ctx.act.position(e)
+        local cell = p and spot(p, 30)
+        if cell then return add_goto(ctx, out, "near:" .. e:get_id(), step.name, cell, GUARD_BASE, 15) end
+    end
+    return false
+end
+
+local function run_list(ctx, out, step, list)
+    local any = false
+    for _, d in ipairs(list or {}) do
+        local f = DO[d[1]]
+        if f and f(ctx, out, d, step) then
+            any = true
+            if not step.all then return true end
+        end
+    end
+    return any
+end
+
+function M.path(from, to, links)
+    links = links or act().links
+    if from == to then return { from } end
+    local came, queue, head = { [from] = from }, { from }, 1
+    while head <= #queue do
+        local a = queue[head]
+        head += 1
+        for _, b in ipairs(links[a] or {}) do
+            if not came[b] then
+                came[b] = a
+                if b == to then
+                    local path = { b }
+                    while path[1] ~= from do table.insert(path, 1, came[path[1]]) end
+                    return path
+                end
+                queue[#queue + 1] = b
+            end
+        end
+    end
+    return nil
+end
+
+function M.route(here, to, unlocked)
+    local walk = M.path(here, to)
+    local best, bn = nil, walk and #walk - 1 or math.huge
+    for _, id in ipairs(unlocked) do
+        local p = id ~= here and M.path(id, to)
+        if p and #p - 1 < bn then best, bn = id, #p - 1 end
+    end
+    return best, walk
+end
+
+local function unlocked_areas(ctx)
+    if not st.unlocked or ctx.now - st.unlocked_at > 2000 then
+        st.unlocked, st.unlocked_at = core.waypoints.get_unlocked() or {}, ctx.now
+    end
+    return st.unlocked
+end
+
+local function waypoint(ctx)
+    local best, bd = nil, math.huge
+    for _, e in ipairs(listed("waypoint", { path_contains = WAYPOINT })) do
+        local p = ctx.act.position(e)
+        local d = p and Move.dist(ctx.pos, p) or math.huge
+        if d < bd then best, bd = e, d end
+    end
+    return best, bd
+end
+
+local function use_waypoint(ctx, out, to)
+    local e, d = waypoint(ctx)
+    if not e or not (ctx.area:is_town() or d <= NEAR_WAYPOINT) then return false end
+    local p = ctx.act.position(e)
+    return add(ctx, out, { key = "waypoint:" .. to, kind = "waypoint", label = "Travel to " .. area_name(to), entity_id = e:get_id(), cell = spot(p) or p, data = { to = to } })
+end
+
+local function use_portal(ctx, out, path, limit)
+    for _, e in ipairs(listed("portals", { kind = "portal" })) do
+        local to = e:get_target_area()
+        for i = 2, #path do
+            if to == path[i] and #path - i <= limit then return add_use(ctx, out, e, "Take the portal to " .. area_name(to)) end
+        end
+    end
+    return false
+end
+
+local function note_exits(ctx)
+    for _, e in ipairs(listed("transitions", { kind = "transition" })) do
+        local to = e:get_target_area()
+        local p = to and ctx.act.position(e)
+        local old, open = st.exits[to], e:is_targetable() == true
+        local before = old and old.id and old.id ~= e:get_id() and core.object_manager.get_entity(old.id)
+        if p and (open or not before or before:is_targetable() ~= true) then st.exits[to] = { x = p.x, y = p.y, id = e:get_id(), open = open } end
+    end
+    if st.exits_read then return end
+    local rows = ctx.area:get_exits()
+    if type(rows) ~= "table" then return end
+    st.exits_read = true
+    for _, r in ipairs(rows) do
+        if r.area then
+            local exit = st.exits[r.area] or { x = r.x, y = r.y }
+            exit.places = exit.places or {}
+            exit.places[#exit.places + 1] = { x = r.x, y = r.y }
+            st.exits[r.area] = exit
+        end
+    end
+end
+
+local function leave_caravan(ctx, out, to)
+    local rows, way = {}, nil
+    for _, e in ipairs(listed("transitions", { kind = "transition" })) do
+        local target, open, p = e:get_target_area(), e:is_targetable() == true, ctx.act.position(e)
+        if target == to or open and target then rows[#rows + 1] = string.format("%s at %s,%s %s", target, p and p.x or "?", p and p.y or "?", open and "open" or "closed") end
+        if open and target == to then way = e end
+    end
+    if ctx.act.every("story_caravan_exits", 10000, ctx.now) then core.log("Bot: story: caravan at " .. to .. ", exits: " .. table.concat(rows, " | ")) end
+    if way and add_use(ctx, out, way, "Go to " .. area_name(to)) then return true end
+    st.stalled_at = st.stalled_at or ctx.now
+    if ctx.now - math.max(st.stalled_at, travel.sent_at) > STALL_MS then return send_caravan(ctx, out, to, true) end
+    return wait_for_caravan(ctx, out)
+end
+
+local function next_place(ctx, exit, to)
+    for _, p in ipairs(exit.places or {}) do
+        local cell = not p.empty and spot(p, 40)
+        if cell then
+            if Move.dist(ctx.pos, cell) > EXIT_SEEN_CELLS then
+                p.since = nil
+                return cell
+            end
+            p.since = p.since or ctx.now
+            if ctx.now - p.since < EXIT_EMPTY_MS then return cell end
+            p.empty = true
+            core.log("Bot: story: no way into " .. to .. " at " .. p.x .. "," .. p.y .. ", trying the next place")
+        end
+    end
+    return spot(exit, 40)
+end
+
+local function walk_on(ctx, out, step, to)
+    local by_caravan = act().map_table ~= nil and ctx.area:get_id() == act().town
+    if by_caravan then
+        if not at_stop(ctx.now, to) then return send_caravan(ctx, out, to) end
+        return leave_caravan(ctx, out, to)
+    end
+    note_exits(ctx)
+    local exit = st.exits[to]
+    local label = "Go to " .. area_name(to)
+    if exit then
+        local e = exit.id and core.object_manager.get_entity(exit.id)
+        if e and e:is_targetable() == true then return add_use(ctx, out, e, label) end
+        local cell = exit.id and spot(exit, 40) or not exit.id and next_place(ctx, exit, to)
+        if cell and (not e or Move.dist(ctx.pos, cell) > 8) then return add_goto(ctx, out, "exit:" .. to, label, cell, WAY_BASE) end
+    end
+    if step.way and run_list(ctx, out, step, step.way) then return true end
+    return false
+end
+
+local function reachable_areas(ctx)
+    local open, a = unlocked_areas(ctx), act()
+    if not a.town_flag or table.find(open, a.town) or not S.flag(a.town_flag) then return open end
+    local out = table.clone(open)
+    out[#out + 1] = a.town
+    return out
+end
+
+local function go(ctx, out, step)
+    local here, to = ctx.area:get_id(), step.area
+    local jump, walk = M.route(here, to, reachable_areas(ctx))
+    local limit = jump and #M.path(jump, to) - 1 or math.huge
+    if walk and use_portal(ctx, out, walk, limit) then return true end
+    if jump then
+        if table.find(unlocked_areas(ctx), jump) and use_waypoint(ctx, out, jump) then return true end
+        if ctx.area:is_town() then return walk ~= nil and walk_on(ctx, out, step, walk[2]) end
+        if ctx.now >= st.no_portal_until then
+            add(ctx, out, { key = "portal", kind = "portal", label = "Go to town", cell = { x = ctx.pos.x, y = ctx.pos.y }, base = WAY_BASE })
+            return true
+        end
+    end
+    if not walk then
+        ctx.log_once("story way", "Bot: story: no way known from " .. tostring(here) .. " to " .. to)
+        return false
+    end
+    return walk_on(ctx, out, step, walk[2])
+end
+
+local function main_items()
+    return core.inventory.get_items("main") or {}
+end
+
+local function need_town(ctx)
+    if S.cfg.empty_bag == false or ctx.area:is_town() then return false end
+    local ok, free = pcall(core.inventory.get_free_cells, "main")
+    return ok and type(free) == "number" and free == 0
+end
+
+function M.bag_low()
+    if S.cfg.empty_bag == false then return false end
+    local ok, free = pcall(core.inventory.get_free_cells, "main")
+    return ok and type(free) == "number" and free < TOWN_FREE_CELLS
+end
+M.need_town = need_town
+
+function M.keeps(row)
+    return row.class == "QuestItem" or tostring(row.id):find("Metadata/Items/QuestItems/", 1, true) == 1 or free_item(row, GEMS)
+end
+
+local function put_down(ctx)
+    local c = core.cursor.get()
+    if not c or c.empty ~= false or not c.item then return false end
+    if ctx.act.every("story_place", USE_MS, ctx.now) then
+        local cell = core.inventory.find_space(c.item.w or 1, c.item.h or 1, "main")
+        if cell then core.inventory.place("main", cell.x, cell.y) end
+    end
+    return true, "putting an item into the bag"
+end
+
+local function equip_weapon(ctx)
+    if st.armed then return false end
+    if #(core.inventory.get_items("Weapon1") or {}) > 0 then
+        st.armed = true
+        return false
+    end
+    for _, row in ipairs(main_items()) do
+        if WEAPONS[row.class] then
+            if ctx.act.every("story_weapon", USE_MS, ctx.now) then
+                local r, why = core.inventory.lift("main", row)
+                if r then r, why = core.inventory.place("Weapon1", 0, 0) end
+                if not r then ctx.log_once("story weapon", "Bot: story: weapon not equipped: " .. tostring(why)) end
+            end
+            return true, "taking up " .. tostring(row.name)
+        end
+    end
+    return false
+end
+
+local function use_item(ctx, step)
+    if not step or not step.use then return false end
+    for _, row in ipairs(main_items()) do
+        if row.id == step.use then
+            if ctx.act.every("story_use", USE_MS, ctx.now) then
+                local r, why = core.inventory.use("main", row)
+                if r then ctx.event("used " .. tostring(row.name)) else ctx.log_once("story use", "Bot: story: " .. tostring(row.name) .. " not used: " .. tostring(why)) end
+            end
+            return true, "using " .. tostring(row.name)
+        end
+    end
+    return false
+end
+
+local function first_login(ctx)
+    if st.first_done then return end
+    if not ctx.act.every("story_first", 2000, ctx.now) then return end
+    local up = core.movement.choose_input_mode("click", { dry_run = true })
+    if up and up.shown then
+        local mode = core.movement.get_input_mode()
+        local r, why = core.movement.choose_input_mode(mode and mode.saved_option == "wasd" and "wasd" or "click")
+        if not r then ctx.log_once("story input", "Bot: story: movement question not answered: " .. tostring(why)) end
+        return
+    end
+    if S.flag("CompletedAllTutorials") then
+        st.first_done = true
+        return
+    end
+    core.quests.complete_tutorial(TUTORIALS_DONE)
+end
+
+local function close_map(ctx)
+    if not st.map_close_at or ctx.now < st.map_close_at or core.npc.get_dialog() then return end
+    if core.game_ui.is_open("world_map") == true then
+        ctx.act.close_panels(ctx.now)
+    elseif ctx.now > st.map_close_at + MAP_CLOSE_MS then
+        st.map_close_at = nil
+    end
+end
+
+function M.takeover(ctx)
+    if not bot or not bot.story_on() then return nil end
+    M.refresh(ctx.mcfg(M.id))
+    first_login(ctx)
+    close_map(ctx)
+    local step = M.current(ctx.now)
+    if not step then
+        if act_now.index < #ACTS then return "running", "waiting for Act " .. ACTS[act_now.index + 1].act end
+        bot.stop(act().finish)
+        return "done", "finished"
+    end
+    for _, f in ipairs({ put_down, equip_weapon }) do
+        local busy, note = f(ctx)
+        if busy then return "running", note end
+    end
+    local busy, note = use_item(ctx, step)
+    if busy then return "running", note end
+    return nil
+end
+
+local function leave_window(ctx)
+    if not ctx.act.every("story_leave", USE_MS, ctx.now) then return end
+    core.game_ui.close_panels()
+    core.combat.stop_action({ queued = true })
+end
+
+local function take_reward(ctx, step)
+    if core.game_ui.is_open("reward") ~= true then return false end
+    local win = core.quests.get_reward_window()
+    local items = win and win.items or {}
+    if not step.reward or win and (win.taken == true or #items == 0) then
+        leave_window(ctx)
+        return true, "closing the reward window"
+    end
+    if ctx.now < st.reward_again then
+        leave_window(ctx)
+        return true, "the reward did not come out, talking again"
+    end
+    if ctx.act.every("story_reward", USE_MS, ctx.now) then
+        if st.rewards >= REWARD_TRIES then
+            core.log_warning("Bot: story: " .. step.name .. ": the reward did not come out, free bag cells " .. tostring(core.inventory.get_free_cells("main")))
+            st.rewards, st.reward_again = 0, ctx.now + REWARD_PAUSE_MS
+            return true, "the reward did not come out, talking again"
+        end
+        st.rewards += 1
+        local wanted = type(step.reward) == "function" and step.reward(S) or nil
+        local choices = not wanted and core.quests.get_reward_choices() or {}
+        local id = wanted or choices[1] and choices[1].id or items[1] and items[1].id
+        local r, why
+        if id and (wanted or st.rewards % 3 ~= 0) then r, why = core.quests.take_reward(id) else r, why = core.quests.take_all_rewards() end
+        core.log("Bot: story: taking the reward " .. tostring(id) .. ": " .. (r and tostring(r.error or "sent") or tostring(why)))
+    end
+    return true, "taking the reward"
+end
+
+local function words_of(step)
+    for _, d in ipairs(does_of(step)) do
+        if d[1] == "talk" then return d[3] end
+        local row = d[1] == "pending" and S.pending(d[2])
+        if row then return row.text end
+    end
+    return nil
+end
+
+local function quest_topic(d, step)
+    local who = d.talker and plain(d.talker:get_path()):lower()
+    local ours = false
+    for _, x in ipairs(does_of(step)) do ours = ours or (who ~= nil and type(x[2]) == "string" and x[2]:lower() == who) end
+    if not ours then return nil end
+    for _, c in ipairs(d.choices or {}) do
+        local key = step.name .. ":" .. tostring(c.text)
+        if (c.kind == "Quests" or c.kind == "QuestReward") and c.enabled ~= false and not tostring(c.text):find("^Travel to") and (st.said[key] or 0) < TOPIC_TRIES then
+            return c, key
+        end
+    end
+    return nil
+end
+
+local function pick_line(d, words)
+    for _, c in ipairs(d.choices or {}) do
+        if c.kind == "Continue" and c.enabled ~= false then return c end
+    end
+    if not words then return nil end
+    for _, c in ipairs(d.choices or {}) do
+        if c.text == words and c.enabled ~= false then return c end
+    end
+    return nil
+end
+
+local function converse(ctx, step)
+    local busy, note = take_reward(ctx, step)
+    if busy then return true, note end
+    local d = core.npc.get_dialog()
+    if not d then
+        st.dialog_since = nil
+        Accept.reset()
+        return false
+    end
+    st.dialog_since = st.dialog_since or ctx.now
+    travel.panel_until = ctx.now + 3 * MAP_CLOSE_MS
+    st.map_close_at = ctx.now + MAP_CLOSE_MS
+    local line = Accept.choice(d) or pick_line(d, words_of(step))
+    if line then
+        if ctx.act.every("story_talk", 500, ctx.now) then
+            core.npc.pick(line.index)
+            st.dialog_since = ctx.now
+        end
+        return true, "talking to " .. tostring(d.name or "them")
+    end
+    local pressed, why = Accept.press(ctx.now, #(d.choices or {}) == 0)
+    if pressed ~= "absent" then
+        st.dialog_since = ctx.now
+        return true, pressed == "blocked" and "cannot click Accept Quest: " .. tostring(why) or "accepting the quest"
+    end
+    local topic, key = quest_topic(d, step)
+    if topic then
+        if ctx.act.every("story_talk", 500, ctx.now) then
+            st.said[key] = (st.said[key] or 0) + 1
+            core.npc.pick(topic.index)
+            st.dialog_since = ctx.now
+        end
+        return true, "talking about " .. tostring(topic.text)
+    end
+    if ctx.now - st.dialog_since > DIALOG_IDLE_MS then
+        leave_window(ctx)
+        if ctx.act.every("story_dialog_log", 15000, ctx.now) then
+            local texts = {}
+            for i, c in ipairs(d.choices or {}) do texts[i] = tostring(c.text) end
+            core.log("Bot: story: nothing more to say (" .. table.concat(texts, " | ") .. ")")
+        end
+    end
+    return true, "listening"
+end
+
+local function hold(ctx, out, step, found)
+    if found then
+        st.last = nil
+        for _, t in ipairs(out) do
+            if t.kind == "goto" or t.kind == "fight" then
+                st.last = { step = step, at = ctx.now, task = t }
+                break
+            end
+        end
+        return true
+    end
+    local last = st.last
+    if not last or last.step ~= step or ctx.now - last.at > HOLD_MS then return false end
+    local t = last.task
+    if t.data and t.data.tile and not st.goal then return false end
+    if t.kind == "goto" and Move.dist(ctx.pos, t.cell) <= SIDE_CELLS then return false end
+    if t.kind == "fight" then
+        local e = core.object_manager.get_entity(t.entity_id)
+        if not e or e:is_alive() == false then return false end
+    end
+    out[#out + 1] = {
+        key = t.key, kind = t.kind, label = t.label, cell = t.cell, entity_id = t.entity_id, data = t.data, boss = t.boss, base = t.base,
+        repeatable = true, retry_path = true, collect = true, score = ctx.score(t.base or BASE, ctx.priority("story"), 0),
+    }
+    return true
+end
+
+function M.propose(ctx, out)
+    st.explore = false
+    if not ctx.bot.story_on() then return end
+    M.refresh(ctx.mcfg(M.id))
+    local step = M.current(ctx.now)
+    if not step then return end
+    if st.step ~= step then
+        st.step, st.rewards = step, 0
+        ctx.event("story: " .. step.name)
+    end
+    if core.game_ui.is_open("reward") == true or core.npc.get_dialog() then
+        add(ctx, out, { key = "dialog", kind = "dialog", label = step.name, cell = { x = ctx.pos.x, y = ctx.pos.y }, interrupt = true, score = NOW })
+        return
+    end
+    local found
+    if ctx.area:get_id() ~= step.area then
+        found = go(ctx, out, step)
+    else
+        found = run_list(ctx, out, step, does_of(step))
+    end
+    found = hold(ctx, out, step, found)
+    st.explore = not found
+    if st.explore and ctx.bot.by_id.clear.explore_exhausted() and ctx.now - st.reset_at > RESET_EXPLORE_MS then
+        st.reset_at = ctx.now
+        ctx.bot.by_id.clear.reset_explored()
+        ctx.bot.door_search = true
+        ctx.event("story: everything seen here, looking again for: " .. step.name)
+    end
+end
+
+local function open_portal(ctx, task)
+    local portal = ctx.act.own_portal(ctx.me, 60)
+    if portal then
+        st.portal_since = nil
+        local res, why = ctx.act.interact(ctx, portal, "story_portal")
+        if res == "fail" then return "fail", why end
+        return "running", "entering the portal"
+    end
+    st.portal_since = st.portal_since or ctx.now
+    if ctx.now - st.portal_since > PORTAL_TRIES_MS then
+        st.portal_since, st.no_portal_until = nil, ctx.now + PORTAL_PAUSE_MS
+        return "fail", "no portal here, walking instead"
+    end
+    ctx.act.open_portal(ctx.now, ctx.cfg.movement.portal_key)
+    return "running", "opening a portal"
+end
+
+local function use_way(ctx, task)
+    st.map_close_at = nil
+    if core.game_ui.is_open("world_map") == true then
+        travel.panel_until = ctx.now + 5000
+        if ctx.act.every("story_travel", 1500, ctx.now) then
+            local ok, why = core.waypoints.travel(task.data.to)
+            if not ok then ctx.log_once("story travel " .. tostring(why), "Bot: story: travel to " .. task.data.to .. " refused: " .. tostring(why)) end
+            if why == "not_at_waypoint" then core.game_ui.close_panels() end
+        end
+        return "running", "choosing the area"
+    end
+    local e = core.object_manager.get_entity(task.entity_id)
+    if not e then return "fail", "waypoint gone" end
+    travel.panel_until = ctx.now + 5000
+    local res, why = ctx.act.interact(ctx, e, task.key, { retry_ms = 2500 })
+    if res == "fail" then return "fail", why end
+    return "running", "walking to the waypoint"
+end
+
+local function gate_of(to)
+    local s = core.caravan.get_state()
+    for _, row in ipairs(s and s.stops or {}) do
+        if row.area_id == to then return row.can_travel end
+    end
+    return nil
+end
+
+local function map_page()
+    local control = core.game_ui.get_element({ "WorldScreen", "map_control" }, { children = true })
+    for _, c in ipairs(control and control.children or {}) do
+        if c.on_screen == true then
+            local layer = core.game_ui.get_element({ "WorldScreen", "map_control", c.index, 3 })
+            if layer and layer.child_count > 0 then return { path = { "WorldScreen", "map_control", c.index, 3 }, count = layer.child_count } end
+        end
+    end
+    return nil
+end
+
+local function stop_spots(page, to, spots, kinds)
+    local ok, rows = pcall(core.data.sql, PINS_SQL, to)
+    local row = ok and type(rows) == "table" and rows[1]
+    if not row then
+        core.log("Bot: story: no map point known for " .. to .. ": " .. tostring(rows))
+        return
+    end
+    for _, kind in ipairs(kinds) do
+        local path = table.clone(page.path)
+        path[#path + 1] = row[kind] - (row.last - page.count)
+        local el = core.game_ui.get_element(path)
+        local r = el and el.on_screen == true and el.rect
+        if r and (r.w or 0) > 0 then
+            spots[#spots + 1] = { to = to, kind = kind, x = math.floor(r.x + r.w / 2), y = math.floor(r.y + r.h / 2) }
+        end
+    end
+end
+
+local function find_spots(page, to)
+    local spots, notes = {}, {}
+    stop_spots(page, to, spots, { "marker", "place" })
+    local s, others, own = core.caravan.get_state(), {}, spots[1]
+    for _, other in ipairs(s and s.stops or {}) do
+        if other.area_id ~= to and other.can_travel == true then stop_spots(page, other.area_id, others, { "marker" }) end
+    end
+    for _, p in ipairs(others) do
+        if not own or p.x ~= own.x or p.y ~= own.y then spots[#spots + 1] = p end
+    end
+    for i, p in ipairs(spots) do notes[i] = p.to .. " " .. p.kind .. " " .. p.x .. "," .. p.y end
+    core.log("Bot: story: places on the map for " .. to .. ": " .. (#notes > 0 and table.concat(notes, " | ") or "none"))
+    return spots
+end
+
+local function choose_stop(ctx, to)
+    st.pins = st.pins or { opened_at = ctx.now, next = 1, at = -math.huge }
+    local pins, name = st.pins, area_name(to)
+    if ctx.now - pins.opened_at < MAP_READY_MS then return "running", "waiting for the map" end
+    if not pins.spots then
+        local page = map_page()
+        if not page then return "running", "waiting for the map" end
+        pins.spots = find_spots(page, to)
+    end
+    if ctx.now - pins.at < PIN_WAIT_MS then return "running", "choosing " .. name end
+    if pins.clicked and gate_of(pins.clicked) == false then return underway(ctx, pins.clicked, "clicked") end
+    local p = pins.spots[pins.next]
+    if not p then
+        ctx.act.close_panels(ctx.now)
+        return "fail", "no place on the map worked"
+    end
+    pins.at = ctx.now
+    local ok, why = core.input.click("left", p.x, p.y)
+    if not ok then return "running", "cannot click the map: " .. tostring(why) end
+    core.log("Bot: story: clicked " .. p.to .. " " .. p.kind .. " at " .. p.x .. "," .. p.y)
+    pins.clicked, pins.next = p.to, pins.next + 1
+    return "running", "choosing " .. name
+end
+
+local function use_caravan(ctx, task)
+    st.map_close_at = nil
+    travel.panel_until = ctx.now + 5000
+    if core.game_ui.is_open("world_map") == true then return choose_stop(ctx, task.data.to) end
+    local clicked = st.pins and st.pins.clicked
+    if clicked and gate_of(clicked) == false then return underway(ctx, clicked, "clicked, map closed") end
+    st.pins = nil
+    if st.table_sends >= TABLE_SENDS then
+        st.table_sends = 0
+        return "fail", "the desert map does not open"
+    end
+    local e = core.object_manager.get_entity(task.entity_id)
+    if not e then return "fail", "map table gone" end
+    local res, why = ctx.act.interact(ctx, e, task.key, { retry_ms = 2500 })
+    if res == "fail" then return "fail", why end
+    if res == "sent" then st.table_sends += 1 end
+    return "running", "opening the desert map"
+end
+
+function M.run(task, ctx)
+    local step = M.current(ctx.now)
+    if not step then return "done" end
+    if task.kind == "dialog" then
+        local busy, note = converse(ctx, step)
+        if not busy then return "done" end
+        return "running", note
+    end
+    if task.kind == "portal" then return open_portal(ctx, task) end
+    if task.kind == "waypoint" then return use_way(ctx, task) end
+    if task.kind == "caravan" then return use_caravan(ctx, task) end
+    if task.kind == "goto" then
+        local res, why = Move.to(ctx, task.cell, task.key, { near = task.data.near })
+        if res == "fail" then return "fail", why end
+        if res == "arrived" and task.data.tile then st.visited[task.data.tile] = true end
+        return "running", res == "arrived" and "waiting here" or Move.status
+    end
+    local e = core.object_manager.get_entity(task.entity_id)
+    if not e then return "done", "gone" end
+    if task.kind == "fight" then return ctx.bot.by_id.clear.fight(task, ctx) end
+    if task.kind == "item" then
+        local res, why = ctx.act.pickup(ctx, e, task.key)
+        if res == "fail" then return "fail", why end
+        return "running", "picking it up"
+    end
+    local side = task.data and task.data.side
+    if side then
+        local res, why = Move.to(ctx, side, task.key .. ":side", { near = 3 })
+        if res == "fail" then return "fail", why end
+        if res ~= "arrived" then return "running", Move.status end
+        if ctx.act.every("story_side", 2500, ctx.now) then ctx.act.send_interact(e) end
+        return "running", task.kind == "talk" and "talking from here" or "using it from here"
+    end
+    local res, why = ctx.act.interact(ctx, e, task.key, { retry_ms = task.kind == "talk" and 2500 or 1200 })
+    if res == "fail" then return "fail", why end
+    if res == "sent" then
+        local c = st.clicks[task.entity_id] or { n = 0 }
+        c.n, c.at = c.n + 1, ctx.now
+        st.clicks[task.entity_id] = c
+    end
+    return "running", task.kind == "talk" and "talking" or "using it"
+end
+
+function M.on_teleport()
+    for _, list in ipairs({ Tasks.blacklist, Tasks.waiting, Tasks.path_fails, Tasks.failed }) do
+        for key in pairs(list) do
+            if key:find("^story:") or key:find("^transitions:") then list[key] = nil end
+        end
+    end
+    st.goal, st.last, st.paused = nil, nil, {}
+end
+
+function M.attach(b)
+    bot = b
+end
+
+return M

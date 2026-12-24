@@ -112,7 +112,7 @@ function Act.approach(ctx, entity, key, opts)
         core.log(string.format("Bot: no progress %.0f cells from %s (%s), interacting from here", d, tostring(entity:get_path()), tostring(Move.status)))
         return "arrived"
     end
-    if approach.sends >= CLOSE_AFTER_SENDS and entity:get_kind() ~= "portal" then
+    if approach.sends >= (opts.close_after or CLOSE_AFTER_SENDS) and entity:get_kind() ~= "portal" then
         if not approach.spot then
             approach.spot = core.nav.find_walkable_cell(p.x, p.y, 20, { reachable = true, links = true }) or p
             local okI, ip = pcall(entity.get_interaction_point, entity, { radius = 12 })
@@ -122,6 +122,10 @@ function Act.approach(ctx, entity, key, opts)
         end
         if Move.dist(ctx.pos, approach.spot) > 2 and ctx.now - approach.at <= NO_PROGRESS_MS then
             local st, why = Move.to(ctx, approach.spot, key .. ":close", { near = 2, urgent = opts.force })
+            if st == "fail" and opts.close_after then
+                approach.sends, approach.spot = 0, nil
+                return "arrived"
+            end
             if st == "fail" then return "fail", why end
             if st ~= "arrived" then return "moving" end
         end
