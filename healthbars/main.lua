@@ -1,5 +1,10 @@
+local STYLES = { "Sharp", "Classic" }
+
 local cfg = {
     enabled = true,
+    style = "Sharp",
+    slim_small = true,
+    buff_icons = true,
     max_distance = 70,
     show_normal = true,
     show_magic = true,
@@ -13,6 +18,8 @@ local cfg = {
     show_name = true,
     show_level = true,
     show_numbers = true,
+    show_ward = true,
+    show_immune = true,
     show_percent = true,
     show_tags = true,
     show_debuffs = true,
@@ -38,13 +45,14 @@ local LIFE_HI = { 104, 206, 122, 255 }
 local LIFE_MID = { 226, 190, 86, 255 }
 local LIFE_LO = { 214, 78, 78, 255 }
 local ES_COLOR = { 128, 196, 255, 255 }
+local WARD_COLOR = { 48, 122, 255, 255 }
+local WARD_CHIP = { 120, 172, 255, 255 }
 local TRACK = { 14, 16, 20, 205 }
 local INK = { 236, 238, 243, 255 }
 local SHADOW = { 0, 0, 0, 190 }
 
 local TAG_BADGES = {
     proximity_shield   = { "PROX", { 150, 190, 255, 255 } },
-    cannot_be_damaged  = { "IMMUNE", { 255, 120, 120, 255 } },
     cannot_die         = { "NODIE", { 255, 120, 120, 255 } },
     explodes_on_death  = { "BOOM", { 255, 150, 70, 255 } },
     detonates_corpses  = { "DETON", { 255, 150, 70, 255 } },
@@ -78,7 +86,7 @@ local TAG_BADGES = {
 }
 
 local TAG_ORDER = {
-    "cannot_be_damaged", "cannot_die", "proximity_shield", "explodes_on_death",
+    "cannot_die", "proximity_shield", "explodes_on_death",
     "detonates_corpses", "volatile", "revives", "spawns_on_death", "empowers_on_death",
     "reflects_ailments", "reflects_curses", "elemental_equilibrium", "always_crit",
     "corrupted_blood", "drains_flasks", "limits_recovery", "aura", "shares_damage_with_pack",
@@ -87,7 +95,25 @@ local TAG_ORDER = {
     "extra_life", "fast", "stealth",
 }
 
+local FLASH_MS = 160
+local FLASH_GAP_MS = 250
+local FLASH_DROP = 0.015
+local LOW_LIFE = 0.2
+local SHARP_HI = { 58, 208, 112, 255 }
+local SHARP_MID = { 255, 176, 46, 255 }
+local SHARP_LO = { 240, 58, 70, 255 }
+local CAST_COLOR = { 255, 186, 92, 255 }
+local WHITE = { 255, 255, 255, 255 }
+local IMMUNE_FILL = { 128, 136, 152, 255 }
+local IMMUNE_STRIPE = { 62, 67, 78, 255 }
+local IMMUNE_TEXT = "IMMUNE"
+local IMMUNE_READ_MS = 150
+
+local immune_cache = {}
 local info_cache = {}
+local buff_icon = {}
+local missing_icon = {}
+local still = false
 local trails = {}
 local CONFIG_VERSION = 5
 local detail_budget = 0
@@ -218,6 +244,20 @@ local function trim(list)
     return list
 end
 
+local function icon_of(entity, name)
+    if not cfg.buff_icons or cfg.style ~= "Sharp" or not name then return nil end
+    if buff_icon[name] == nil then
+        buff_icon[name] = false
+        for _, b in ipairs(entity:get_buffs() or {}) do
+            local path = b.buff_visual_dds
+            buff_icon[b.name] = type(path) == "string" and path ~= "" and path or false
+        end
+    end
+    local path = buff_icon[name]
+    if path and not missing_icon[path] then return path end
+    return nil
+end
+
 local function collect_buffs(entity)
     local debuffs, buffs = {}, {}
     local seen = {}
@@ -233,10 +273,10 @@ local function collect_buffs(entity)
                     if cfg.show_debuffs then
                         local rank, color = debuff_kind(name)
                         local mine = b.from_you == true
-                        debuffs[#debuffs + 1] = { label, color, rank = mine and rank - 0.5 or rank, mine = mine }
+                        debuffs[#debuffs + 1] = { label, color, rank = mine and rank - 0.5 or rank, mine = mine, icon = icon_of(entity, b.name), count = b.show_count ~= false and b.charges or nil }
                     end
                 elseif cfg.show_monster_buffs then
-                    buffs[#buffs + 1] = { label, BUFF_COLOR, rank = 0, mine = false }
+                    buffs[#buffs + 1] = { label, BUFF_COLOR, rank = 0, mine = false, icon = icon_of(entity, b.name), count = b.show_count ~= false and b.charges or nil }
                 end
             end
         end
@@ -294,10 +334,12 @@ end
 local function trail_of(id, fraction, now)
     local t = trails[id]
     if not t then
-        t = { value = fraction, hold = 0, last = now }
+        t = { value = fraction, hold = 0, last = now, seen = fraction, flash_at = -math.huge }
         trails[id] = t
-        return t.value
+        return t.value, 0
     end
+    if t.seen - fraction >= FLASH_DROP and now - t.flash_at > FLASH_GAP_MS then t.flash_at = now end
+    t.seen = fraction
     if fraction >= t.value then
         t.value = fraction
         t.hold = 0
@@ -309,7 +351,451 @@ local function trail_of(id, fraction, now)
         end
     end
     t.last = now
-    return t.value
+    return t.value, math.max(0, 1 - (now - t.flash_at) / FLASH_MS)
+end
+
+local function draw_name(p, s)
+    local name = s.info.name
+    if not cfg.show_name or not name then return end
+    local ts, style, alpha = s.ts, s.style, s.alpha
+    local nw, nh = p:measure(name, { size = ts, font = "semibold" })
+    local lvl_text = (cfg.show_level and s.info.level) and tostring(s.info.level) or nil
+    local lvl_w = 0
+    local gap = ts * 0.4
+    if lvl_text then
+        lvl_w = p:measure(lvl_text, { size = ts * 0.78, font = "bold" }) + ts * 0.75
+    end
+    local total = nw + (lvl_text and (lvl_w + gap) or 0)
+    local ny = s.top - nh - ts * 0.35
+    local nx = s.sx - total * 0.5
+
+    if lvl_text then
+        local lh = ts * 1.05
+        local ly = ny + (nh - lh) * 0.5
+        p:rect(nx, ly, lvl_w, lh, {
+            color = { style.tint[1] * 0.2, style.tint[2] * 0.2, style.tint[3] * 0.2, 230 * alpha },
+            rounding = lh * 0.3,
+            border = with_alpha(style.tint, 0.9 * alpha),
+            border_width = 1,
+        })
+        p:text(nx + lvl_w * 0.5, ly + (lh - ts * 0.78) * 0.5 - 1, lvl_text, {
+            size = ts * 0.78,
+            font = "bold",
+            color = with_alpha(style.tint, alpha),
+            align = "center",
+        })
+        nx = nx + lvl_w + gap
+    end
+
+    p:text(nx, ny, name, {
+        size = ts,
+        font = "semibold",
+        color = with_alpha(style.tint, alpha),
+        outline = with_alpha(SHADOW, alpha),
+    })
+end
+
+local function is_immune(entity, id, now)
+    if not cfg.show_immune then return false end
+    local c = immune_cache[id]
+    if not c then
+        c = { at = -math.huge }
+        immune_cache[id] = c
+    end
+    if now - c.at >= IMMUNE_READ_MS then
+        c.at = now
+        c.value = entity:cannot_be_damaged() == true
+    end
+    return c.value
+end
+
+local function draw_immune_text(p, s, y, size)
+    local mark = icon("shield")
+    local tw = p:measure(IMMUNE_TEXT, { size = size, font = "bold" })
+    local gap = mark and size * 1.25 or 0
+    local x = s.sx - (tw + gap) * 0.5
+    if mark then p:icon(x, y + size * 0.08, mark, { size = size, color = with_alpha(WHITE, s.alpha) }) end
+    p:text(x + gap, y, IMMUNE_TEXT, { size = size, font = "bold", color = with_alpha(WHITE, s.alpha), outline = with_alpha({ 0, 0, 0, 255 }, s.alpha) })
+end
+
+local function draw_numbers(p, s, below)
+    if s.immune then
+        local size = s.h * 0.82
+        if size >= 11 then
+            draw_immune_text(p, s, s.y + (s.h - size) * 0.5 - 1, size)
+            return below
+        end
+        draw_immune_text(p, s, below, s.ts)
+        return below + s.ts * 1.25
+    end
+    if not cfg.show_numbers and not cfg.show_percent then return below end
+    local parts = {}
+    if cfg.show_numbers then
+        parts[#parts + 1] = short_number(s.current) .. " / " .. short_number(s.max_life)
+    end
+    if cfg.show_percent then
+        parts[#parts + 1] = string.format("%d%%", math.floor(s.fraction * 100 + 0.5))
+    end
+    local text = table.concat(parts, "   ")
+    local size = s.h * 0.74
+    if size >= 11 then
+        p:text(s.sx, s.y + (s.h - size) * 0.5 - 1, text, {
+            size = size,
+            font = "bold",
+            color = with_alpha(INK, s.alpha),
+            align = "center",
+            outline = with_alpha({ 0, 0, 0, 230 }, s.alpha),
+        })
+        return below
+    end
+    p:text(s.sx, below, text, {
+        size = s.ts * 0.8,
+        font = "semibold",
+        color = with_alpha(INK, s.alpha),
+        align = "center",
+        outline = with_alpha(SHADOW, s.alpha),
+    })
+    return below + s.ts
+end
+
+local function draw_chips(p, s, below, casting)
+    local chips = {}
+    if casting then chips[#chips + 1] = { "CASTING", CAST_COLOR } end
+    if s.ward_fraction > 0 and cfg.show_numbers then
+        chips[#chips + 1] = { "WARD " .. short_number(s.ward), WARD_CHIP }
+    end
+    if s.es_fraction > 0 and cfg.show_numbers then
+        chips[#chips + 1] = { "ES " .. short_number(s.es), ES_COLOR }
+    end
+    if cfg.show_tags then
+        for i = 1, math.min(#s.info.tags, 4) do
+            local badge = TAG_BADGES[s.info.tags[i]]
+            if badge then chips[#chips + 1] = badge end
+        end
+    end
+    if #chips == 0 then return below end
+
+    local size = s.ts * 0.7
+    local spacing = 4 * s.res
+    local widths = {}
+    local total = 0
+    for i, c in ipairs(chips) do
+        local bw = p:measure(c[1], { size = size, font = "semibold" }) + size * 0.9
+        widths[i] = bw
+        total = total + bw + spacing
+    end
+    local bx = s.sx - (total - spacing) * 0.5
+    for i, c in ipairs(chips) do
+        draw_badge(p, bx, below, c[1], c[2], size, s.alpha)
+        bx = bx + widths[i] + spacing
+    end
+    return below + size + size * 0.55 + 4 * s.res
+end
+
+local function draw_icon(p, x, y, size, c, alpha)
+    local r = size * 0.5
+    local mine = c.mine and cfg.mark_mine
+    if mine then
+        p:glow(x, y, size, size, { color = with_alpha(c[2], 0.6 * alpha), size = size * 0.35, rounding = r })
+    end
+    p:circle(x + r, y + r, r, { color = { 10, 11, 15, 220 * alpha } })
+    local ok, why = p:image(x + size * 0.1, y + size * 0.1, c.icon, { size = size * 0.8, tint = { 255, 255, 255, 255 * alpha } })
+    if not ok and why ~= "loading" then missing_icon[c.icon] = true end
+    p:circle(x + r, y + r, r, { color = { 0, 0, 0, 0 }, border = with_alpha(mine and WHITE or c[2], alpha), border_width = mine and 2 or 1.5 })
+    if c.count and c.count > 1 and c.count <= 99 then
+        p:text(x + size, y + size * 0.5, tostring(c.count), {
+            size = size * 0.5, font = "bold", color = with_alpha(WHITE, alpha), align = "center", outline = with_alpha({ 0, 0, 0, 230 }, alpha),
+        })
+    end
+end
+
+local function draw_buffs(p, s, below)
+    if not (cfg.show_debuffs or cfg.show_monster_buffs) or detail_budget <= 0 then return end
+    detail_budget = detail_budget - 1
+    local debuffs, buffs = collect_buffs(s.entity)
+    local size = s.ts * 0.62
+    local text_h = size + size * 0.55
+
+    local function draw_row(list, row_alpha)
+        if #list == 0 then return end
+        local widths = {}
+        local total, row_h, spacing = 0, text_h, 3 * s.res
+        for i, c in ipairs(list) do
+            if c.icon then
+                widths[i] = s.ts * 1.3
+                row_h = s.ts * 1.3
+                spacing = 6 * s.res
+            else
+                widths[i] = p:measure(c[1], { size = size, font = "semibold" }) + size * 0.9
+            end
+            total = total + widths[i]
+        end
+        total = total + spacing * (#list - 1)
+        local bx = s.sx - total * 0.5
+        for i, c in ipairs(list) do
+            if c.icon then
+                draw_icon(p, bx, below, widths[i], c, s.alpha * row_alpha)
+            else
+                draw_badge(p, bx, below + (row_h - text_h) * 0.5, c[1], c[2], size, s.alpha * row_alpha, c.mine and cfg.mark_mine)
+            end
+            bx = bx + widths[i] + spacing
+        end
+        below = below + row_h + 3 * s.res
+    end
+
+    draw_row(debuffs, 1.0)
+    draw_row(buffs, 0.85)
+end
+
+local function clip(points, axis, limit)
+    local out = {}
+    for i, a in ipairs(points) do
+        local b = points[i % #points + 1]
+        local a_in, b_in = a[axis] <= limit, b[axis] <= limit
+        if a_in then out[#out + 1] = a end
+        if a_in ~= b_in then
+            local t = (limit - a[axis]) / (b[axis] - a[axis])
+            out[#out + 1] = { a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t }
+        end
+    end
+    return out
+end
+
+local function slant_shape(x, y, w, h, fraction)
+    local k = h * 0.55
+    local run = (w - k) * fraction
+    return { { x + k, y }, { x + k + run, y }, { x + run, y + h }, { x, y + h } }
+end
+
+local function gem_shape(x, y, w, h, fraction)
+    local k = h * 0.6
+    local points = { { x, y + h * 0.5 }, { x + k, y }, { x + w - k, y }, { x + w, y + h * 0.5 }, { x + w - k, y + h }, { x + k, y + h } }
+    if fraction < 1 then return clip(points, 1, x + w * fraction) end
+    return points
+end
+
+local function fill_shape(p, points, color)
+    if #points >= 3 then p:polyline(points, { closed = true, thickness = 1, color = color, fill = color }) end
+end
+
+local function read_cast(entity)
+    if not cfg.show_cast or detail_budget <= 0 then return nil end
+    detail_budget = detail_budget - 1
+    local action = entity:get_action_state()
+    if not action or not action.attacking then return nil end
+    local progress = entity:get_action_progress()
+    if not progress or not progress.active or not progress.fraction then return nil end
+    local skill = progress.skill or action.skill
+    return math.max(0, math.min(1, progress.fraction)), skill and skill.display_name
+end
+
+local function stripes(p, x, y, w, h, alpha)
+    local step = math.max(8, h * 0.9)
+    local sx = x + h * 0.6
+    while sx + step * 0.5 <= x + w - h * 0.6 do
+        fill_shape(p, { { sx + h * 0.4, y }, { sx + h * 0.4 + step * 0.4, y }, { sx + step * 0.4 - h * 0.1, y + h }, { sx - h * 0.1, y + h } }, with_alpha(IMMUNE_STRIPE, alpha))
+        sx = sx + step
+    end
+end
+
+local function life_fill(s, flash)
+    if s.immune then return IMMUNE_FILL end
+    local f = s.fraction
+    local color = f > 0.5 and lerp(SHARP_MID, SHARP_HI, (f - 0.5) * 5) or lerp(SHARP_LO, SHARP_MID, (f - LOW_LIFE) / (0.5 - LOW_LIFE))
+    return lerp(color, WHITE, flash * 0.75)
+end
+
+local function draw_slim(p, s, now)
+    local magic = s.style.rank == 2
+    local w = math.floor(s.w * (magic and 0.72 or 0.62) + 0.5)
+    local h = math.max(3, math.floor(s.h * (magic and 0.34 or 0.24) + 0.5))
+    local x, y = math.floor(s.sx - w * 0.5 + 0.5), s.y + s.h - h
+    local trail, flash = trail_of(s.id, s.fraction, now)
+    local alpha = s.alpha
+    p:rect(x - 1, y - 1, w + 2, h + 2, {
+        color = { 8, 9, 12, 200 * alpha }, rounding = h * 0.5 + 1,
+        border = s.immune and with_alpha(WHITE, 0.9 * alpha) or magic and with_alpha(s.style.tint, 0.85 * alpha) or nil,
+        border_width = (magic or s.immune) and 1 or nil,
+    })
+    if trail > s.fraction + 0.002 then
+        p:rect(x, y, w * trail, h, { color = with_alpha({ 255, 236, 200, 255 }, 0.8 * alpha), rounding = h * 0.5 })
+    end
+    p:rect(x, y, math.max(w * s.fraction, 1), h, { color = with_alpha(life_fill(s, flash), alpha), rounding = h * 0.5 })
+    local strip_y = y - 4 * s.res
+    if s.es_fraction > 0 then
+        p:rect(x, strip_y, w * s.es_fraction, math.max(2, 2 * s.res), { color = with_alpha(ES_COLOR, alpha), rounding = 1 })
+        strip_y = strip_y - 4 * s.res
+    end
+    if s.ward_fraction > 0 then
+        local wh = math.max(3, 3 * s.res)
+        p:rect(x - 1, strip_y - 2, w + 2, wh + 2, { color = { 8, 9, 12, 200 * alpha }, rounding = 1 })
+        p:rect(x, strip_y - 1, w * s.ward_fraction, wh, { color = with_alpha(WARD_COLOR, alpha), rounding = 1 })
+        strip_y = strip_y - wh - 1
+    end
+    if s.immune then
+        local size = s.ts * 0.85
+        draw_immune_text(p, s, strip_y - size, size)
+    end
+    if magic then draw_chips(p, s, y + h + 4 * s.res) end
+end
+
+local function draw_sharp(p, s, now)
+    local boss = s.info.boss or s.style.rank == 4
+    if cfg.slim_small and s.style.rank < 3 and not boss then return draw_slim(p, s, now) end
+    local shape = boss and gem_shape or slant_shape
+    if boss then
+        s.w = math.floor(s.w * 1.35 + 0.5)
+        s.x = math.floor(s.sx - s.w * 0.5 + 0.5)
+        s.ts = s.ts * 1.12
+    end
+    local x, y, w, h, alpha, tint = s.x, s.y, s.w, s.h, s.alpha, s.style.tint
+    local trail, flash = trail_of(s.id, s.fraction, now)
+
+    if s.es_fraction > 0 then
+        local eh = math.max(3, math.floor(h * 0.2))
+        local ey, ex, ew = y - eh - 2 * s.res, x + h * 0.6, w - h * 1.2
+        p:rect(ex, ey, ew, eh, { color = { 8, 9, 12, 190 * alpha }, rounding = 1 })
+        fill_shape(p, slant_shape(ex, ey, ew, eh, s.es_fraction), with_alpha(ES_COLOR, alpha))
+        s.top = ey
+    end
+    if s.ward_fraction > 0 then
+        local wh = math.max(5, math.floor(h * 0.38))
+        local wy, wx, ww = s.top - wh - 2 * s.res, x + h * 0.6, w - h * 1.2
+        fill_shape(p, slant_shape(wx, wy, ww, wh, 1), { 12, 13, 17, 235 * alpha })
+        local points = slant_shape(wx, wy, ww, wh, s.ward_fraction)
+        fill_shape(p, points, with_alpha(WARD_COLOR, alpha))
+        fill_shape(p, clip(points, 2, wy + wh * 0.4), with_alpha(lerp(WARD_COLOR, WHITE, 0.4), alpha))
+        s.top = wy
+    end
+    draw_name(p, s)
+
+    if cfg.glow and s.style.rank >= 3 then
+        p:glow(x + h * 0.3, y, w - h * 0.6, h, { color = with_alpha(tint, (0.35 + flash * 0.4) * alpha), size = 10 * s.scale, rounding = h * 0.3 })
+    end
+    if s.fraction < LOW_LIFE and not s.immune then
+        local beat = still and 0.6 or 0.5 + 0.5 * math.sin(now / 1000 * 7)
+        p:glow(x + h * 0.3, y, w - h * 0.6, h, { color = with_alpha(LIFE_LO, beat * 0.8 * alpha), size = 14 * s.scale, rounding = h * 0.3 })
+    end
+
+    fill_shape(p, shape(x, y, w, h, 1), { 12, 13, 17, 235 * alpha })
+    local ix, iy, iw, ih = x + 3, y + 2, w - 6, h - 4
+    if trail > s.fraction + 0.002 then
+        fill_shape(p, shape(ix, iy, iw, ih, trail), with_alpha({ 255, 236, 200, 255 }, 0.8 * alpha))
+    end
+    if iw * s.fraction >= 2 then
+        local fill = life_fill(s, flash)
+        local points = shape(ix, iy, iw, ih, s.fraction)
+        fill_shape(p, points, with_alpha(lerp(fill, { 0, 0, 0, 255 }, 0.18), alpha))
+        fill_shape(p, clip(points, 2, iy + ih * 0.45), with_alpha(lerp(fill, WHITE, 0.2), alpha))
+    end
+    if s.immune then stripes(p, ix, iy, iw, ih, alpha) end
+    for i = 1, 3 do
+        local tx = ix + iw * i / 4
+        p:line(tx + (boss and 0 or ih * 0.27), iy, tx - (boss and 0 or ih * 0.27), iy + ih, { thickness = boss and 2 or 1, color = { 0, 0, 0, 130 * alpha } })
+    end
+    p:polyline(shape(x, y, w, h, 1), {
+        closed = true, thickness = s.immune and 2.5 or boss and 2 or 1.5, color = with_alpha(s.immune and WHITE or lerp(tint, WHITE, flash * 0.6), 0.95 * alpha),
+    })
+
+    local below = draw_numbers(p, s, y + h + 5 * s.res)
+    local cast, skill = read_cast(s.entity)
+    if cast then
+        local cw, ch = w * 0.6, math.max(3, 4 * s.res)
+        local cx = s.sx - cw * 0.5
+        p:rect(cx - 1, below - 1, cw + 2, ch + 2, { color = { 8, 9, 12, 210 * alpha }, rounding = ch * 0.5 + 1 })
+        p:rect(cx, below, math.max(cw * cast, 1), ch, { color = with_alpha(lerp(CAST_COLOR, LIFE_LO, cast), alpha), rounding = ch * 0.5 })
+        below = below + ch + 3 * s.res
+        if type(skill) == "string" and skill ~= "" then
+            p:text(s.sx, below, skill, { size = s.ts * 0.7, font = "semibold", color = with_alpha(CAST_COLOR, alpha), align = "center", outline = with_alpha(SHADOW, alpha) })
+            below = below + s.ts * 0.95
+        end
+    end
+    draw_buffs(p, s, draw_chips(p, s, below))
+end
+
+local function draw_classic(p, s, now)
+    local x, y, w, h, r, alpha, style = s.x, s.y, s.w, s.h, s.h * 0.5, s.alpha, s.style
+    if s.ward_fraction > 0 then
+        local wh = math.max(4, math.floor(h * 0.36))
+        local wy = y - wh - 3 * s.res
+        p:rect(x + r, wy, w - h, wh, { color = { 8, 9, 12, 220 * alpha }, rounding = wh * 0.5 })
+        p:rect(x + r, wy, math.max((w - h) * s.ward_fraction, 1), wh, {
+            gradient = { with_alpha(lerp(WARD_COLOR, WHITE, 0.35), alpha), with_alpha(WARD_COLOR, alpha) }, vertical = true, rounding = wh * 0.5,
+        })
+        s.top = wy
+    end
+    draw_name(p, s)
+
+    if cfg.glow and style.rank >= 3 then
+        p:glow(x, y, w, h, { color = with_alpha(style.tint, 0.45 * alpha), size = 10 * s.scale, rounding = r })
+    end
+
+    p:rect(x - 2, y - 1, w + 4, h + 4, { color = { 0, 0, 0, 120 * alpha }, rounding = r + 2 })
+
+    if cfg.glass then
+        p:glass(x - 1, y - 1, w + 2, h + 2, { rounding = r + 1, ink = 0.55 })
+    end
+
+    p:rect(x, y, w, h, {
+        gradient = { with_alpha({ 8, 9, 12, 255 }, 0.92 * alpha), with_alpha({ 26, 28, 34, 255 }, 0.92 * alpha) },
+        vertical = true,
+        rounding = r,
+    })
+
+    local inner_x, inner_y, inner_w, inner_h = x + 2, y + 2, w - 4, h - 4
+    local ir = inner_h * 0.5
+
+    local trail = trail_of(s.id, s.fraction, now)
+    if trail > s.fraction + 0.002 then
+        p:rect(inner_x, inner_y, inner_w * trail, inner_h, { color = with_alpha({ 255, 236, 200, 255 }, 0.75 * alpha), rounding = ir })
+    end
+
+    local fill = s.immune and IMMUNE_FILL or life_color(s.fraction)
+    local fw = inner_w * s.fraction
+    if fw >= 1 then
+        p:rect(inner_x, inner_y, math.max(fw, inner_h), inner_h, {
+            gradient = { with_alpha(lerp(fill, WHITE, 0.28), alpha), with_alpha(lerp(fill, { 0, 0, 0, 255 }, 0.30), alpha) },
+            vertical = true,
+            rounding = ir,
+        })
+        p:rect(inner_x + ir * 0.6, inner_y + 1, math.max(fw - ir * 1.2, 1), inner_h * 0.34, {
+            color = { 255, 255, 255, 46 * alpha },
+            rounding = inner_h * 0.17,
+        })
+    end
+
+    if s.immune then
+        stripes(p, inner_x, inner_y, inner_w, inner_h, alpha)
+    elseif style.rank >= 3 and w > 60 then
+        for i = 1, 9 do
+            local tx = inner_x + inner_w * i / 10
+            p:line(tx, inner_y + 1, tx, inner_y + inner_h - 1, { thickness = 1, color = { 0, 0, 0, 70 * alpha } })
+        end
+    end
+
+    if s.es_fraction > 0 then
+        local eh = math.max(2, math.floor(inner_h * 0.32))
+        p:rect(inner_x, inner_y, inner_w * s.es_fraction, eh, {
+            gradient = { with_alpha({ 170, 225, 255, 255 }, alpha), with_alpha(ES_COLOR, alpha) },
+            rounding = eh * 0.5,
+        })
+    end
+
+    p:rect(x, y, w, h, {
+        color = { 0, 0, 0, 0 },
+        rounding = r,
+        border = with_alpha(s.immune and WHITE or style.tint, (s.immune and 1 or style.rank >= 3 and 0.95 or 0.6) * alpha),
+        border_width = s.immune and 2 or style.rank >= 3 and 1.5 or 1,
+    })
+
+    local below = draw_numbers(p, s, y + h + 5 * s.res)
+    local casting = false
+    if cfg.show_cast and detail_budget > 0 then
+        detail_budget = detail_budget - 1
+        local action = s.entity:get_action_state()
+        casting = action ~= nil and action.attacking == true
+    end
+    draw_buffs(p, s, draw_chips(p, s, below, casting))
 end
 
 local function draw_bar(p, entity, id, player_pos, res, now)
@@ -330,10 +816,16 @@ local function draw_bar(p, entity, id, player_pos, res, now)
     if es and (es.max or 0) > 0 then
         es_fraction = math.min((es.current or 0) / es.max, 1)
     end
-    if cfg.hide_full and fraction >= 1 and es_fraction <= 0 then return false end
-
+    local ward = cfg.show_ward and vitals.ward or nil
+    local ward_fraction = 0
+    if ward and (ward.max or 0) > 0 then
+        ward_fraction = math.min((ward.current or 0) / ward.max, 1)
+    end
     local rarity = entity:get_rarity() or "normal"
     if not rarity_wanted(rarity) then return false end
+
+    local immune = is_immune(entity, id, now)
+    if cfg.hide_full and fraction >= 1 and es_fraction <= 0 and ward_fraction <= 0 and not immune then return false end
 
     local hx, hy, hz = head_point(entity)
     if not hx then return false end
@@ -363,224 +855,13 @@ local function draw_bar(p, entity, id, player_pos, res, now)
     local h = math.floor(cfg.bar_height * scale + 0.5)
     local x = math.floor(sx - w * 0.5 + 0.5)
     local y = math.floor(sy - cfg.y_offset * res - h + 0.5)
-    local r = h * 0.5
-    local ts = cfg.text_size * res * (0.82 + 0.18 * style.scale)
-
-    if cfg.show_name and info.name then
-        local name = info.name
-        local nw, nh = p:measure(name, { size = ts, font = "semibold" })
-        local lvl_text = (cfg.show_level and info.level) and tostring(info.level) or nil
-        local lvl_w = 0
-        local gap = ts * 0.4
-        if lvl_text then
-            lvl_w = p:measure(lvl_text, { size = ts * 0.78, font = "bold" }) + ts * 0.75
-        end
-        local total = nw + (lvl_text and (lvl_w + gap) or 0)
-        local ny = y - nh - ts * 0.35
-        local nx = sx - total * 0.5
-
-        if lvl_text then
-            local lh = ts * 1.05
-            local ly = ny + (nh - lh) * 0.5
-            p:rect(nx, ly, lvl_w, lh, {
-                color = { style.tint[1] * 0.2, style.tint[2] * 0.2, style.tint[3] * 0.2, 230 * alpha },
-                rounding = lh * 0.3,
-                border = with_alpha(style.tint, 0.9 * alpha),
-                border_width = 1,
-            })
-            p:text(nx + lvl_w * 0.5, ly + (lh - ts * 0.78) * 0.5 - 1, lvl_text, {
-                size = ts * 0.78,
-                font = "bold",
-                color = with_alpha(style.tint, alpha),
-                align = "center",
-            })
-            nx = nx + lvl_w + gap
-        end
-
-        p:text(nx, ny, name, {
-            size = ts,
-            font = "semibold",
-            color = with_alpha(style.tint, alpha),
-            outline = with_alpha(SHADOW, alpha),
-        })
-    end
-
-    if cfg.glow and style.rank >= 3 then
-        p:glow(x, y, w, h, {
-            color = with_alpha(style.tint, 0.45 * alpha),
-            size = 10 * scale,
-            rounding = r,
-        })
-    end
-
-    p:rect(x - 2, y - 1, w + 4, h + 4, {
-        color = { 0, 0, 0, 120 * alpha },
-        rounding = r + 2,
-    })
-
-    if cfg.glass then
-        p:glass(x - 1, y - 1, w + 2, h + 2, { rounding = r + 1, ink = 0.55 })
-    end
-
-    p:rect(x, y, w, h, {
-        gradient = { with_alpha({ 8, 9, 12, 255 }, 0.92 * alpha), with_alpha({ 26, 28, 34, 255 }, 0.92 * alpha) },
-        vertical = true,
-        rounding = r,
-    })
-
-    local inner_x = x + 2
-    local inner_y = y + 2
-    local inner_w = w - 4
-    local inner_h = h - 4
-    local ir = inner_h * 0.5
-
-    local trail = trail_of(id, fraction, now)
-    if trail > fraction + 0.002 then
-        p:rect(inner_x, inner_y, inner_w * trail, inner_h, {
-            color = with_alpha({ 255, 236, 200, 255 }, 0.75 * alpha),
-            rounding = ir,
-        })
-    end
-
-    local fill = life_color(fraction)
-    local fw = inner_w * fraction
-    if fw >= 1 then
-        p:rect(inner_x, inner_y, math.max(fw, inner_h), inner_h, {
-            gradient = {
-                with_alpha(lerp(fill, { 255, 255, 255, 255 }, 0.28), alpha),
-                with_alpha(lerp(fill, { 0, 0, 0, 255 }, 0.30), alpha),
-            },
-            vertical = true,
-            rounding = ir,
-        })
-        p:rect(inner_x + ir * 0.6, inner_y + 1, math.max(fw - ir * 1.2, 1), inner_h * 0.34, {
-            color = { 255, 255, 255, 46 * alpha },
-            rounding = inner_h * 0.17,
-        })
-    end
-
-    if style.rank >= 3 and w > 60 then
-        for i = 1, 9 do
-            local tx = inner_x + inner_w * i / 10
-            p:line(tx, inner_y + 1, tx, inner_y + inner_h - 1, {
-                thickness = 1,
-                color = { 0, 0, 0, 70 * alpha },
-            })
-        end
-    end
-
-    if es_fraction > 0 then
-        local eh = math.max(2, math.floor(inner_h * 0.32))
-        p:rect(inner_x, inner_y, inner_w * es_fraction, eh, {
-            gradient = { with_alpha({ 170, 225, 255, 255 }, alpha), with_alpha(ES_COLOR, alpha) },
-            rounding = eh * 0.5,
-        })
-    end
-
-    p:rect(x, y, w, h, {
-        color = { 0, 0, 0, 0 },
-        rounding = r,
-        border = with_alpha(style.tint, (style.rank >= 3 and 0.95 or 0.6) * alpha),
-        border_width = style.rank >= 3 and 1.5 or 1,
-    })
-
-    local below = y + h + 5 * res
-
-    if cfg.show_numbers or cfg.show_percent then
-        local parts = {}
-        if cfg.show_numbers then
-            parts[#parts + 1] = short_number(current) .. " / " .. short_number(max_life)
-        end
-        if cfg.show_percent then
-            parts[#parts + 1] = string.format("%d%%", math.floor(fraction * 100 + 0.5))
-        end
-        local text = table.concat(parts, "   ")
-        local size = h * 0.74
-        if size >= 11 then
-            p:text(sx, y + (h - size) * 0.5 - 1, text, {
-                size = size,
-                font = "bold",
-                color = with_alpha(INK, alpha),
-                align = "center",
-                outline = with_alpha({ 0, 0, 0, 230 }, alpha),
-            })
-        else
-            p:text(sx, below, text, {
-                size = ts * 0.8,
-                font = "semibold",
-                color = with_alpha(INK, alpha),
-                align = "center",
-                outline = with_alpha(SHADOW, alpha),
-            })
-            below = below + ts
-        end
-    end
-
-    local chips = {}
-    if cfg.show_cast and detail_budget > 0 then
-        detail_budget = detail_budget - 1
-        local action = entity:get_action_state()
-        if action and action.attacking then
-            chips[#chips + 1] = { "CASTING", { 255, 186, 92, 255 } }
-        end
-    end
-    if es_fraction > 0 and cfg.show_numbers then
-        chips[#chips + 1] = { "ES " .. short_number(es.current or 0), ES_COLOR }
-    end
-    if cfg.show_tags then
-        for i = 1, math.min(#info.tags, 4) do
-            local badge = TAG_BADGES[info.tags[i]]
-            if badge then chips[#chips + 1] = badge end
-        end
-    end
-
-    if #chips > 0 then
-        local size = ts * 0.7
-        local spacing = 4 * res
-        local widths = {}
-        local total = 0
-        for i, c in ipairs(chips) do
-            local bw = p:measure(c[1], { size = size, font = "semibold" }) + size * 0.9
-            widths[i] = bw
-            total = total + bw + spacing
-        end
-        local bx = sx - (total - spacing) * 0.5
-        local bh = size + size * 0.55
-        for i, c in ipairs(chips) do
-            draw_badge(p, bx, below, c[1], c[2], size, alpha)
-            bx = bx + widths[i] + spacing
-        end
-        below = below + bh + 4 * res
-    end
-
-    if (cfg.show_debuffs or cfg.show_monster_buffs) and detail_budget > 0 then
-        detail_budget = detail_budget - 1
-        local debuffs, buffs = collect_buffs(entity)
-        local size = ts * 0.62
-        local spacing = 3 * res
-        local row_h = size + size * 0.55
-
-        local function draw_row(list, row_alpha)
-            if #list == 0 then return end
-            local widths = {}
-            local total = 0
-            for i, c in ipairs(list) do
-                local bw = p:measure(c[1], { size = size, font = "semibold" }) + size * 0.9
-                widths[i] = bw
-                total = total + bw + spacing
-            end
-            local bx = sx - (total - spacing) * 0.5
-            for i, c in ipairs(list) do
-                draw_badge(p, bx, below, c[1], c[2], size, alpha * row_alpha, c.mine and cfg.mark_mine)
-                bx = bx + widths[i] + spacing
-            end
-            below = below + row_h + 3 * res
-        end
-
-        draw_row(debuffs, 1.0)
-        draw_row(buffs, 0.85)
-    end
-
+    local s = {
+        entity = entity, id = id, info = info, style = style, alpha = alpha, scale = scale, res = res,
+        x = x, y = y, w = w, h = h, sx = sx, top = y, ts = cfg.text_size * res * (0.82 + 0.18 * style.scale),
+        current = current, max_life = max_life, fraction = fraction, es = es and es.current or 0, es_fraction = es_fraction,
+        ward = ward and ward.current or 0, ward_fraction = ward_fraction, immune = immune,
+    }
+    if cfg.style == "Classic" then draw_classic(p, s, now) else draw_sharp(p, s, now) end
     return true
 end
 
@@ -627,6 +908,9 @@ function on_tick(stage)
     for id in pairs(trails) do
         if not alive[id] then trails[id] = nil end
     end
+    for id in pairs(immune_cache) do
+        if not alive[id] then immune_cache[id] = nil end
+    end
 end
 
 function on_render()
@@ -644,6 +928,7 @@ function on_render()
     local _, screen_h = core.render.screen_size()
     local res = (screen_h or 1080) / 1080
     local now = core.get_update_time() or 0
+    still = core.ui.theme().reduce_motion == true
 
     local drawn = 0
     for _, row in ipairs(tracked) do
@@ -658,6 +943,7 @@ end
 
 function on_area_change()
     info_cache = {}
+    immune_cache = {}
     tracked = {}
     trails = {}
 end
@@ -666,7 +952,7 @@ function on_workspace()
     local kit = core.ui.kit
 
     kit.heading("Health Bars", {
-        subtitle = "Glass bars over monsters with shield, danger tags and buffs",
+        subtitle = "Bars over monsters with shield, attacks, danger tags and buffs",
         icon = icon("heart-pulse") or icon("activity"),
     })
 
@@ -758,6 +1044,14 @@ function on_workspace()
                     local ch, v = kit.toggle("snum", cfg.show_numbers)
                     if ch then cfg.show_numbers = v; save() end
                 end)
+                kit.field("Immune", function()
+                    local ch, v = kit.toggle("simmune", cfg.show_immune)
+                    if ch then cfg.show_immune = v; save() end
+                end, { detail = "Grey striped bar while a monster cannot be damaged" })
+                kit.field("Runic Ward", function()
+                    local ch, v = kit.toggle("sward", cfg.show_ward)
+                    if ch then cfg.show_ward = v; save() end
+                end, { detail = "The blue barrier that takes the damage first" })
                 kit.field("Percent", function()
                     local ch, v = kit.toggle("spct", cfg.show_percent)
                     if ch then cfg.show_percent = v; save() end
@@ -793,10 +1087,26 @@ function on_workspace()
             end)
 
             kit.card("Look", function()
-                kit.field("Frosted glass", function()
-                    local ch, v = kit.toggle("glass", cfg.glass)
-                    if ch then cfg.glass = v; save() end
-                end, { detail = "Blurs the game behind each bar" })
+                kit.field("Style", function()
+                    local ch, i = kit.dropdown("style", STYLES, cfg.style == "Classic" and 2 or 1)
+                    if ch then cfg.style = STYLES[i]; save() end
+                end, { detail = "Sharp has slanted bars, hit flashes and an attack bar" })
+                kit.reveal("sharp", cfg.style ~= "Classic", function()
+                    kit.field("Slim bars for normal and magic", function()
+                        local ch, v = kit.toggle("slim", cfg.slim_small)
+                        if ch then cfg.slim_small = v; save() end
+                    end, { detail = "Without name, numbers and buffs" })
+                    kit.field("Buff icons", function()
+                        local ch, v = kit.toggle("bicons", cfg.buff_icons)
+                        if ch then cfg.buff_icons = v; save() end
+                    end, { detail = "The game's own icons instead of text" })
+                end)
+                kit.reveal("classic", cfg.style == "Classic", function()
+                    kit.field("Frosted glass", function()
+                        local ch, v = kit.toggle("glass", cfg.glass)
+                        if ch then cfg.glass = v; save() end
+                    end, { detail = "Blurs the game behind each bar" })
+                end)
                 kit.field("Glow on rare and unique", function()
                     local ch, v = kit.toggle("glow", cfg.glow)
                     if ch then cfg.glow = v; save() end
