@@ -582,14 +582,16 @@ end
 
 function M.settings(mc, W)
     W.toggle(mc, "troves", "Open Abyssal Troves")
-    W.choice(mc, "trove_rarity", "Min Trove rarity", RARITY)
-    W.toggle(mc, "explore", "Explore for Abyss spawns", "Keeps exploring unexplored tiles until the Abyss map objective is completed")
-    W.toggle(mc, "enter_depths", "Enter Abyssal Depths", "Leaves the map for the depths area and comes back through a portal")
-    W.toggle(mc, "enter_dark_domain", "Enter Dark Domain (boss)")
-    W.toggle(mc, "enter_lightless_void", "Enter Lightless Void (boss)")
-    W.toggle(mc, "full_explore", "Fully explore Abyssal Depths and boss areas")
-    W.toggle(mc, "zone_chests", "Open regular chests in Abyss zones")
-    W.choice(mc, "zone_chest_rarity", "Min chest rarity in Abyss zones", RARITY)
+    core.ui.kit.reveal("abyss_troves", mc.troves == true, function() W.choice(mc, "trove_rarity", "Troves from", RARITY) end)
+    W.toggle(mc, "explore", "Search the map for them", "Until the Abyss objective is done")
+    W.toggle(mc, "enter_depths", "Go into the Abyssal Depths")
+    W.toggle(mc, "enter_dark_domain", "Fight in the Dark Domain", "Boss")
+    W.toggle(mc, "enter_lightless_void", "Fight in the Lightless Void", "Boss")
+    W.toggle(mc, "full_explore", "Explore those areas completely")
+    W.toggle(mc, "zone_chests", "Open normal chests there")
+    core.ui.kit.reveal("abyss_chests", mc.zone_chests == true, function()
+        W.choice(mc, "zone_chest_rarity", "Chests from", RARITY)
+    end)
 end
 
 return M

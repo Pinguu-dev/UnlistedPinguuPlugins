@@ -3,6 +3,7 @@ local Items = require("bot.items")
 local Store = require("bot.store")
 local Stash = require("bot.modules.stash")
 local Atlas = require("bot.atlas")
+local Hideouts = require("bot.hideouts")
 local W = require("bot.waystones")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then EF = nil end
@@ -28,6 +29,14 @@ local M = {
         attempted_cost = 1.5,
         max_delirium = 200,
         jade_only_unlock = false,
+        ritual_tablets = true,
+        ritual_tablet_natural = false,
+        ritual_tablet_roll = false,
+        hideout_min_ex = 0,
+        hideout_unknown = true,
+        hideout_towers = true,
+        hideout_overlay = true,
+        hideout_flip = false,
         exp_mode = "Logbook Farming",
         exp_subarea_policy = "Run If Needed",
         exp_auto_quest = true,
@@ -201,16 +210,19 @@ local function all_tab_names(filter)
 end
 
 local function tab_label(tab)
-    if type(tab) == "table" then return "map page " .. tostring(tab.record) end
+    if type(tab) == "table" then
+        local ok, s = pcall(core.stash.get_tab_state, tab)
+        return ok and type(s) == "table" and s.name and s.name ~= "" and (tostring(s.name) .. " (page " .. tostring(tab.record) .. ")") or ("page " .. tostring(tab.record))
+    end
     return tostring(tab)
 end
 
-local function expand_map_tabs(tabs)
+local function expand_tabs(tabs)
     local out, all = {}, nil
     for _, tab in ipairs(tabs) do
         local okS, s = pcall(core.stash.get_tab_state, tab)
         local pages = {}
-        if okS and type(s) == "table" and s.layout == "list" and not s.hidden and s.record then
+        if okS and type(s) == "table" and (s.layout == "list" or s.layout == "breach") and not s.hidden and s.record then
             if all == nil then
                 local okA, a = pcall(core.stash.get_tab_state)
                 all = okA and type(a) == "table" and a or {}
@@ -220,6 +232,7 @@ local function expand_map_tabs(tabs)
             end
         end
         if #pages > 0 then
+            if s.layout == "breach" then out[#out + 1] = tab end
             for _, p in ipairs(pages) do out[#out + 1] = p end
         else
             out[#out + 1] = tab
@@ -232,7 +245,7 @@ local function withdraw_from(row, tab)
     local okS, state = pcall(core.stash.get_tab_state, tab)
     if okS and type(state) == "table" then
         local target = tab
-        if state.hidden and state.parent then
+        if state.hidden and state.parent and state.layout ~= "breach" then
             target = { record = state.parent }
             local okP, parent = pcall(core.stash.get_tab_state, target)
             if okP and type(parent) == "table" then state = parent end
@@ -257,7 +270,7 @@ local function waystone_tab_names(mc)
         tabs = all_tab_names(function(t) return tostring(t.type or ""):lower():find("map", 1, true) ~= nil end)
     end
     if #tabs == 0 then tabs = all_tab_names(function(t) return not t.remove_only end) end
-    return expand_map_tabs(tabs)
+    return tabs
 end
 
 local function currency_tab_names(ctx)
@@ -272,7 +285,7 @@ end
 
 local function loaded_rows(tabs)
     local out, unloaded = {}, {}
-    for _, tab in ipairs(tabs) do
+    for _, tab in ipairs(expand_tabs(tabs)) do
         local state = core.stash.get_tab_state(tab)
         if state and state.loaded then
             for _, row in ipairs(core.stash.get_items(tab, { details = true }) or {}) do
@@ -296,7 +309,7 @@ local function ensure_tab(ctx, tab, what)
         end
     end
     if state and state.loaded then return nil end
-    if state and not state.shown and not state.hidden then
+    if state and not state.shown and (not state.hidden or state.layout == "breach") then
         if ctx.act.every("device_show_" .. label, 900, ctx.now) then core.stash.show_tab(tab) end
         return "running", "opening " .. what .. " stash tab " .. label
     end
@@ -306,7 +319,7 @@ end
 
 local function ensure_tabs(ctx, tabs, what)
     st.tab_tries = st.tab_tries or {}
-    for _, tab in ipairs(tabs) do
+    for _, tab in ipairs(expand_tabs(tabs)) do
         local key = what .. "|" .. tab_label(tab)
         if (st.tab_tries[key] or 0) < 40 then
             local r, note = ensure_tab(ctx, tab, what)
@@ -580,7 +593,7 @@ local function choose_node(mc, tier)
     end
     local okS, sd = pcall(function() return require("bot.stats").data() end)
     local last = okS and type(sd) == "table" and type(sd.maps) == "table" and sd.maps[1] or nil
-    if last and mc.strategy ~= "Expedition Farmer" and last.reason ~= "map done" and os.time() - (tonumber(last.at) or 0) < 1800 then
+    if last and mc.strategy ~= "Expedition Farmer" and mc.strategy ~= Atlas.HIDEOUT_HUNTER and last.reason ~= "map done" and os.time() - (tonumber(last.at) or 0) < 1800 then
         local bad = tostring(last.name):lower()
         local kept = {}
         for _, n in ipairs(considered) do
@@ -591,6 +604,7 @@ local function choose_node(mc, tier)
     local index_of = {}
     for i, n in ipairs(nodes) do index_of[n.id] = i end
     block_refused(nodes)
+    Hideouts.sync(nodes)
     if mc.strategy and mc.strategy ~= "Default" then
         Trace.log("device choose strategy")
         local okA, pick, why, mode = pcall(Atlas.choose, mc, considered, tier, blacklist)
@@ -599,7 +613,7 @@ local function choose_node(mc, tier)
             core.log_warning("Bot: atlas strategy error: " .. tostring(pick))
         elseif pick then
             local i = index_of[pick.id]
-            if i then return nodes[i], i, #nodes, tostring(why) end
+            if i then return nodes[i], i, #nodes, tostring(why), mode end
         elseif mode == "wait" or mode == "stop" or mode == "ocean" then
             return nil, nil, #nodes, tostring(why), mode
         elseif why then
@@ -843,14 +857,34 @@ local function usable_slots(node, wrow)
     return usable
 end
 
+local function ritual_slots(mc, slots, role)
+    local wanted = role == "tablet" or (role == "ritual" and mc.ritual_tablet_natural == true)
+    local covered = false
+    for _, s in ipairs(slots) do
+        if (s.type .. " " .. s.contains):lower():find("ritual", 1, true) then
+            s.enabled = s.enabled and wanted
+            covered = covered or s.enabled
+        else
+            s.skip_type = "Ritual"
+        end
+    end
+    if wanted and not covered then
+        table.insert(slots, 1, {
+            enabled = true, contains = "", type = "Ritual", blacklist = "", optional = true, roll = mc.ritual_tablet_roll == true, regal = "off",
+        })
+    end
+    return slots
+end
+
 local function tablet_slots_cfg(mc)
     local out = {}
     for _, t in ipairs(mc.tablets or {}) do
         out[#out + 1] = {
             enabled = t.enabled == true, contains = t.contains or "", type = t.type or "Any", blacklist = t.blacklist or "",
-            optional = t.optional ~= false, roll = t.roll ~= false, regal = t.regal or "off",
+            optional = t.optional ~= false, roll = t.roll ~= false, regal = t.regal or "off", number = #out + 1,
         }
     end
+    if st.node and st.node.ritual and mc.ritual_tablets ~= false then return ritual_slots(mc, out, st.node.ritual) end
     return out
 end
 
@@ -880,7 +914,7 @@ end
 local function prepare_tablets(ctx, mc)
     local slots = tablet_slots_cfg(mc)
     st.tablet_plan = {}
-    if not any_tablet_slot(slots) or core.endgame.is_tablet_unlocked() ~= true or st.node.simulacrum or st.node.tablet_slots == 0 then return nil end
+    if st.node.player_hideout or not any_tablet_slot(slots) or core.endgame.is_tablet_unlocked() ~= true or st.node.simulacrum or st.node.tablet_slots == 0 then return nil end
     st.usable = st.usable or usable_slots(st.node, waystone_row(ctx))
     local choices, unloaded, tabs = tablet_choices(ctx, mc, slots, not st.tablet_stash_done)
     local need_stash = false
@@ -895,12 +929,12 @@ local function prepare_tablets(ctx, mc)
     for index, slot in ipairs(slots) do
         local c = choices[index]
         if c == nil then
-            if slot.enabled and not slot.optional then return "fail", "no tablet matches tablet slot " .. index end
+            if slot.enabled and not slot.optional then return "fail", "no tablet matches tablet slot " .. slot.number end
         elseif c.action ~= nil then
             local res, why = apply_actions(ctx, mc, c.candidate.row, "main", { c.action }, W.facts(c.candidate.row).sig)
             if res == "wait" then return "running", "rolling a tablet: " .. tostring(why) end
             if res == "need_stash" and not st.tablet_stash_done then return "stash" end
-            if not slot.optional then return "fail", "no " .. tostring(c.action.name) .. " left to roll a tablet for slot " .. index end
+            if not slot.optional then return "fail", "no " .. tostring(c.action.name) .. " left to roll a tablet for slot " .. slot.number end
         end
     end
     local plan = W.tablet_placement(slots, choices, st.usable)
@@ -927,7 +961,7 @@ local function tablet_stash(ctx, mc)
                         local res, why = withdraw_from(c.candidate.row, c.candidate.tab)
                         if not res then core.log("Bot: tablet withdraw refused: " .. tostring(why)) else st.at = ctx.now end
                     end
-                    return "running", "withdrawing a tablet from " .. tostring(c.candidate.tab)
+                    return "running", "withdrawing a tablet from " .. tab_label(c.candidate.tab)
                 end
             elseif c.action ~= nil then
                 local res, why = apply_actions(ctx, mc, c.candidate.row, "main", { c.action }, W.facts(c.candidate.row).sig)
@@ -1016,6 +1050,7 @@ local D = {
     ensure_tabs = ensure_tabs,
     loaded_rows = loaded_rows,
     withdraw_from = withdraw_from,
+    tab_label = tab_label,
     all_tab_names = all_tab_names,
     list_of = Stash.list_of,
     main_rows = main_rows,
@@ -1044,6 +1079,7 @@ function M.run(ctx)
                 local generic = name:lower():find("map portal", 1, true) ~= nil
                 local finished_here = recent and (name:lower():find(tostring(last.name):lower(), 1, true) or (generic and os.time() - (tonumber(last.at) or 0) < 600))
                 if EF and name:lower():find("kingsmarch", 1, true) and EF.kingsmarch_done() then finished_here = true end
+                if Hideouts.finished_portal(e, name, last and tonumber(last.at)) then finished_here = true end
                 if resume then
                     local path = tostring(e:get_path() or "")
                     local okO, owner = pcall(e.get_portal_owner, e)
@@ -1137,6 +1173,8 @@ function M.run(ctx)
                 biome_id = node.biome_id, tablet_slots = node.tablet_slots, simulacrum = ns.simulacrum == true, nexus = ns.nexus == true,
                 required_tier = node.required_tier, attempted = W.node_attempted(node),
                 no_waystone = EF ~= nil and EF.no_waystone(mc, node) or nil,
+                area = node.area, player_hideout = Hideouts.is_hideout(node), hideout_mod = Hideouts.is_modded(node), reward = Hideouts.reward(node),
+                ritual = mc.strategy == Atlas.RITUAL_FARMER and (mode or (Atlas.is_ritual(node) and "ritual" or "tablet")) or nil,
             }
             if st.node.attempted and W.active_specs(mc, node) ~= (mc.specs or {}) then
                 local alt = best_of(W.active_specs(mc, node), main_rows(ctx), nil, global_words(mc), nil, nil)
@@ -1168,6 +1206,10 @@ function M.run(ctx)
                 return "running", "waiting for the atlas node"
             end
             st.map_inv = (active.waystone_inventory ~= nil and active.waystone_inventory ~= "") and active.waystone_inventory or "Map1"
+            if st.node.player_hideout then
+                core.log("Bot: Player Hideout popup: state=" .. tostring(active.slot_state) .. " waystone inventory=" .. tostring(active.waystone_inventory))
+                if active.slot_state == "loaded" and (active.waystone_inventory or "") == "" then st.node.no_waystone = true end
+            end
             step("prep")
         else
             if timed_out(ctx) then return retry(ctx, "could not select " .. st.node.name) end
@@ -1243,6 +1285,10 @@ function M.run(ctx)
         if res == "fail" then return "fail", note end
         if res then return res, note end
         step("activate_map")
+    end
+    if st.step == "activate_map" and st.node.player_hideout and timed_out(ctx, 15000) then
+        core.log("Bot: the Player Hideout did not open with a waystone (" .. tostring(st.note) .. "), trying without one")
+        step("activate", "trying without a waystone")
     end
     if st.step == "activate_map" then
         if timed_out(ctx, 120000) then return retry(ctx, "activate_map did not finish") end
@@ -1496,6 +1542,7 @@ function M.run(ctx)
             end
             return "running", "waiting for the portal"
         end
+        if not st.portal_since and st.node then Hideouts.entering(st.node) end
         st.portal_since = st.portal_since or ctx.now
         if ctx.now - st.portal_since > 25000 then
             st.portal_since = nil

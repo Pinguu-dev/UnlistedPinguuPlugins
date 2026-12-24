@@ -32,6 +32,7 @@ local KEEP_CLASSES = { Map = "keep_waystones", TowerAugmentation = "keep_tablets
 local MAX_TRIES = 5
 local REQUEST_GAP_MS = 500
 local TAB_LOAD_TIMEOUT_MS = 10000
+local PAGED_LAYOUTS = { map = true, breach = true, unique = true }
 local WISDOM = "Scroll of Wisdom"
 local WISDOM_ID = "Metadata/Items/Currency/CurrencyIdentification"
 local VAAL = "Vaal Orb"
@@ -167,10 +168,10 @@ local function tab_state(t)
     return nil
 end
 
-local function tab_ready(ctx, t, show)
+local function tab_ready(ctx, t, show, paged)
     if st.bad_tab[t.record] then return nil, "stash tab " .. tostring(t.name) .. " does not load" end
     local s = tab_state(t)
-    if s and s.loaded and (not show or s.shown) then
+    if s and (s.loaded or paged) and (not show or s.shown) then
         st.tab_wait[t.record] = nil
         return true
     end
@@ -585,6 +586,15 @@ function M.identify_one(mc)
     return true
 end
 
+local function own_place(row, t)
+    local ok, r = pcall(core.stash.resolve_deposit, row, { affinity = "only" })
+    if not ok or type(r) ~= "table" then return false end
+    for _, target in ipairs(r.targets or {}) do
+        if target.record == t.record then return true end
+    end
+    return false
+end
+
 local function stash_item(ctx, mc, row, all)
     local k = item_key(row)
     local last = st.last_req[k]
@@ -599,7 +609,31 @@ local function stash_item(ctx, mc, row, all)
                 fails[t.record] = true
             else
                 local s = tab_state(t)
-                if not s or not s.loaded then
+                local special = s ~= nil and s.layout ~= nil and s.layout ~= "grid"
+                local paged = special and PAGED_LAYOUTS[s.layout] == true
+                local opts = nil
+                if special and own_place(row, t) then
+                    opts = { affinity = "only" }
+                elseif paged then
+                    local ready, why = tab_ready(ctx, t, true, true)
+                    if ready == false then return "wait", why end
+                    if ready then opts = { affinity = false } end
+                end
+                if opts then
+                    local r, w = core.stash.deposit(row, opts)
+                    if r then
+                        st.last_req[k] = ctx.now
+                        st.tries[k] = (st.tries[k] or 0) + 1
+                        if same and same.record == t.record then same.n = same.n + 1 else st.same[k] = { record = t.record, n = 1 } end
+                        if st.tries[k] >= MAX_TRIES then st.ignored[k] = true end
+                        return "sent", "stashing " .. tostring(row.unique_name or row.name) .. " in " .. tostring(t.name)
+                    end
+                    if w == "cursor_not_empty" then return "wait", "the cursor holds an item" end
+                    ctx.log_once("deposit own " .. tostring(t.name) .. " " .. tostring(w), "Bot: deposit into " .. tostring(t.name) .. " refused: " .. tostring(w))
+                    fails[t.record] = true
+                elseif paged then
+                    fails[t.record] = true
+                elseif not s or not s.loaded then
                     local ready, why = tab_ready(ctx, t, true)
                     if ready ~= nil then return "wait", why end
                 elseif fits(row, t) then

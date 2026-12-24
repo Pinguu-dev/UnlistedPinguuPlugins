@@ -4,8 +4,14 @@ local Act = {}
 
 local INTERACT_RANGE = 8
 local RETRY_MS = 700
+local ENTITY_SHIFT = 3
+local DIRECT_RANGE = 25
+local NO_PROGRESS_MS = 5000
+local SETTLE_MS = 1000
+local CLOSE_AFTER_SENDS = 2
 
 local last = {}
+local approach = {}
 
 function Act.every(key, ms, now)
     local t = last[key]
@@ -16,6 +22,7 @@ end
 
 function Act.reset()
     last = {}
+    approach = {}
 end
 
 local function sane(p)
@@ -89,19 +96,55 @@ function Act.approach(ctx, entity, key, opts)
     opts = opts or {}
     local p = Act.position(entity)
     if not p then return "fail", "gone" end
-    local okP, ip = pcall(entity.get_interaction_point, entity, { radius = 12 })
-    if okP and type(ip) == "table" and ip.nav and ip.status ~= "unreachable" and ip.status ~= "no_grid" then
-        if not ip.in_range then
-            local st, why = Move.to(ctx, ip.nav, key, { near = 1.5, urgent = opts.force })
+    local d = Move.dist(ctx.pos, p)
+    local id = entity:get_id()
+    if approach.key ~= key or approach.id ~= id or ctx.now - approach.seen > 3000 or d < approach.best - 1 then
+        local same = approach.key == key and approach.id == id and Move.dist(approach.at_cell, p) <= ENTITY_SHIFT
+        approach = {
+            key = key, id = id, best = d, at = ctx.now, nav = same and approach.nav or nil, at_cell = same and approach.at_cell or { x = p.x, y = p.y },
+            sends = same and approach.sends or 0, sent_at = same and approach.sent_at or nil, spot = same and approach.spot or nil,
+        }
+    end
+    approach.seen = ctx.now
+    local function walking()
+        if d > DIRECT_RANGE or ctx.now - approach.at <= NO_PROGRESS_MS then return "moving" end
+        approach.at = ctx.now
+        core.log(string.format("Bot: no progress %.0f cells from %s (%s), interacting from here", d, tostring(entity:get_path()), tostring(Move.status)))
+        return "arrived"
+    end
+    if approach.sends >= CLOSE_AFTER_SENDS and entity:get_kind() ~= "portal" then
+        if not approach.spot then
+            approach.spot = core.nav.find_walkable_cell(p.x, p.y, 20, { reachable = true, links = true }) or p
+            local okI, ip = pcall(entity.get_interaction_point, entity, { radius = 12 })
+            ip = okI and type(ip) == "table" and ip or {}
+            core.log(string.format("Bot: %s ignores the click from %.0f cells (%s, in range %s, sight %s), walking up to %d,%d", tostring(entity:get_path()), d, tostring(ip.status),
+                tostring(ip.in_range), tostring(ip.sight_ok), approach.spot.x, approach.spot.y))
+        end
+        if Move.dist(ctx.pos, approach.spot) > 2 and ctx.now - approach.at <= NO_PROGRESS_MS then
+            local st, why = Move.to(ctx, approach.spot, key .. ":close", { near = 2, urgent = opts.force })
             if st == "fail" then return "fail", why end
             if st ~= "arrived" then return "moving" end
+        end
+        return "arrived"
+    end
+    local okP, ip = pcall(entity.get_interaction_point, entity, { radius = 12 })
+    local usable = okP and type(ip) == "table" and ip.nav and ip.status ~= "unreachable" and ip.status ~= "no_grid"
+    if usable or approach.nav then
+        if not (usable and ip.in_range) then
+            approach.nav = approach.nav or ip.nav
+            local st, why = Move.to(ctx, approach.nav, key, { near = 1.5, urgent = opts.force })
+            if st == "fail" then
+                approach.nav = nil
+                return "fail", why
+            end
+            if st ~= "arrived" then return walking() end
         end
     else
         local range = opts.range or INTERACT_RANGE
         if Move.dist(ctx.pos, p) > range then
             local st, why = Move.to(ctx, p, key, { near = range - 2, urgent = opts.force })
             if st == "fail" then return "fail", why end
-            return "moving"
+            return walking()
         end
     end
     return "arrived"
@@ -205,12 +248,18 @@ end
 
 function Act.interact(ctx, entity, key, opts)
     opts = opts or {}
+    if approach.sent_at and approach.key == key and approach.id == entity:get_id() and ctx.now - approach.sent_at < SETTLE_MS then
+        approach.seen = ctx.now
+        return "waiting"
+    end
     local ast, awhy = Act.approach(ctx, entity, key, opts)
     if ast ~= "arrived" then return ast, awhy end
     if ctx.pilot.casting() and not opts.force then return "waiting" end
     if Act.every("interact:" .. key, opts.retry_ms or RETRY_MS, ctx.now) then
         local ok, why = Act.send_interact(entity)
         if not ok then return "waiting", tostring(why) end
+        approach.sent_at = ctx.now
+        approach.sends += 1
         return "sent"
     end
     return "waiting"

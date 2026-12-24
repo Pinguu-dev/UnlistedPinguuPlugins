@@ -29,6 +29,10 @@ local ICON_IGNORE_RADIUS = 20
 local CLOSEST_REACHABLE_LIMIT = 40
 local NEARBY_CAP = 30
 local IDLE_GIVE_UP_MS = 6000
+local WAKE_FAR_MS = 4000
+local PARK_AFTER_MS = 20000
+local PARK_MS = 90000
+local PARK_RANGE = 80
 
 local TILE_RADIUS = {
     ["Metadata/Terrain/Maps/Backwash/Tiles/BackWashBossPool_01.tdt"] = 1,
@@ -222,7 +226,10 @@ local function objectives(ctx)
     if type(list) == "table" then
         local open = 0
         for _, x in ipairs(list) do
-            if not x.completed then open += 1 end
+            if not x.completed then
+                open += 1
+                if x.id == "RareMonsters" then o.rares = true end
+            end
         end
         local done = 0
         Trace.log("clear get_objectives all")
@@ -357,7 +364,7 @@ end
 local function request_completion_mobs(ctx)
     local out, requested = {}, false
     for id, u in pairs(st.uniques) do
-        if not u.skip and not u.child and not ctx.bot.is_ignored(id) then
+        if not u.skip and not u.child and not ctx.bot.is_ignored(id) and not (u.parked and ctx.now < u.parked) then
             local cell, ok = closest_reachable(u, CLOSEST_REACHABLE_LIMIT)
             if ok then
                 u.good_cell, u.good_at = cell, ctx.now
@@ -391,16 +398,20 @@ local function request_boss_hints(ctx)
         for _, id in ipairs(st.hint_tiles) do
             if not st.tiles_done[id] then set[id] = true end
         end
+        local kept = {}
         local seen = {}
         for id in pairs(set) do
             if not seen[id] then
                 seen[id] = true
-                local stack, best, bd = { id }, nil, math.huge
+                local stack, best, bd, keep = { id }, nil, math.huge, nil
                 while #stack > 0 do
                     local cur = table.remove(stack)
                     local t = st.tile_rows[cur]
-                    local d = Move.dist(ctx.pos, t.cell)
-                    if d < bd then best, bd = cur, d end
+                    if not ctx.tasks.blacklist["boss_hint:" .. cur] then
+                        local d = Move.dist(ctx.pos, t.cell)
+                        if d < bd then best, bd = cur, d end
+                        if st.hint_kept and st.hint_kept[cur] then keep = cur end
+                    end
                     for dx = -1, 1 do
                         for dy = -1, 1 do
                             local n = st.tile_at[(t.tx + dx) .. ":" .. (t.ty + dy)]
@@ -411,13 +422,16 @@ local function request_boss_hints(ctx)
                         end
                     end
                 end
+                best = keep or best
                 if best then
+                    kept[best] = true
                     local c = st.tile_rows[best].cell
                     out[#out + 1] = { tile = best, cell = { x = c.x, y = c.y } }
                     if reachable(c, 0) then requested = true end
                 end
             end
         end
+        st.hint_kept = kept
     end
     if st.boss and not st.boss.dead then
         for i, s in ipairs(st.boss.spots or {}) do
@@ -561,6 +575,12 @@ local function is_simulacrum(ctx)
     return tostring(ctx.area:get_id() or ""):find("Delirium_Act1Town", 1, true) == 1
 end
 
+local function rares_needed(ctx)
+    if ctx.cfg.clearing.objectives_only ~= true or map_complete(ctx) then return false end
+    local o = objectives(ctx)
+    return o ~= nil and (o.rares == true or o.boss_done == true)
+end
+
 local function rebuild(ctx)
     local c = ctx.cfg.clearing
     if EXPLORE_AREAS[ctx.area:get_id()] then
@@ -587,7 +607,7 @@ local function rebuild(ctx)
         completion = request_completion_mobs(ctx)
         req.completion = completion
     end
-    if c.kill_rares then req.rares = request_rares(ctx) end
+    if c.kill_rares or rares_needed(ctx) then req.rares = request_rares(ctx) end
     local sp = ctx.bot.by_id.specials
     if sp and sp.stone_hunting() then want_explore = true end
     if want_explore then req.explore = find_explore(ctx) end
@@ -956,7 +976,36 @@ local function run_fight(task, ctx)
         task.state.wander = nil
     end
     if not fighting or dormant then task.state.idle_since = task.state.idle_since or ctx.now end
-    local waking = bossish and (dormant or (task.state.idle_since and ctx.now - task.state.idle_since > 1200 and d <= reach))
+    local idle_ms = task.state.idle_since and ctx.now - task.state.idle_since or 0
+    local own = st.uniques[id]
+    if own and d < PARK_RANGE then
+        local okL, life = pcall(e.get_health, e)
+        life = okL and tonumber(life) or nil
+        if life and own.life and life < own.life then own.tried = 0 end
+        own.life = life or own.life
+        if own.tried_at and ctx.now - own.tried_at < 1000 then own.tried = (own.tried or 0) + ctx.now - own.tried_at end
+        own.tried_at = ctx.now
+    end
+    if bossish and own and (own.tried or 0) > PARK_AFTER_MS then
+        local name, parked = own.name, 0
+        local okM, machine = pcall(e.get_state_machine, e)
+        local states = {}
+        for k, v in pairs(okM and type(machine) == "table" and machine or {}) do states[#states + 1] = tostring(k) .. "=" .. tostring(v) end
+        table.sort(states)
+        core.log(string.format("Bot: %s at %d,%d took no damage: targetable %s, cannot be damaged %s, states %s", tostring(name), p.x, p.y, tostring(targetable),
+            tostring(e:cannot_be_damaged()), table.concat(states, " ")))
+        own.tried = 0
+        for _, u in pairs(st.uniques) do
+            if u.name == name and Move.dist(u, p) < PARK_RANGE then
+                u.parked = ctx.now + PARK_MS
+                parked += 1
+            end
+        end
+        st.req_at = -math.huge
+        core.log("Bot: trying something else first (" .. parked .. " x " .. tostring(name) .. " put off)")
+        return "done", "does not wake up"
+    end
+    local waking = bossish and (dormant or (idle_ms > 1200 and d <= reach) or (idle_ms > WAKE_FAR_MS and Move.dist(ctx.pos, dest) <= 8))
     if waking or (bossish and task.state.wander) then
         local center = p
         local s = st.boss and st.boss.spots and st.boss.spots[1]

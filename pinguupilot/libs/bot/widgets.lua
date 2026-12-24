@@ -4,6 +4,53 @@ local W = {}
 
 local kit = core.ui.kit
 local icons = nil
+local capture = { id = nil, armed = false }
+
+local VK_NAMES = {
+    [0x01] = "Left mouse", [0x02] = "Right mouse", [0x04] = "Middle mouse", [0x05] = "Mouse 4", [0x06] = "Mouse 5",
+    [0x08] = "Backspace", [0x09] = "Tab", [0x0D] = "Enter", [0x10] = "Shift", [0x11] = "Ctrl", [0x12] = "Alt",
+    [0x13] = "Pause", [0x14] = "Caps Lock", [0x20] = "Space", [0x21] = "Page Up", [0x22] = "Page Down", [0x23] = "End",
+    [0x24] = "Home", [0x2D] = "Insert", [0x2E] = "Delete", [0xC0] = "`",
+}
+
+function W.key_name(vk)
+    if not vk or vk == 0 then return "None" end
+    if VK_NAMES[vk] then return VK_NAMES[vk] end
+    if vk >= 0x70 and vk <= 0x87 then return "F" .. (vk - 0x6F) end
+    if (vk >= 0x30 and vk <= 0x39) or (vk >= 0x41 and vk <= 0x5A) then return string.char(vk) end
+    if vk >= 0x60 and vk <= 0x69 then return "Num " .. (vk - 0x60) end
+    return string.format("0x%02X", vk)
+end
+
+function W.key_button(id, vk, set, opts)
+    opts = opts or {}
+    if capture.id == id then
+        if not capture.armed then
+            if not core.input.is_key_down(0x01) then capture.armed = true end
+        elseif core.input.is_key_down(0x1B) then
+            capture.id = nil
+        else
+            for code = 2, 254 do
+                if code ~= 0x1B and core.input.is_key_down(code) then
+                    set(code)
+                    vk = code
+                    capture.id = nil
+                    break
+                end
+            end
+        end
+    end
+    local text = capture.id == id and "Press a key (Esc cancels)" or (opts.prefix or "") .. W.key_name(vk)
+    core.imgui.push_id(id)
+    if kit.button(text, { kind = opts.kind or "secondary", icon = opts.icon }) then
+        capture.id, capture.armed = id, false
+    end
+    core.imgui.pop_id()
+end
+
+function W.key_field(id, label, vk, set, detail)
+    kit.field(label, function() W.key_button(id, vk, set) end, { detail = detail })
+end
 
 function W.icon(name)
     if icons == nil then
@@ -12,6 +59,30 @@ function W.icon(name)
     end
     if name and icons[name] then return name end
     return nil
+end
+
+function W.cfg_key(t, key, label, detail)
+    W.key_field(key, label, t[key], function(vk)
+        t[key] = vk
+        Store.touch()
+    end, detail)
+end
+
+function W.setting_key(el)
+    W.key_button(el:id(), el:get(), function(vk) el:set(vk) end)
+    if el:get() == 0 then return end
+    kit.same_line()
+    core.imgui.push_id(el:id())
+    if kit.button("", { kind = "ghost", icon = "x" }) then el:set(0) end
+    kit.tooltip("Remove the key")
+    core.imgui.pop_id()
+end
+
+function W.setting_toggle(el, label, detail)
+    kit.field(label, function()
+        local ch, v = kit.switch(el:id(), el:get() == true)
+        if ch then el:set(v) end
+    end, { detail = detail })
 end
 
 function W.toggle(t, key, label, detail)

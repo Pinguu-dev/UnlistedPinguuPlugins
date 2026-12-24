@@ -6,6 +6,7 @@ local Travel = require("travel")
 local Registry = require("handlers.registry")
 local Bot = require("bot.init")
 local BotUI = require("bot.ui")
+local Picker = require("bot.picker")
 
 for _, err in ipairs(Registry.Errors) do core.log_warning("Co-Pilot: handler failed to load: " .. err) end
 core.log("Co-Pilot: " .. #Registry.List .. " skill handlers loaded")
@@ -258,7 +259,6 @@ end
 Share.set("config", config)
 publish_values()
 
-local AUTO_OPTIONS = { "Manual only", "Target is a boss", "Target is unique", "Target is rare or better", "Target is magic or better", "Target is normal" }
 local current_rotation = nil
 local edit_rotation_uid = nil
 
@@ -279,10 +279,6 @@ end
 
 local function edited_rotation()
     return find_rotation(edit_rotation_uid) or manual_rotation()
-end
-
-local function ER()
-    return edited_rotation().skills
 end
 
 local function rotation_matches(r, row)
@@ -673,7 +669,7 @@ local function remember_target(target)
     state.target_hp = target.health_percent
 end
 
-local catalog = { by_id = {}, choices = {}, labels = { "Add skill..." }, at = -math.huge }
+local catalog = { by_id = {}, choices = {}, bar = {}, at = -math.huge }
 local info_cache = {}
 
 local bar = { keys = {}, set = nil, parity_set = nil, text = nil }
@@ -691,11 +687,13 @@ end
 local function refresh_bar()
     local keys, names = {}, {}
     local votes = { 0, 0 }
+    catalog.bar = {}
     for _, row in ipairs(core.skill_book.get_bar() or {}) do
         if not row.empty and row.instance_id then
             keys[row.instance_id] = true
             local ks = key_set(row.instance_id)
             local skill = tostring(row.skill or row.name)
+            catalog.bar[skill] = true
             if ks and not skill:find("melee", 1, true) then votes[ks] = votes[ks] + 1 end
             names[#names + 1] = skill .. "=" .. tostring(row.instance_id) .. "<" .. tostring(set_name(ks)) .. ">"
         end
@@ -739,7 +737,7 @@ local function refresh_catalog(now, force)
             end
             entry.rows[#entry.rows + 1] = row
             local tag = row.id
-            if not seen[tag] then
+            if not seen[tag] and row.name:find("%w") and row.name:sub(1, 1) ~= "[" then
                 seen[tag] = true
                 choices[#choices + 1] = { id = row.id, name = row.name }
             end
@@ -760,13 +758,8 @@ local function refresh_catalog(now, force)
         if a.name ~= b.name then return a.name < b.name end
         return (a.set or 0) < (b.set or 0)
     end)
-    local labels = { "Add skill..." }
-    for _, c in ipairs(choices) do
-        labels[#labels + 1] = c.name .. (c.set and ("  <" .. set_name(c.set) .. ">") or "") .. "  (" .. c.id .. ")"
-    end
     catalog.by_id = by_id
     catalog.choices = choices
-    catalog.labels = labels
     if force then info_cache = {} end
 end
 
@@ -1893,6 +1886,7 @@ function on_tick(stage)
     bot_call("hotkey", Bot.poll_hotkey, focused)
     bot_call("remote", Bot.poll_remote, core.get_update_time())
     bot_call("tick", Bot.tick, now)
+    if in_game and not Bot.running then bot_call("pickup", Picker.tick, now, focused) end
     Share.set("alive_at", now)
     Share.set("combat_on", combat_key.on)
     if Share.get("want_values") then
@@ -1974,6 +1968,7 @@ end
 function on_area_change(area)
     tick.busy, tick.action_name = nil, nil
     bot_call("area", Bot.area_change, area)
+    bot_call("pickup area", Picker.on_area)
     check_area(area)
     reset_target()
     reset_run()
@@ -2207,6 +2202,9 @@ function on_render()
         panel:value("Travel", travel_key.on and "ON" or "OFF", { color = travel_key.on and theme.success or theme.muted })
     end
     panel:value("Flasks", flask_key.on and "ON" or "OFF", { color = flask_key.on and theme.success or theme.error })
+    if not Bot.running and Picker.status ~= "off" then
+        panel:value("Auto pickup", Picker.status == "on" and (Picker.count > 0 and Picker.count .. " picked up" or "ON") or Picker.status, { color = Picker.status == "inventory full" and theme.warning or theme.success })
+    end
     panel:text(state.status)
     if state.target_name then
         panel:value("Target", state.target_name)
@@ -2384,44 +2382,55 @@ local function draw_handler(prefix, item)
     end
 end
 
-local function draw_item_options(prefix, item, with_count, in_rotation)
-    kit.text(cd_text(item.id, item.set), { muted = true })
-    kit.field("Weapon set", function()
-        local changed, index = kit.segmented(prefix .. "ws", { "Auto", "I", "II" }, (item.set or 0) + 1)
-        if changed then
-            item.set = index > 1 and (index - 1) or nil
-            dirty = true
-        end
-    end, { detail = "Auto fires on any weapon set. I / II fire only while that set is active and swap to it when 'Swap weapon set' is on" })
-    draw_handler(prefix, item)
+local function draw_cast_options(prefix, item, in_rotation)
     kit.field("Cast on", function()
-        local changed, index = kit.dropdown(prefix .. "tg", TARGET_OPTIONS, item.target or 1, { width = 220 })
+        local changed, index = kit.dropdown(prefix .. "tg", TARGET_OPTIONS, item.target or 1)
         if changed then
             item.target = index
             dirty = true
         end
-    end, { detail = "Handler decides: the handler picks enemy, position or self. In front: a spot just in front of you, towards the target. Away: a spot " .. AWAY_DISTANCE .. " cells away from the target (dash out). My cursor: the ground point under your mouse" })
-    if with_count then
-        kit.field(in_rotation and "Casts in a row" or "Times", function()
-            local changed, v = kit.number(prefix .. "cnt", item.count or 1, { min = 1, max = 10 })
-            if changed then
-                item.count = v
-                dirty = true
-            end
-        end, { detail = in_rotation and "How often it is cast in a row before the rotation moves on (skipped early when it cannot be used)" or "How often the game must start it before the next step" })
-    end
-    kit.field("Key (fallback)", function()
-        local changed, index = kit.dropdown(prefix .. "key", KEY_OPTIONS, item.key or 1, { width = 160 })
+        kit.tooltip("Handler decides: enemy, position or self, whatever fits the skill\nIn front: just in front of you, towards the target\nAway: " .. AWAY_DISTANCE .. " cells away from the target\nMy cursor: the ground under your mouse")
+    end)
+    kit.field(in_rotation and "Casts in a row" or "Times", function()
+        local changed, v = kit.number(prefix .. "cnt", item.count or 1, { min = 1, max = 10 })
+        if changed then
+            item.count = v
+            dirty = true
+        end
+        kit.tooltip(in_rotation and "Then the rotation moves on" or "How often the game must start it before the next step")
+    end)
+    kit.field("Weapon set", function()
+        local changed, index = kit.segmented(prefix .. "ws", { "Any", "I", "II" }, (item.set or 0) + 1)
+        if changed then
+            item.set = index > 1 and (index - 1) or nil
+            dirty = true
+        end
+    end)
+    kit.field("Backup key", function()
+        local changed, index = kit.dropdown(prefix .. "key", KEY_OPTIONS, item.key or 1)
         if changed then
             item.key = index
             dirty = true
         end
-    end, { detail = "Only used while direct casting is blocked" })
-    item.conditions = item.conditions or {}
-    draw_conditions(prefix .. "c", item.conditions)
+        kit.tooltip("Only pressed while direct casting is blocked")
+    end)
+    kit.text(cd_text(item.id, item.set), { muted = true })
 end
 
-local open_skill, open_combo, open_step = nil, nil, nil
+local function draw_item_options(prefix, item, in_rotation)
+    item.conditions = item.conditions or {}
+    draw_conditions(prefix .. "c", item.conditions)
+    kit.separator()
+    kit.grid(2, function(i)
+        if i == 1 then
+            draw_cast_options(prefix, item, in_rotation)
+        else
+            draw_handler(prefix, item)
+        end
+    end, { min = 320 })
+end
+
+local open_combo, open_step = nil, nil
 
 local function handler_badge(item)
     local slot = instances[item.uid]
@@ -2433,126 +2442,41 @@ local function handler_badge(item)
     return name
 end
 
-local function draw_rotation_picker()
-    local cur = edited_rotation()
-    local names, idx = {}, 1
-    for i, r in ipairs(config.rotations) do
-        local tags = {}
-        if r.uid == config.active_rotation then tags[#tags + 1] = "active" end
-        if (r.auto or 0) > 0 then tags[#tags + 1] = "auto: " .. AUTO_OPTIONS[r.auto + 1] end
-        if current_rotation == r then tags[#tags + 1] = "running" end
-        names[i] = (r.name or "Rotation") .. (#tags > 0 and ("  (" .. table.concat(tags, ", ") .. ")") or "")
-        if r == cur then idx = i end
-    end
-    local changed, picked = kit.dropdown("rot_pick", names, idx, { width = 360 })
-    if changed then
-        edit_rotation_uid = config.rotations[picked].uid
-        open_skill = nil
-        cur = edited_rotation()
-    end
-    kit.same_line()
-    if kit.button("New rotation", { icon = "plus" }) then
+local page_ctx = {
+    config = config,
+    catalog = catalog,
+    keys = {},
+    edited = edited_rotation,
+    select = function(uid) edit_rotation_uid = uid end,
+    touch = function() dirty = true end,
+    detect = function() refresh_catalog(core.get_update_time(), true) end,
+    options = function(prefix, item) draw_item_options(prefix, item, true) end,
+    reason = function(item)
+        local slot = instances[item.uid]
+        return slot and slot.inst.lastReason
+    end,
+    add_rotation = function()
         local r = { uid = new_uid(), name = "Rotation " .. (#config.rotations + 1), skills = {}, auto = 0 }
         config.rotations[#config.rotations + 1] = r
         edit_rotation_uid = r.uid
-        open_skill = nil
         dirty = true
-        return cur
-    end
-    if #config.rotations > 1 then
-        kit.same_line()
-        if kit.button("Delete", { kind = "danger", icon = "trash-2" }) then
-            for k, r in ipairs(config.rotations) do
-                if r == cur then
-                    for _, it in ipairs(r.skills) do instances[it.uid] = nil end
-                    table.remove(config.rotations, k)
-                    break
-                end
-            end
-            if config.active_rotation == cur.uid then config.active_rotation = config.rotations[1].uid end
-            if current_rotation == cur then current_rotation = nil end
-            edit_rotation_uid = nil
-            dirty = true
-            return edited_rotation()
-        end
-    end
-    kit.field("Name", function()
-        local c, v = kit.input("rot_name" .. cur.uid, cur.name or "")
-        if c then
-            cur.name = v
-            dirty = true
-        end
-    end)
-    kit.field("Active rotation", function()
-        local c, v = kit.switch("rot_active" .. cur.uid, cur.uid == config.active_rotation)
-        if c and v then
-            config.active_rotation = cur.uid
-            dirty = true
-        end
-    end, { detail = "Used whenever no automatic rotation matches the target. The rotation key cycles through them" })
-    kit.field("Use automatically", function()
-        local c, v = kit.dropdown("rot_auto" .. cur.uid, AUTO_OPTIONS, (cur.auto or 0) + 1)
-        if c then
-            cur.auto = v - 1
-            dirty = true
-        end
-    end, { detail = "Switches to this rotation while the current target matches, e.g. bosses. The first matching rotation in the list wins" })
-    kit.field("Weapon set", function()
-        local c, v = kit.segmented("rot_set" .. cur.uid, { "Keep", "I", "II" }, (tonumber(cur.set) or 0) + 1)
-        if c then
-            cur.set = v - 1
-            dirty = true
-        end
-    end, { detail = "Swaps to this weapon set while this rotation is used against a target" })
-    kit.separator()
-    return cur
-end
-
-local function draw_rotation()
-    draw_rotation_picker()
-    local changed, index = kit.dropdown("add_skill", catalog.labels, 1, { width = 320, search = true })
-    if changed and index > 1 then
-        local choice = catalog.choices[index - 1]
+    end,
+    remove_rotation = function(cur)
+        for _, it in ipairs(cur.skills) do instances[it.uid] = nil end
+        table.remove(config.rotations, table.find(config.rotations, cur))
+        if config.active_rotation == cur.uid then config.active_rotation = config.rotations[1].uid end
+        if current_rotation == cur then current_rotation = nil end
+        edit_rotation_uid = nil
+        dirty = true
+    end,
+    add_skill = function(cur, choice)
         local item = { uid = new_uid(), id = choice.id, name = choice.name, set = choice.set, enabled = true, target = 1, key = 1, conditions = {} }
-        ER()[#ER() + 1] = item
-        open_skill = tostring(item.uid)
+        cur.skills[#cur.skills + 1] = item
         dirty = true
-    end
-    kit.same_line()
-    if kit.button("Re-detect", { icon = "refresh-cw" }) then refresh_catalog(core.get_update_time(), true) end
-    if #ER() == 0 then
-        kit.empty("swords", "No skills yet", "Add skills with 'Add skill...'. Each skill gets a handler that decides when and where to use it; the first usable skill is cast, top to bottom")
-        return
-    end
-    local rows = {}
-    for _, item in ipairs(ER()) do
-        local n = #(item.conditions or {})
-        local slot = instances[item.uid]
-        local ready = slot and slot.inst.lastReason == "ready"
-        rows[#rows + 1] = { key = tostring(item.uid), title = (item.name or item.id) .. (item.set and ("  " .. set_name(item.set)) or "") .. (((item.count or 1) > 1) and ("  x" .. item.count) or ""),
-            detail = tostring(handler_badge(item)) .. "  -  " .. tostring(slot and slot.inst.lastReason or item.id),
-            enabled = item.enabled,
-            badge = n > 0 and (n .. " if") or nil,
-            status = ready and { 90, 220, 130, 255 } or { 255, 170, 60, 255 } }
-    end
-    local ev = kit.sortable("rotation", rows, { open = open_skill, toggle = true, removable = true, body = function(i)
-        draw_item_options("s" .. ER()[i].uid, ER()[i], true, true)
-    end })
-    if ev then
-        if ev.kind == "move" then
-            local it = table.remove(ER(), ev.from)
-            table.insert(ER(), ev.to, it)
-        elseif ev.kind == "toggle" then
-            ER()[ev.index].enabled = ev.value
-        elseif ev.kind == "open" then
-            open_skill = (open_skill ~= ev.key) and ev.key or nil
-        elseif ev.kind == "remove" then
-            local it = table.remove(ER(), ev.index)
-            if it then instances[it.uid] = nil end
-        end
-        dirty = true
-    end
-end
+        return item
+    end,
+    forget = function(item) instances[item.uid] = nil end,
+}
 
 local function draw_steps(combo)
     combo.steps = combo.steps or {}
@@ -2564,7 +2488,7 @@ local function draw_steps(combo)
     end
     if #rows > 0 then
         local ev = kit.sortable("steps" .. combo.uid, rows, { open = open_step, removable = true, body = function(j)
-            draw_item_options("st" .. combo.steps[j].uid, combo.steps[j], true)
+            draw_item_options("st" .. combo.steps[j].uid, combo.steps[j])
         end })
         if ev then
             if ev.kind == "move" then
@@ -2579,11 +2503,8 @@ local function draw_steps(combo)
             dirty = true
         end
     end
-    local labels = { "Add step..." }
-    for i = 2, #catalog.labels do labels[i] = catalog.labels[i] end
-    local changed, index = kit.dropdown("add_step" .. combo.uid, labels, 1, { width = 320, search = true })
-    if changed and index > 1 then
-        local choice = catalog.choices[index - 1]
+    local choice = require("combatpage").picker("combo" .. combo.uid, "Add step", combo.name or "Combo", catalog, combo.steps, page_ctx.detect)
+    if choice then
         combo.steps[#combo.steps + 1] = { uid = new_uid(), id = choice.id, name = choice.name, set = choice.set, count = 1, target = 1, key = 1, conditions = {} }
         dirty = true
     end
@@ -2634,31 +2555,14 @@ local function draw_combos()
     end
 end
 
-local function draw_handlers_tab()
-    kit.markdown("Every skill runs through a **handler**: `canUse(target)` decides if it may fire, `use(target, location)` casts it, `updateTarget`, `onPulse` and `onSkillExecute` run every tick. Handlers live in `plugins\\copilot\\libs\\handlers\\`. Your own go to `libs\\handlers\\custom\\` and are listed in `custom\\list.lua`; copy `CustomExampleSkillHandler.lua` to start. Files reload on save.", { muted = true })
-    if #Registry.Errors > 0 then
-        kit.callout("error", table.concat(Registry.Errors, "\n"), { title = "Handlers that failed to load" })
-    end
-    local rows = {}
-    for _, h in ipairs(Registry.List) do
-        rows[#rows + 1] = { h.shortName or "?", Registry.NameOf(h) or "?", h.description or "" }
-    end
-    kit.table("handler_list", { "Handler", "File", "What it does" }, rows, { weights = { 2, 3, 6 } })
-end
-
 local tab = 1
 local page = 1
-local settings_shown = false
+local settings_hidden = false
 
-local SETTING_GROUP = { grace = "flasks", life_on = "flasks", life_pct = "flasks", use_es = "flasks", mana_on = "flasks", mana_pct = "flasks", life_spam = "flasks", mana_spam = "flasks", spam_when = "flasks", spam_range = "flasks", spam_ms = "flasks", check_buff = "flasks", flask_key = "flasks", flask_mode = "flasks", orb_key = "orb", orb_roll = "orb", orb_roll_to = "orb", orb_stop = "orb" }
-
-local function show_settings(group)
-    if settings_shown == group then return end
-    settings_shown = group
-    for k, el in pairs(s) do
-        local g = SETTING_GROUP[k] or "settings"
-        pcall(el.set_visible, el, group ~= nil and g == group)
-    end
+local function hide_standard_settings()
+    if settings_hidden then return end
+    settings_hidden = true
+    for _, el in pairs(s) do el:set_visible(false) end
 end
 
 function on_workspace()
@@ -2666,52 +2570,49 @@ function on_workspace()
     local pch, pi = kit.segmented("copilot_page", { "Combat", "Map Bot" }, page)
     if pch then page = pi end
     kit.space(6)
-    show_settings(page == 1 and (tab == 4 and "flasks" or tab == 5 and "orb" or tab == 6 and "settings") or nil)
+    hide_standard_settings()
     if page == 2 then
         bot_call("page", BotUI.workspace)
         return
     end
-    kit.grid(4, function(i)
-        if i == 1 then
-            kit.stat("Combat", combat_key.on and "ON" or "OFF", { icon = "swords" })
-        elseif i == 2 then
-            kit.stat("Travel", travel_key.on and "ON" or "OFF", { icon = "move" })
-        elseif i == 3 then
-            kit.stat("Status", state.status, { icon = "activity" })
-        else
-            kit.stat("Casting", cast.blocked and "blocked" or "direct", { icon = "zap" })
-        end
-    end, { min = 160 })
+    local CombatPage = require("combatpage")
+    page_ctx.keys[1] = { name = "Combat", on = combat_key.on }
+    page_ctx.keys[2] = { name = "Travel", on = travel_key.on }
+    page_ctx.keys[3] = { name = "Flasks", on = flask_key.on }
+    page_ctx.status = tostring(state.status)
+    CombatPage.header(page_ctx)
     if cast.blocked then
         kit.callout("warning", "Direct casting is refused right now: " .. tostring(cast.blocked) .. ". Skills and steps with a fallback key are pressed instead.", { title = "Direct casting blocked" })
     end
-    local _, t = kit.tabs("tabs", { "Rotation", "Combos", "Handlers", "Flasks", "Orbwalker", "Settings" }, tab)
+    local _, t = kit.tabs("tabs", { "Rotation", "Combos", "Flasks", "Orbwalker", "Settings" }, tab)
     tab = t
-    show_settings(tab == 4 and "flasks" or tab == 5 and "orb" or tab == 6 and "settings" or nil)
-    if tab >= 4 then
-        local hint = {
-            [4] = "Flask key, flask mode, thresholds and flask spam are below.",
-            [5] = "Hold the Orbwalker key to walk to the cursor; your rotation keeps casting when the combat key is on.",
-            [6] = "General, Hotkeys, Targeting and Overlay settings are below.",
-        }
-        kit.text(hint[tab], { muted = true })
+    if tab == 3 then
+        require("flaskpage").draw(s)
         if dirty then save() end
         return
     end
-    local titles = {
-        "Rotations: used while no combo runs",
-        "Combos: checked before the rotation, steps run strictly in order",
-        "Handlers: " .. #Registry.List .. " loaded",
-    }
-    kit.card(titles[tab] or titles[1], function()
-        if tab == 1 then
-            draw_rotation()
-        elseif tab == 2 then
-            draw_combos()
-        else
-            draw_handlers_tab()
+    if tab == 4 then
+        require("orbpage").draw(s, orb.held, combat_key.on)
+        if dirty then save() end
+        return
+    end
+    if tab == 5 then
+        require("settingspage").draw(s)
+        if dirty then save() end
+        return
+    end
+    if tab == 1 then
+        if #Registry.Errors > 0 then
+            kit.callout("error", table.concat(Registry.Errors, "\n"), { title = "Skill handlers that failed to load" })
         end
-    end)
+        page_ctx.combat_on = combat_key.on
+        page_ctx.running = current_rotation or manual_rotation()
+        page_ctx.order = s.rotation_mode:get() == 0 and "Goes through the list from top to bottom, then starts over. Drag to reorder."
+            or "The highest ready skill is always cast first. Drag to reorder."
+        CombatPage.rotation(page_ctx)
+    else
+        kit.card("Combos: checked before the rotation, steps run strictly in order", draw_combos)
+    end
     if dirty then save() end
 end
 

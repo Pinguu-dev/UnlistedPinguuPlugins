@@ -102,7 +102,7 @@ end
 function Tasks.collect(modules, ctx)
     local list = {}
     for _, m in ipairs(modules) do
-        if m.propose and ctx.enabled(m) then
+        if m.propose and ctx.allows(m) then
             local out = {}
             Trace.log("propose " .. tostring(m.id))
             local ok, err = pcall(m.propose, ctx, out)

@@ -1,0 +1,10 @@
+id = "buildadvisor"
+name = "Build Advisor"
+version = "1.0.0"
+author = "Pinguu"
+description = "Shows your whole build, finds its problems, tests upgrades with Path of Building and hands everything to an AI."
+icon = "bot"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 100

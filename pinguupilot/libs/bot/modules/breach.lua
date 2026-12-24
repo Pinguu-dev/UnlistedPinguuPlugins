@@ -383,12 +383,12 @@ function M.run(task, ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "clear_breaches", "Clear breaches", "Start and clear expanding breaches")
-    W.choice(mc, "prioritize_clearing", "Prioritize clearing", { "Disabled", "Loot At Feet", "Loot After" },
-        "Disabled: no prioritization. Loot At Feet: only pick up items already at your feet while the breach expands. Loot After: loot after the breach")
-    W.toggle(mc, "centric", "Use centric multiplier", "Prefer mobs near the breach center over the edge where mobs keep spawning")
-    W.toggle(mc, "clear_hives", "Clear hives", "Breach chests and the Breach Stabiliser of a Hive Fortress")
-    W.toggle(mc, "open_chests", "Open breach chests", "Open breach chests (part of clearing hives)")
+    W.toggle(mc, "clear_breaches", "Open and clear breaches")
+    W.choice(mc, "prioritize_clearing", "Loot while it is open", { "Disabled", "Loot At Feet", "Loot After" },
+        "Disabled = as always, At Feet = only what is right there, After = when the breach is over")
+    W.toggle(mc, "centric", "Middle first", "Kills near the middle before the edge")
+    W.toggle(mc, "clear_hives", "Do Hive Fortresses", "With their chests and the Breach Stabiliser")
+    W.toggle(mc, "open_chests", "Open breach chests")
 end
 
 return M

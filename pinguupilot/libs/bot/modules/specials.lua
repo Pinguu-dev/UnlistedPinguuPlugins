@@ -168,8 +168,48 @@ local function oracle_pending(ctx, waited)
     return true
 end
 
+local function state_of(e, key)
+    local ok, sm = pcall(e.get_state_machine, e)
+    if ok and type(sm) == "table" then return sm[key] end
+    return nil
+end
+
+local TOWER_BEACON = "Metadata/MiscellaneousObjects/Endgame/TowerCompletion"
+
+local function tower_beacons()
+    return core.object_manager.get_entities({ path_contains = TOWER_BEACON, sleeping = true }) or {}
+end
+
+local function tower_pending(ctx, waited)
+    if AREAS[tostring(ctx.area:get_id() or "")] ~= "Tower" or st.tower_done then return false end
+    local present = false
+    for _, e in ipairs(tower_beacons()) do
+        present = true
+        if state_of(e, "active") == 1 then
+            st.tower_done = true
+            core.log("Bot: Precursor Beacon active, the tower is done")
+            return false
+        end
+        local p = e:get_position()
+        if p and not st.tower_logged then
+            st.tower_logged = true
+            core.log(string.format("Bot: Precursor Beacon at %d,%d, %.0f cells away, targetable %s", p.x, p.y, Move.dist(ctx.pos, p), tostring(e:is_targetable())))
+        end
+    end
+    local clear = ctx.bot.by_id.clear
+    local searched = waited > STONE_LOOK_MS and not present and clear ~= nil and clear.explore_exhausted()
+    if waited > STONE_LIMIT_MS or searched then
+        st.tower_done = true
+        core.log("Bot: Precursor Beacon " .. (present and "could not be activated" or "not found") .. ", leaving without it")
+        return false
+    end
+    st.stone_hunt = not present and waited > 2000
+    return true
+end
+
 function M.stone_pending(ctx, done_since)
     if oracle_pending(ctx, ctx.now - done_since) then return true end
+    if tower_pending(ctx, ctx.now - done_since) then return true end
     if st.wisp_map == nil then
         local ok, saved = pcall(core.storage.get, "wisp_map")
         st.wisp_map = ok and type(saved) == "table" and saved.wisps == true and saved.area ~= "MapDerelictMansion" and saved.area == ctx.area:get_id() and os.time() - (tonumber(saved.at) or 0) < 3600
@@ -217,12 +257,6 @@ end
 function M.settings(mc, W)
     W.choice(mc, "sim_first", "Simulacrum: first shard", SIM_CHOICES, "Escalation shard activated between waves")
     W.choice(mc, "sim_second", "Simulacrum: second shard", SIM_CHOICES)
-end
-
-local function state_of(e, key)
-    local ok, sm = pcall(e.get_state_machine, e)
-    if ok and type(sm) == "table" then return sm[key] end
-    return nil
 end
 
 local function map_complete()
@@ -607,12 +641,13 @@ function MAP.VaalFoundry(ctx, out)
 end
 
 function MAP.Tower(ctx, out)
-    for _, beacon in ipairs(by_path("Metadata/MiscellaneousObjects/Endgame/TowerCompletion")) do
+    if not map_complete() then return end
+    for _, beacon in ipairs(tower_beacons()) do
         if state_of(beacon, "active") ~= 1 then
             if targetable(beacon) then
-                use(out, beacon, "Interacting with Precursor Beacon")
+                use(out, beacon, "Interacting with Precursor Beacon", { urgent = true })
             else
-                live(out, "tower_beacon", nav_of(beacon), "Moving to Precursor Beacon", 3)
+                live(out, "tower_beacon", nav_of(beacon), "Moving to Precursor Beacon", 3, { urgent = true })
             end
             return
         end
@@ -627,7 +662,7 @@ function MAP.InitialTower(ctx, out)
             use(out, d, "Talking to Doryani", { talk = true })
         end
     end
-    for _, beacon in ipairs(by_path("Metadata/MiscellaneousObjects/Endgame/TowerCompletion")) do
+    for _, beacon in ipairs(by_path(TOWER_BEACON)) do
         if targetable(beacon) then use(out, beacon, "Interacting with Precursor Beacon") end
     end
 end

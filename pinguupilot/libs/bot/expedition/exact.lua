@@ -97,7 +97,7 @@ function X.start(plan, params, worth, check_cells)
         if fresh then targets[#targets + 1] = { x = t.x, y = t.y, v = v } end
     end
     table.sort(targets, function(a, b) return a.v > b.v end)
-    while #targets > 128 do targets[#targets] = nil end
+    while #targets > 256 do targets[#targets] = nil end
     if #targets == 0 or budget == 0 then return nil, "nothing to improve" end
     for i, t in ipairs(targets) do values[i] = t.v end
     local cells, chain = graph(targets, params, plan.placements)

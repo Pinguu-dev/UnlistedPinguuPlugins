@@ -73,6 +73,27 @@ function Items.icon(row)
     return icons[id] or nil
 end
 
+local base_arts = {}
+local base_art_at = -1
+
+function Items.base_art(name)
+    if base_arts[name] ~= nil then return base_arts[name] or nil end
+    local now = core.get_update_time()
+    if now == base_art_at then return nil end
+    base_art_at = now
+    base_arts[name] = false
+    local ok, list = pcall(core.data.find, "BaseItemTypes", name, 20)
+    for _, r in ipairs(ok and type(list) == "table" and list or {}) do
+        local id = r.Name == name and r.ItemVisualIdentity or nil
+        if id then
+            local art = core.data.get("ItemVisualIdentity" .. (tonumber(id) and "#" or ":") .. tostring(id))
+            base_arts[name] = art and art.DDSFile or false
+            break
+        end
+    end
+    return base_arts[name] or nil
+end
+
 function Items.tier(row)
     if row and tostring(row.class or "") == "Map" then
         local ok, info = pcall(core.endgame.get_waystone_info, row)

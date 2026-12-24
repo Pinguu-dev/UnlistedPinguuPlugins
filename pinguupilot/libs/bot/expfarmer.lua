@@ -487,7 +487,7 @@ local function ensure_logbook(ctx, mc, D)
                 local res, why = D.withdraw_from(s.row, s.tab)
                 if not res then core.log("Bot: logbook withdraw refused: " .. tostring(why)) end
             end
-            return "running", "withdrawing an Expedition Logbook from " .. tostring(s.tab)
+            return "running", "withdrawing an Expedition Logbook from " .. D.tab_label(s.tab)
         end
     end
     local names = {}

@@ -13,11 +13,16 @@ local M = {
     defaults = {
         enabled = true,
         apply_filter = false,
+        gold_pickup = true,
         gold = 300,
         radius = 0,
         min_value = 0,
         overlay = true,
         uniques_all = true,
+        auto_pick = true,
+        auto_key = 0x76,
+        auto_range = 18,
+        auto_attack = false,
         rules = {
             R({ "StackableCurrency", "UncutReservationGemStackable", "UncutSkillGemStackable", "UncutSupportGemStackable" }),
             R({ "QuestItem", "Jewel", "MapFragment", "Omen", "PinnacleKeyStackable", "UniqueFragment", "TowerAugmentation",
@@ -34,6 +39,7 @@ local M = {
 M.keep_on_resume = true
 
 local SCAN_MS = 300
+local REWARD_RANGE = 40
 local BOSS_SCAN_MS = 1000
 local MAX_TRIES = 8
 local PICKUP_RANGE = 14
@@ -82,20 +88,38 @@ local function pos_of(e)
     return nil
 end
 
-function M.wanted(e, mc)
+function M.reward_zone(p)
+    local old = {}
+    for _, e in ipairs(core.object_manager.get_entities({ kind = "item" }) or {}) do
+        local id = e:get_id()
+        if id then old[id] = true end
+    end
+    st.zone = { x = p.x, y = p.y, old = old }
+end
+
+local function in_reward_zone(e, id)
+    local z = st.zone
+    if not z or not id or z.old[id] then return false end
+    local p = pos_of(e)
+    return p ~= nil and dist(p, z) <= REWARD_RANGE
+end
+
+function M.wanted(e, mc, reward)
     local id = e:get_id()
     local v = id and st.verdict[id]
-    if v ~= nil then return v.want, v end
+    if v ~= nil and (v.want or not reward) then return v.want, v end
     local row = e:get_item()
     if not row then return false end
     local item = Items.normalize(row, (mc.min_value or 0) > 0)
     local want, why, gold = false, nil, false
     if is_gold(row) then
         gold = true
-        want = mc.gold_pickup ~= false and (row.stack or 0) >= math.max(1, mc.gold or 1)
+        want = mc.gold_pickup and (row.stack or 0) >= math.max(1, mc.gold or 1)
         why = "gold"
     else
-        if mc.uniques_all ~= false and item.rarity == "unique" then
+        if reward then
+            want, why = true, "hideout reward"
+        elseif mc.uniques_all ~= false and item.rarity == "unique" then
             want, why = true, "unique"
         elseif (mc.min_value or 0) > 0 and (item.value or 0) >= mc.min_value then
             want, why = true, "value"
@@ -113,6 +137,19 @@ local function fits(item)
     local ok, cell, why = pcall(core.inventory.find_space, item.width or 1, item.height or 1, "main")
     if not ok then return true end
     return cell ~= nil or why ~= nil
+end
+
+M.fits = fits
+
+function M.pickable(e, id, mc, reward)
+    local ls = e:get_loot_state()
+    if ls and ls.can_loot == false then return nil end
+    if mc.apply_filter and not reward then
+        local f = e:get_loot_filter()
+        if f and f.hidden == true then return nil end
+    end
+    local want, v = M.wanted(e, mc, reward)
+    return want and v or nil
 end
 
 local function stat(me, key)
@@ -221,21 +258,11 @@ local function scan(ctx, mc)
     local found, golds = {}, {}
     for _, e in ipairs(list) do
         local id = e:get_id()
-        local ls = e:get_loot_state()
-        local hidden = false
-        if mc.apply_filter then
-            local f = e:get_loot_filter()
-            hidden = f ~= nil and f.hidden == true
-        end
-        if id and (not ls or ls.can_loot ~= false) and not hidden then
-            local want, v = M.wanted(e, mc)
-            if want then
-                local p = pos_of(e)
-                if p then
-                    local row = { id = id, x = p.x, y = p.y, name = v.name, why = v.why, value = v.item and v.item.value, item = v.item, gold = v.gold }
-                    if v.gold then golds[#golds + 1] = row else found[#found + 1] = row end
-                end
-            end
+        local v = id and M.pickable(e, id, mc, in_reward_zone(e, id))
+        local p = v and pos_of(e)
+        if p then
+            local row = { id = id, x = p.x, y = p.y, name = v.name, why = v.why, value = v.item and v.item.value, item = v.item, gold = v.gold }
+            if v.gold then golds[#golds + 1] = row else found[#found + 1] = row end
         end
     end
     local shown = {}
@@ -300,6 +327,7 @@ function M.propose(ctx, out)
     restore_memory(ctx)
     if ctx.now - st.at >= SCAN_MS then
         st.at = ctx.now
+        M.check_pending(ctx)
         scan(ctx, mc)
         save_memory(ctx)
     end
@@ -362,6 +390,24 @@ function M.inventory_full()
     return st.full
 end
 
+local function picked_up(ctx, id)
+    local item = st.pending and st.pending[id]
+    if not item then return end
+    st.pending[id] = nil
+    st.used[id] = true
+    ctx.bot.note_loot(item.value)
+    core.log("Bot: picked up " .. (item.stack > 1 and (item.stack .. "x ") or "") .. item.name)
+end
+
+local function check_pending(ctx)
+    for id, item in pairs(st.pending or {}) do
+        local e = core.object_manager.get_entity(id)
+        if not e or e:get_kind() ~= "item" then
+            if ctx.now - item.at < 5000 then picked_up(ctx, id) else st.pending[id] = nil end
+        end
+    end
+end
+
 local function run_item(task, ctx)
     local e = core.object_manager.get_entity(task.entity_id)
     if not e or e:get_kind() ~= "item" then
@@ -374,13 +420,16 @@ local function run_item(task, ctx)
             return "running", "walking back to " .. tostring(task.data.name)
         end
         st.used[task.entity_id] = true
-        if task.state.tries and task.state.tries > 0 then ctx.bot.note_loot(task.value) end
+        picked_up(ctx, task.entity_id)
         return "done", "picked up"
     end
     if task.data and task.data.item and not fits(task.data.item) then return "fail", "does not fit" end
     task.state.tries = task.state.tries or 0
     local res, why = ctx.act.pickup(ctx, e, task.key)
     if res == "sent" then
+        local row = e:get_item()
+        st.pending = st.pending or {}
+        st.pending[task.entity_id] = { name = tostring(task.data and task.data.name), value = task.value, stack = row and tonumber(row.stack) or 1, at = ctx.now }
         task.state.tries = task.state.tries + 1
         if task.state.tries > MAX_TRIES then
             st.used[task.entity_id] = true
@@ -547,6 +596,8 @@ local function run_bossloot(task, ctx)
     if res == "arrived" then return "running", "waiting for boss loot (limit " .. left .. ")" end
     return "running", "going to the boss location (limit " .. left .. ")"
 end
+
+M.check_pending = check_pending
 
 function M.run(task, ctx)
     if task.kind == "bossloot" then return run_bossloot(task, ctx) end

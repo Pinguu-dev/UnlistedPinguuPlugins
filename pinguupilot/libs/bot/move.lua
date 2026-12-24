@@ -185,7 +185,7 @@ function Move.issue(cell)
     return ok, why
 end
 
-local function request_path(from, to, key)
+local function request_path(from, to, key, plain)
     from = core.nav.find_walkable_cell(from.x, from.y, 10) or from
     local dest = core.nav.find_walkable_cell(to.x, to.y, 20, { reachable = true, links = true })
         or core.nav.find_walkable_cell(to.x, to.y, 45, { reachable = true, links = true })
@@ -195,6 +195,7 @@ local function request_path(from, to, key)
         or core.nav.find_walkable_cell(to.x, to.y, 30)
         or to
     local opts = { replaces = job }
+    if stuck_level > 0 and not plain then opts.live_blockers = true end
     if Move.avoid_danger then opts.avoid_danger = { cost = 3000 } end
     local j, why = core.nav.find_way_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, opts)
     if not j and opts.avoid_danger then
@@ -241,7 +242,7 @@ local function request_path(from, to, key)
     end
     job = j
     if not goal or goal.key ~= key then Move.wait_since = nil end
-    goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest }
+    goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, live = opts.live_blockers }
     path, waypoint = nil, nil
     return true
 end
@@ -304,6 +305,10 @@ local function poll_path()
             local ok = request_path(goal.from or goal, goal, goal.key)
             if ok and goal then goal.stale_retries = n end
             Move.status = "path went stale, searching again"
+            return
+        end
+        if goal and goal.live and w ~= "stale" and w ~= "cancelled" and request_path(goal.from or goal, goal, goal.key, true) then
+            Move.status = "searching without live obstacles (" .. w .. ")"
             return
         end
         if goal and not goal.retried and (w:find("goal_not_walkable", 1, true) or w:find("start_not_walkable", 1, true)) then
@@ -402,6 +407,34 @@ local function lookahead(pos)
     return path[pick]
 end
 
+local CREEP_CELLS = 15
+local CREEP_MS = 8000
+local CREEP_FAR = 30
+local creep = nil
+
+local function check_creep(ctx, now, pos, cell, key)
+    if not creep or creep.key ~= key or dist(pos, creep) >= CREEP_CELLS or dist(pos, cell) < CREEP_FAR or now - creep.seen > 2000 then
+        creep = { key = key, x = pos.x, y = pos.y, at = now, seen = now, level = 0 }
+        return nil
+    end
+    creep.seen = now
+    if now - creep.at < CREEP_MS * (creep.level + 1) then return nil end
+    creep.level += 1
+    core.log(string.format("Bot: no way forward at %.0f,%.0f towards %.0f,%.0f, try %d", pos.x, pos.y, cell.x, cell.y, creep.level))
+    if creep.level == 1 then
+        stuck_level = 1
+        return goal and request_path(pos, goal, goal.key) and "repath" or nil
+    elseif creep.level == 2 then
+        local a = math.random() * math.pi * 2
+        local c = core.nav.find_walkable_cell(pos.x + math.cos(a) * CREEP_FAR, pos.y + math.sin(a) * CREEP_FAR, CREEP_CELLS, { reachable = true })
+        if c then Move.roll(ctx, c) end
+        stuck_level = 1
+        return goal and request_path(c or pos, goal, goal.key) and "repath" or nil
+    end
+    creep = nil
+    return "stuck"
+end
+
 local function check_stuck(now, pos)
     if not anchor or dist(pos, anchor) >= STUCK_CELLS then
         anchor = { x = pos.x, y = pos.y, at = now }
@@ -484,7 +517,7 @@ end
 
 function Move.sprint_stop(why)
     if not sprint.on then return end
-    local ok, r = pcall(core.movement.set_sprint_held, false, { force = true })
+    local ok, r = pcall(core.movement.set_sprint_held, false, { force = true, queued = true })
     if sprint.key then
         core.combat.release_skill(sprint.key, { queued = true })
         sprint.key = nil
@@ -554,7 +587,7 @@ local function sprint_step(ctx, pos, target, cell, ev)
             return true
         end
         if not sprint.seen and ctx.now - sprint.started_at < (s.can_sprint and SPRINT_START_MS * 2 or SPRINT_START_MS) then
-            if s.held == false then pcall(core.movement.set_sprint_held, true, { force = true }) end
+            if s.held == false and ctx.act.every("sprint_hold", 150, ctx.now) then pcall(core.movement.set_sprint_held, true, { force = true, queued = true }) end
             return true
         end
         if not sprint.seen then
@@ -577,7 +610,7 @@ local function sprint_step(ctx, pos, target, cell, ev)
     local leg = sprint_leg(pos)
     if not leg then return false end
     if not Move.roll(ctx, leg, 350, true, true) then return false end
-    local okH, r = pcall(core.movement.set_sprint_held, true, { force = true })
+    local okH, r = pcall(core.movement.set_sprint_held, true, { force = true, queued = true })
     if not (okH and r) then
         if sprint.key then core.combat.release_skill(sprint.key, { queued = true }) end
         sprint.key = nil
@@ -616,6 +649,18 @@ function Move.to(ctx, cell, key, opts)
         return "moving"
     end
     if not goal or goal.key ~= key or dist(goal, cell) > REPATH_GOAL_SHIFT or (path and select(2, segment_nearest(pos)) > REPATH_DRIFT) then
+        local rq = Move.requests
+        if not rq or rq.key ~= key or now - rq.at > 5000 then
+            rq = { key = key, at = now, n = 0 }
+            Move.requests = rq
+        end
+        rq.n += 1
+        if rq.n == 15 then
+            core.log(string.format("Bot: path to %s asked 15 times in %.1f s: from %.0f,%.0f to %.0f,%.0f, goal %s, off the path by %s, path %s", tostring(key), (now - rq.at) / 1000,
+                pos.x, pos.y, cell.x, cell.y, goal and (tostring(goal.key) .. " " .. goal.x .. "," .. goal.y) or "none",
+                path and string.format("%.0f", select(2, segment_nearest(pos))) or "-",
+                path and path[1] and (#path .. " cells, first " .. path[1].x .. "," .. path[1].y .. (path[1].via and " via" or "")) or "-"))
+        end
         local ok, why = request_path(pos, cell, key)
         if not ok then
             Move.status = "path refused: " .. tostring(why)
@@ -662,7 +707,7 @@ function Move.to(ctx, cell, key, opts)
         return "moving"
     end
     Move.wait_since = nil
-    local stuck = check_stuck(now, pos)
+    local stuck = check_creep(ctx, now, pos, cell, key) or check_stuck(now, pos)
     if stuck == "stuck" then
         Move.reset()
         return "fail", "stuck"

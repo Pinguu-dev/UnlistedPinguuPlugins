@@ -496,6 +496,7 @@ end
 
 local function tablet_unfit(slot, row)
     if not covers_type(slot, row) then return "The slot is for " .. tostring(slot.type) end
+    if slot.skip_type and covers_type({ type = slot.skip_type }, row) then return slot.skip_type .. " tablets are saved for other maps" end
     local want = W.words(slot.contains)
     if row.rarity == "unique" then
         local uname = tostring(row.unique_name or row.name or ""):lower()

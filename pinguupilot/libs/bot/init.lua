@@ -3,6 +3,7 @@ local Store = require("bot.store")
 local Tasks = require("bot.tasks")
 local Move = require("bot.move")
 local Act = require("bot.act")
+local Objectives = require("bot.objectives")
 local okP, Patterns = pcall(require, "bot.evade.runner")
 if not okP then
     core.log_warning("Bot: evade patterns unavailable: " .. tostring(Patterns))
@@ -13,7 +14,7 @@ local Bot = {}
 
 Bot.MODULE_FILES = {
     "clear", "loot", "chests", "breakables", "shrines", "strongbox", "essence", "breach", "ritual", "expedition", "abyss", "delirium",
-    "exiles", "monoliths", "remnants", "doors", "transitions", "checkpoints", "waypoints", "wildwood", "vaal", "revive", "specials",
+    "exiles", "monoliths", "remnants", "doors", "transitions", "checkpoints", "waypoints", "wildwood", "vaal", "revive", "specials", "playerhideout",
     "questitems", "hideout", "vendor", "guildrestock", "stash", "reforge", "exchange", "merchant", "well", "omens", "vaaltemple", "device",
 }
 
@@ -24,6 +25,7 @@ Bot.STRATEGIES = {
         apply = function(c)
             c.clearing.require_completed, c.clearing.explore_pct, c.clearing.kill_rares = true, 0, true
             c.clearing.kill_nearby, c.clearing.time_limit = true, 10
+            c.clearing.objectives_only = false
         end,
     },
     {
@@ -32,14 +34,16 @@ Bot.STRATEGIES = {
         apply = function(c)
             c.clearing.require_completed, c.clearing.explore_pct, c.clearing.kill_rares = true, 90, true
             c.clearing.kill_nearby, c.clearing.nearby_distance, c.clearing.time_limit = true, 60, 20
+            c.clearing.objectives_only = false
         end,
     },
     {
         name = "BossRusher",
-        text = "Goes for the map objectives and the boss, skips packs that are not in the way.",
+        text = "Does nothing but the map objectives and leaves: the boss, plus Breach, Ritual, Shrines and so on only when the map asks for them.",
         apply = function(c)
             c.clearing.require_completed, c.clearing.explore_pct, c.clearing.kill_rares = true, 0, false
-            c.clearing.kill_nearby, c.clearing.nearby_distance, c.clearing.time_limit = true, 15, 8
+            c.clearing.kill_nearby, c.clearing.nearby_distance, c.clearing.time_limit = false, 15, 8
+            c.clearing.objectives_only = true
         end,
     },
     {
@@ -48,6 +52,7 @@ Bot.STRATEGIES = {
         apply = function(c)
             c.clearing.require_completed, c.clearing.explore_pct, c.clearing.kill_rares = true, 75, true
             c.clearing.kill_nearby, c.clearing.time_limit = true, 15
+            c.clearing.objectives_only = false
             for _, id in ipairs({ "breach", "ritual", "abyss", "delirium", "essence", "strongbox", "shrines", "exiles" }) do
                 c.modules[id] = c.modules[id] or {}
                 c.modules[id].enabled = true
@@ -62,7 +67,7 @@ Store.register("", {
     clearing = {
         time_limit = 10, require_completed = true, explore_pct = 0, kill_bosses = true, kill_rares = true,
         kill_nearby = true, nearby_distance = 35, mob_limit = 0, max_deaths = 3, leave_when_full = true, town_when_full = true, wake_radius = 30,
-        fight_distance = 10,
+        fight_distance = 10, objectives_only = false,
     },
     evade = {
         enabled = true, white = false, magic = false, rare = false, unique = false, distance = 25,
@@ -76,7 +81,7 @@ Store.register("", {
     ignore = { timer = 10, threshold = 0, white = true, magic = true, rare = false, unique = false },
     priorities = {},
     breaks = { enabled = false, play_minutes = 120, break_minutes = 15, jitter = 20 },
-    movement = { mouse_fallback = false, portal_key = 0x69, background = true, auto_login = true },
+    movement = { mouse_fallback = false, portal_key = 0x69, background = true, auto_login = true, continuous = false },
     modules = {},
 })
 
@@ -141,6 +146,13 @@ do
         if c.clearing and c.clearing.explore_pct == 60 then c.clearing.explore_pct = 0 end
         Store.touch()
     end
+    if not c.migrations.objectives_only then
+        c.migrations.objectives_only = true
+        if c.strategy == "BossRusher" and c.clearing then
+            c.clearing.objectives_only, c.clearing.kill_nearby = true, false
+        end
+        Store.touch()
+    end
     if not c.migrations.doors_first then
         c.migrations.doors_first = true
         if c.priorities and (c.priorities.doors == nil or c.priorities.doors == 1) then c.priorities.doors = 3 end
@@ -191,6 +203,10 @@ function Bot.enabled(m)
     local mc = Store.module(m.id)
     if mc.enabled == nil then return m.default_on ~= false end
     return mc.enabled == true
+end
+
+function Bot.allows(m)
+    return Objectives.allows(Bot.map, m.id, Bot.enabled(m))
 end
 
 function Bot.priority(key)
@@ -563,7 +579,7 @@ local function make_ctx(now, me, area)
     return {
         now = now, me = me, pos = pos, area = area, bot = Bot, cfg = Store.cfg(),
         pilot = Bot.pilot, move = Move, act = Act, tasks = Tasks, map = Bot.map,
-        enabled = Bot.enabled, priority = Bot.priority, mcfg = Bot.mcfg, log_once = log_once,
+        enabled = Bot.enabled, allows = Bot.allows, priority = Bot.priority, mcfg = Bot.mcfg, log_once = log_once,
         event = Bot.event, score = Tasks.score,
     }
 end
@@ -1062,9 +1078,11 @@ local function exit_map(ctx, reason)
         hold = { since = ctx.now, seen = ctx.now, hp = math.huge, hp_at = ctx.now }
         Bot.exit_hold = hold
     end
-    local stale = ctx.now - hold.hp_at > 8000 or ctx.now - hold.since > 45000
-    if not urgent and not stale and (Bot.pilot.target_id() or enemies_near(CLEAR_BEFORE_PORTAL) > 0) then
-        hold.seen = ctx.now
+    hold.seen = ctx.now
+    local fast = ctx.cfg.clearing.objectives_only == true
+    local stale = ctx.now - hold.hp_at > (fast and 1500 or 8000) or ctx.now - hold.since > (fast and 6000 or 45000)
+    hold.gave_up = hold.gave_up or stale
+    if not urgent and not hold.gave_up and (Bot.pilot.target_id() or enemies_near(CLEAR_BEFORE_PORTAL) > 0) then
         local sum = 0
         for _, r in ipairs(require("snapshot").threats({ range = CLEAR_BEFORE_PORTAL, limit = 20 }) or {}) do
             sum = sum + (tonumber(r.health_percent) or 100)
@@ -1168,6 +1186,9 @@ local function map_tick(ctx)
         reason = nil
         Bot.status = "Map is done, waiting for manual exit"
     end
+    local ph = Bot.by_id.playerhideout
+    if reason and ph and Bot.enabled(ph) and ph.hold_exit(ctx, reason) then reason = nil end
+    Objectives.update(ctx, Bot.map, Store.module("device").strategy)
     local loot_waiting = false
     local list = Tasks.collect(Bot.modules, ctx)
     for _, t in ipairs(list) do
@@ -1349,10 +1370,16 @@ local function poll_login(now)
     return true
 end
 
+local MANUAL_STOPS = { hotkey = true, harness = true, ["scheduled stop"] = true }
+
 function Bot.stop(reason)
     if not Bot.running then return end
-    if reason ~= "relog did not finish" then pcall(core.storage.set, "autorun", nil) end
+    if MANUAL_STOPS[reason] and Store.cfg().movement.continuous then
+        Store.cfg().movement.continuous = false
+        Store.touch()
+    end
     Bot.running = false
+    Bot.stopped_at = core.get_update_time()
     Bot.phase = "idle"
     Bot.status = "stopped: " .. tostring(reason)
     Move.release_all()
@@ -1415,7 +1442,8 @@ function Bot.tick(now)
     end
     if not input.game_paused then Bot.paused_since = nil end
     if input.game_paused then Bot.paused_since = Bot.paused_since or now end
-    local shopping = input.game_paused and core.game_ui.is_open("favours") == true and now - Bot.paused_since < 40000
+    local ph = Bot.by_id.playerhideout
+    local shopping = input.game_paused and now - Bot.paused_since < 40000 and (core.game_ui.is_open("favours") == true or (ph ~= nil and ph.selecting()))
     if input.game_paused and not shopping then
         if core.game_ui.is_open("expedition_remnant") == true then
             if Act.every("close_remnant", 500, now) then core.game_ui.close("expedition_remnant", { queued = true }) end
@@ -1559,6 +1587,20 @@ function Bot.note_loot(value)
 end
 
 local remote = { seen = nil, at = -math.huge }
+local AUTOSTART_MS = 15000
+local RESTART_MS = 180000
+
+local function keep_running(now)
+    if Bot.running or not Store.cfg().movement.continuous or core.get_stage() ~= core.stage.IN_GAME then
+        remote.idle_at = nil
+        return
+    end
+    remote.idle_at = remote.idle_at or now
+    if now - remote.idle_at < (Bot.stopped_at and RESTART_MS or AUTOSTART_MS) then return end
+    remote.idle_at = nil
+    Bot.start()
+    Bot.event("started by itself (continuous run)")
+end
 
 local wander = { rows = {}, at = -math.huge, logged = -math.huge }
 
@@ -1591,17 +1633,7 @@ end
 function Bot.poll_remote(now)
     if now - remote.at < 500 then return end
     remote.at = now
-    if not remote.autorun_checked and core.get_stage() == core.stage.IN_GAME then
-        remote.autorun_at = remote.autorun_at or now
-        if now - remote.autorun_at > 15000 then
-            remote.autorun_checked = true
-            local okA, a = pcall(core.storage.get, "autorun")
-            if okA and a == true and not Bot.running then
-                Bot.start()
-                Bot.event("started again after a restart (continuous run)")
-            end
-        end
-    end
+    keep_running(now)
     if not remote.resumed then
         remote.resumed = true
         local okR, r = pcall(core.storage.get, "bot_resume")
@@ -1625,7 +1657,8 @@ function Bot.poll_remote(now)
                 Bot.start()
                 remote.arm = true
             elseif action == "run" then
-                pcall(core.storage.set, "autorun", true)
+                Store.cfg().movement.continuous = true
+                Store.touch()
                 Bot.start()
                 remote.arm = false
                 Bot.stop_after_map = false
@@ -1686,7 +1719,10 @@ function Bot.poll_remote(now)
         Bot.stop_after_map = true
     end
     local t = Tasks.current
+    local me = core.object_manager.get_local_player()
+    local pos = me and me:get_position()
     local parts = {
+        "pos=" .. (pos and (math.floor(pos.x) .. "," .. math.floor(pos.y)) or "-") .. " goal=" .. (t and t.cell and (math.floor(t.cell.x) .. "," .. math.floor(t.cell.y)) or "-") .. " path=" .. tostring(Move.status),
         "running=" .. tostring(Bot.running), "phase=" .. tostring(Bot.phase), "status=" .. tostring(Bot.status),
         "task=" .. (t and (tostring(t.module and t.module.id) .. ": " .. tostring(t.label)) or "-"),
         "note=" .. tostring(Tasks.note), "move=" .. tostring(Move.native_why),

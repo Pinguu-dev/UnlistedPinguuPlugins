@@ -24,7 +24,7 @@ local function eligible(e, c)
     if c.opened or c.open_on_damage or c.strongbox or c.locked == true then return false end
     if e:is_targetable() == false then return false end
     local path = tostring(c.path or e:get_path() or "")
-    if path:find("Abyss", 1, true) then return false end
+    if path:find("Abyss", 1, true) or path:find("PlayerHideoutRewardChest", 1, true) then return false end
     if path:find("Strongbox", 1, true) or path:find("StrongBox", 1, true) or animated_strongbox(e) then return false end
     return true, path
 end

@@ -1,4 +1,4 @@
-local Store = {}
+local Store = { changes = 0 }
 
 local KEY = "bot"
 local VERSION = 1
@@ -66,6 +66,7 @@ end
 
 function Store.touch()
     dirty = true
+    Store.changes += 1
 end
 
 function Store.flush()

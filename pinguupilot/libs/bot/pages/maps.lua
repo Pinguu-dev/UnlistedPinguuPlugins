@@ -1,0 +1,373 @@
+local Bot = require("bot.init")
+local Store = require("bot.store")
+local Atlas = require("bot.atlas")
+local Progression = require("bot.progression")
+local Ways = require("bot.waystones")
+local W = require("bot.widgets")
+local Parts = require("bot.parts")
+local RowList = require("rowlist")
+local okEF, EF = pcall(require, "bot.expfarmer")
+if not okEF then EF = nil end
+
+local M = {}
+
+local kit = core.ui.kit
+
+local VIEWS = { "Where to go", "Waystones", "Tablets" }
+local GOALS = {
+    ["Default"] = { title = "Next best map", picture = "waystone", text = "Takes the next open map that fits your wishes." },
+    ["Biome Farmer"] = { title = "Biomes", picture = "biome", text = "Runs maps in the biomes you choose." },
+    ["Citadel Rusher"] = { title = "Citadels", picture = "citadel", text = "Walks to Citadels." },
+    ["Cleansed Farmer"] = { title = "Cleansed maps", picture = "cleansed", text = "Runs cleansed maps, else heads for a Corrupted Nexus." },
+    ["Corrupted Nexus Rusher"] = { title = "Corrupted Nexus", picture = "corrupted", text = "Walks to the closest Corrupted Nexus." },
+    ["Deliriousness Farmer"] = { title = "Delirium", picture = "delirium", text = "Runs maps in the fog, the deepest first." },
+    ["Atlas Points"] = { title = "Atlas points", picture = "points", text = "Runs maps whose boss gives an Atlas passive point." },
+    ["Atlas Progression"] = { title = "Atlas quests", picture = "book", text = "Works through the Atlas quest lines step by step." },
+    ["Jade Isles Rusher"] = { title = "Jade Isles", picture = "jade", text = "Uncovers and runs The Jade Isles." },
+    ["Expedition Farmer"] = { title = "Expedition", picture = "expedition", text = "Does the quest line, then farms logbooks." },
+    ["Ritual Farmer"] = { title = "Ritual", picture = "ritual", text = "Walks to maps with Ritual altars." },
+    ["Hideout Hunter"] = { title = "Player Hideouts", picture = "playerhideout", text = "Walks to Player Hideouts and earns their reward." },
+    ["Manual Map Clearer"] = { title = "I open the maps", picture = "portal", text = "Never starts a map, only clears the one you open." },
+}
+local WALK_LIMIT = { ["Biome Farmer"] = true, ["Cleansed Farmer"] = true, [Atlas.RITUAL_FARMER] = true }
+local RETRY_COST = { ["Jade Isles Rusher"] = true, ["Atlas Progression"] = true, ["Expedition Farmer"] = true }
+local TABLET_TYPES = { "Any", "Breach", "Ritual", "Delirium", "Expedition", "Abyss", "Overseer", "Irradiated", "Temple" }
+local TABLET_PICTURES = {
+    breach = "tablet_breach", ritual = "tablet_ritual", delirium = "tablet_delirium", expedition = "tablet_expedition",
+    abyss = "tablet_abyss", overseer = "tablet_boss", temple = "tablet_temple",
+}
+
+local view, quest_group = 1, nil
+local open_spec, open_tablet = nil, nil
+local spec_keys, next_key = setmetatable({}, { __mode = "k" }), 0
+
+local function needs_module(id, text)
+    if Store.module(id).enabled ~= false then return end
+    kit.callout("warning", text .. " is turned off, so this goal does not start maps.")
+    if kit.button("Turn it on", { kind = "primary" }) then
+        Store.module(id).enabled = true
+        Store.touch()
+    end
+end
+
+local function hideout_goal(dm)
+    needs_module("playerhideout", "Player Hideouts")
+    W.number(dm, "hideout_min_ex", "Reward worth at least", { min = 0, max = 100000, unit = "ex", detail = "0 = every hideout" })
+    W.toggle(dm, "hideout_unknown", "Also without a known price", "Rewards like 10x Currency have no market price")
+    W.toggle(dm, "hideout_towers", "Use towers to uncover the Atlas", "A Precursor Tower uncovers a large area")
+    W.toggle(dm, "hideout_overlay", "Show the progress panel")
+    kit.reveal("hideout_flip", dm.hideout_overlay == true, function()
+        W.toggle(dm, "hideout_flip", "Flip its map", "When it is upside down compared to the Atlas")
+    end)
+    local hunt = Atlas.hunt
+    if hunt then kit.kv("Seen on the Atlas", hunt.hideouts .. " Player Hideouts, " .. hunt.marked .. " modified maps") end
+end
+
+local function ritual_goal(dm)
+    needs_module("ritual", "Ritual")
+    W.toggle(dm, "ritual_tablets", "Use Ritual tablets", "On normal maps, when no Ritual map is close")
+    kit.reveal("ritual_tablets", dm.ritual_tablets == true, function()
+        W.toggle(dm, "ritual_tablet_natural", "Also on Ritual maps")
+        W.toggle(dm, "ritual_tablet_roll", "Improve them first", "Uses crafting currency")
+    end)
+end
+
+local function expedition_goal(dm)
+    if not EF then return end
+    W.choice(dm, "exp_mode", "Farm", EF.MODES)
+    kit.reveal("exp_policy", dm.exp_mode ~= EF.MODES[2], function()
+        W.choice(dm, "exp_subarea_policy", "Boss areas", EF.POLICIES, "Run them as a goal, only when they are in the way, or never")
+    end)
+    W.toggle(dm, "exp_auto_quest", "Quest line first", "Until the ocean is open")
+    W.toggle(dm, "exp_use_time_limit", "Limit the time in Expedition areas")
+    kit.reveal("exp_time", dm.exp_use_time_limit == true, function()
+        W.number(dm, "exp_time_limit", "At the latest after", { min = 1, max = 60, unit = "min" })
+    end)
+    W.toggle(dm, "exp_logbook_any", "Logbooks from any stash tab")
+    kit.reveal("exp_logbooks", dm.exp_logbook_any ~= true, function()
+        W.tabs(dm, "exp_logbook_tabs", "Logbook tabs")
+    end)
+    Parts.more("expedition", "Sagas and more", function()
+        W.text(dm, "exp_sagas", "Sagas to use", "Names with commas between them")
+        kit.reveal("exp_sagas", (dm.exp_sagas or "") ~= "", function()
+            W.toggle(dm, "exp_saga_any", "Sagas from any stash tab")
+            kit.reveal("exp_saga_tabs", dm.exp_saga_any ~= true, function() W.tabs(dm, "exp_saga_tabs", "Saga tabs") end)
+            W.toggle(dm, "exp_sagas_optional", "Go on without a Saga", "Off = the bot stops when one is missing")
+        end)
+        W.toggle(dm, "exp_load_until_found", "Stop looking at the first target", "Faster than loading the whole Atlas")
+        W.toggle(dm, "exp_force_extend", "Extend the ocean next time", "Turns itself off again")
+    end)
+    local ok, es = pcall(EF.status)
+    if ok and type(es) == "table" then
+        kit.kv("Stage", tostring(es.stage or "-"))
+        kit.kv("Quest", es.quest_order ~= nil and (tostring(es.quest_text or es.quest_order) .. (es.quest_complete and "  (done)" or "")) or "not started")
+        if es.why then kit.kv("Last choice", tostring(es.why)) end
+        if es.kingsmarch then kit.kv("Kingsmarch", tostring(es.kingsmarch)) end
+    end
+end
+
+local function quest_goal(dm)
+    local p = Progression.settings(dm)
+    local names, problems = {}, 0
+    for i, g in ipairs(Progression.GROUPS) do
+        for _, s in ipairs(g.states) do
+            if Progression.enabled(p, g, s) and not s.disabled and not s.done() and Progression.errors(s) then problems += 1 end
+        end
+        names[i] = g.name
+    end
+    if problems > 0 then kit.callout("warning", "Some steps need other settings before they can finish. They are marked below.") end
+    quest_group = quest_group or 1
+    kit.field("Quest line", function()
+        local ch, i = kit.dropdown("quest_group", names, quest_group)
+        if ch then quest_group = i end
+    end)
+    local g = Progression.GROUPS[quest_group]
+    if not g then return end
+    core.imgui.push_id("prog_" .. g.name)
+    W.toggle(p.groups, g.name, "Do this quest line")
+    local cur = Progression.current(g)
+    for _, s in ipairs(g.states) do
+        if s.disabled then
+            kit.kv(s.name, s.done() and "done" or "not supported" .. (s.reason and ": " .. s.reason or ""))
+        else
+            local errs = Progression.errors(s)
+            local text = s.done() and "done" or p.states[g.name][s.name] ~= true and "skipped" or s == cur and "next" or "open"
+            if errs and not s.done() then text = text .. ", needs: " .. table.concat(errs, "; ") end
+            W.toggle(p.states[g.name], s.name, s.name, text)
+        end
+    end
+    core.imgui.pop_id()
+end
+
+local GOAL_SETTINGS = {
+    ["Biome Farmer"] = function(dm) W.text(dm, "biomes", "Biomes", "With commas between them, e.g. Forest, Desert, Swamp") end,
+    ["Deliriousness Farmer"] = function(dm) W.number(dm, "max_delirium", "Deliriousness up to", { min = 0, max = 500 }) end,
+    ["Jade Isles Rusher"] = function(dm) W.toggle(dm, "jade_only_unlock", "Only uncover them", "Does not run them") end,
+    ["Expedition Farmer"] = expedition_goal,
+    ["Atlas Progression"] = quest_goal,
+    ["Manual Map Clearer"] = function(dm) W.toggle(dm, "manual_exit", "Leave when the map is done", "Off = waits until you leave yourself") end,
+    [Atlas.RITUAL_FARMER] = ritual_goal,
+    [Atlas.HIDEOUT_HUNTER] = hideout_goal,
+}
+
+local function goal_settings(dm, look)
+    local own, walk, retry = GOAL_SETTINGS[dm.strategy], WALK_LIMIT[dm.strategy], RETRY_COST[dm.strategy]
+    kit.card(look.title .. " settings", function()
+        if not own and not walk and not retry then kit.text("This goal needs no settings.", { muted = true }) end
+        if own then own(dm) end
+        if walk then
+            W.number(dm, "cost_limit", "Walk at most", { min = 1, max = 20, unit = "maps" })
+            W.toggle(dm, "skip_attempted", "Skip maps it already tried")
+        end
+        if retry then
+            W.number(dm, "attempted_cost", "Tried maps count as", { min = 1, max = 10, step = 0.1, decimals = 2, unit = "maps", detail = "Higher = it rather takes a detour" })
+        end
+    end)
+end
+
+local function draw_goals(dm)
+    kit.card("What is your goal on the Atlas?", function()
+        local tiles, current = {}, dm.strategy or "Default"
+        for i, name in ipairs(Atlas.STRATEGIES) do
+            local look = GOALS[name] or { title = name, text = Atlas.TEXT[name] or "" }
+            tiles[i] = { title = look.title, text = look.text, picture = look.picture, icon = "map", selected = name == current }
+        end
+        local clicked = Parts.tiles(tiles, { min = 230 })
+        if clicked then
+            dm.strategy = Atlas.STRATEGIES[clicked]
+            Store.touch()
+        end
+    end)
+    kit.columns({ 1, 1 }, function(col)
+        if col == 1 then
+            goal_settings(dm, GOALS[dm.strategy or "Default"] or { title = tostring(dm.strategy) })
+            return
+        end
+        kit.card("Opening maps", function()
+            W.toggle(dm, "enabled", "Open the next map by itself")
+            W.toggle(dm, "prefer_unattempted", "New maps first")
+            W.toggle(dm, "prefer_points", "Maps with Atlas points first")
+            W.toggle(dm, "avoid_corrupted", "Skip corrupted maps")
+            W.toggle(dm, "allow_unique", "Unique maps are fine")
+            W.toggle(dm, "allow_citadels", "Citadels are fine")
+            Parts.more("maps", "More options", function()
+                W.text(dm, "prefer_content", "Content it likes", "With commas, e.g. Breach, Ritual, Boss")
+                W.text(dm, "map_filter", "Maps it never runs", "With commas, e.g. Ghetto, Sun Temple")
+                W.toggle(dm, "sacred_bloom", "Use Sacred Bloom", "On maps with wisps, once per map")
+                W.number(dm, "atlas_load_limit_s", "Look at the Atlas for", { min = 5, max = 120, unit = "s" })
+                W.number(dm, "atlas_node_limit", "Look at up to", { min = 100, max = 20000, unit = "maps", detail = "The closest first" })
+            end)
+            local device = Bot.by_id.device
+            if device then
+                local step, note, node = device.status()
+                kit.separator()
+                kit.kv("Next map", node and node.name or "-")
+                kit.kv("Doing now", tostring(step) .. (note and "  (" .. note .. ")" or ""))
+            end
+        end)
+    end)
+end
+
+local function spec_key(sp)
+    if not spec_keys[sp] then
+        next_key += 1
+        spec_keys[sp] = "spec" .. next_key
+    end
+    return spec_keys[sp]
+end
+
+local function spec_text(sp)
+    local parts = { "Tier " .. tostring(sp.tiers), "make it " .. tostring(sp.rarity) }
+    if sp.exalt then parts[#parts + 1] = "exalt" end
+    if sp.vaal then parts[#parts + 1] = "corrupt" end
+    if sp.omen_rolling then parts[#parts + 1] = "reroll bad mods" end
+    if (sp.blacklist or "") ~= "" then parts[#parts + 1] = "without " .. sp.blacklist end
+    return table.concat(parts, ",  ")
+end
+
+local function spec_body(sp)
+    kit.grid(2, function(i)
+        if i == 1 then
+            W.text(sp, "name", "Name")
+            W.text(sp, "tiers", "Tiers", "e.g. 5-16 or 1,2,3")
+            W.segmented(sp, "prefer", "Take first", { "highest", "lowest" })
+            W.toggle(sp, "keep", "Never sell these")
+        else
+            W.segmented(sp, "rarity", "Rarity", { "normal", "magic", "rare" })
+            W.toggle(sp, "preroll", "Craft them to that rarity")
+            W.toggle(sp, "exalt", "Use Exalted Orbs")
+            kit.reveal("exalt", sp.exalt == true, function()
+                if not sp.exalt_max then sp.exalt_max = 6 end
+                W.number(sp, "exalt_max", "Up to", { min = 4, max = 6, unit = "mods" })
+            end)
+            W.toggle(sp, "vaal", "Corrupt with a Vaal Orb")
+            W.toggle(sp, "omen_rolling", "Swap bad mods", "With Chaos Orbs and omens")
+            kit.reveal("omens", sp.omen_rolling == true, function() W.text(sp, "omens", "Omens", "Names with commas between them") end)
+        end
+    end, { min = 320 })
+    W.text(sp, "blacklist", "Mods it must not have", "Words with commas between them")
+    W.text(sp, "required", "Mods it must have", "Words with commas between them")
+    Parts.more("spec_min", "Minimum values", function()
+        W.number(sp, "min_item_rarity", "Item rarity", { min = 0, max = 300, unit = "%" })
+        W.number(sp, "min_monster_rarity", "Monster rarity", { min = 0, max = 300, unit = "%" })
+        W.number(sp, "min_pack_size", "Pack size", { min = 0, max = 300, unit = "%" })
+        W.number(sp, "min_monster_effectiveness", "Monster effectiveness", { min = 0, max = 300, unit = "%" })
+        W.number(sp, "min_waystone_drop", "Waystone drop chance", { min = 0, max = 1000, unit = "%" })
+    end)
+end
+
+local function spec_card(dm)
+    kit.card("Which waystones does it use?", function()
+        W.segmented(dm, "spec_list", "For", { "Normal", "Attempted" }, "Attempted = maps it already tried once")
+        local attempted = dm.spec_list == "Attempted"
+        local list = attempted and Ways.attempted_list(dm) or dm.specs
+        kit.text(attempted and #list == 0 and "Nothing here, so tried maps use the normal list." or "It takes the first one that fits, from top to bottom. Drag to reorder.", { muted = true })
+        local rows = {}
+        for i, sp in ipairs(list) do
+            rows[i] = { key = spec_key(sp), title = tostring(sp.name), sub = spec_text(sp), picture = "waystone", icon = "map", enabled = sp.enabled ~= false }
+        end
+        local event = RowList.draw("specs", rows, { open = open_spec, body = function(i) spec_body(list[i]) end })
+        if event then
+            local changed
+            open_spec, changed = RowList.apply(event, list, open_spec)
+            if changed then Store.touch() end
+        end
+        if kit.button("Add waystones", { kind = "secondary", icon = "plus" }) then
+            local sp = { name = "New waystones", tiers = "1-16", rarity = "rare", required = "", blacklist = "", preroll = false, exalt = false, prefer = "highest", keep = false }
+            list[#list + 1] = sp
+            open_spec = spec_key(sp)
+            Store.touch()
+        end
+    end)
+end
+
+local function draw_waystones(dm)
+    kit.columns({ 2, 1 }, function(col)
+        if col == 1 then
+            spec_card(dm)
+            return
+        end
+        kit.card("Where they come from", function()
+            Parts.intro("alchemy", "map", "Waystones and the currency to craft them are taken from your stash.")
+            W.tabs(dm, "waystone_tabs", "Waystone tabs", nil, "Every map tab")
+            W.toggle(dm, "stash_currency", "Take currency from the stash")
+            W.toggle(dm, "preroll_stash", "Craft some in advance")
+            kit.reveal("preroll", dm.preroll_stash == true, function()
+                W.number(dm, "preroll_cap", "At most", { min = 1, max = 60, unit = "waystones" })
+            end)
+        end)
+        kit.card("What it does with the rest", function()
+            W.text(dm, "global_blacklist", "Mods it never runs", "Words with commas, for all waystones")
+            W.toggle(dm, "vendor_blacklisted", "Sell those")
+            W.toggle(dm, "vendor_unmatched", "Sell what fits nothing", "Waystones that are not in your list")
+        end)
+    end)
+end
+
+local function tablet_text(t)
+    local parts = { t.type and t.type ~= "" and t.type ~= "Any" and t.type .. " tablets" or "Any tablet" }
+    if (t.contains or "") ~= "" then parts[#parts + 1] = "with " .. t.contains end
+    if (t.blacklist or "") ~= "" then parts[#parts + 1] = "without " .. t.blacklist end
+    if t.optional == false then parts[#parts + 1] = "no map without it" end
+    return table.concat(parts, ",  ")
+end
+
+local function tablet_type(t)
+    local known = {}
+    for i, name in ipairs(TABLET_TYPES) do known[i] = name end
+    local current = t.type and t.type ~= "" and t.type or "Any"
+    if not table.find(known, current) then known[#known + 1] = current end
+    W.choice(t, "type", "Kind", known)
+end
+
+local function draw_tablets(dm)
+    kit.columns({ 2, 1 }, function(col)
+        if col == 1 then
+            kit.card("Which tablets go into the map device?", function()
+                local rows = {}
+                for i, t in ipairs(dm.tablets) do
+                    rows[i] = {
+                        key = "tablet" .. i, title = "Slot " .. i, sub = t.enabled and tablet_text(t) or "Stays empty", enabled = t.enabled == true,
+                        picture = TABLET_PICTURES[tostring(t.type or ""):lower()] or "tablet", icon = "layers", fixed = true,
+                    }
+                end
+                local event = RowList.draw("tablets", rows, { open = open_tablet, body = function(i)
+                    local t = dm.tablets[i]
+                    tablet_type(t)
+                    W.text(t, "contains", "Only with", "Part of its name or a mod, empty = any")
+                    W.text(t, "blacklist", "Never with", "Words with commas between them")
+                    W.toggle(t, "optional", "Run the map without it", "When there is none left")
+                    W.toggle(t, "roll", "Improve it with currency")
+                    W.segmented(t, "regal", "Use Regal Orbs", { "off", "match", "complete" })
+                end })
+                if event then
+                    local changed
+                    open_tablet, changed = RowList.apply(event, dm.tablets, open_tablet)
+                    if changed then Store.touch() end
+                end
+            end)
+            return
+        end
+        kit.card("Where they come from", function()
+            Parts.intro("tablet", "layers", "Tablets make a map better. Without a stash tab it only uses those in your inventory.")
+            W.tabs(dm, "tablet_tabs", "Tablet tabs", nil, "Inventory only")
+            W.segmented(dm, "tablet_exalt", "Use Exalted Orbs", { "off", "matching", "potential" }, "potential = also when they could still get the mods you want")
+        end)
+    end)
+end
+
+function M.draw()
+    local dm = Store.module("device")
+    local ch, v = kit.segmented("maps_view", VIEWS, view)
+    if ch then view = v end
+    kit.space(4)
+    if view == 1 then
+        draw_goals(dm)
+    elseif view == 2 then
+        draw_waystones(dm)
+    else
+        draw_tablets(dm)
+    end
+end
+
+return M

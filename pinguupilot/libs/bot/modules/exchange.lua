@@ -978,7 +978,7 @@ local function pick_neutral(want, have)
 end
 
 local function pick_pair(want, have)
-    return core.exchange.select(cname(have), cname(want), { wait = false })
+    return core.exchange.select(cname(want), cname(have), { wait = false })
 end
 
 local function load_cost(want, have)
@@ -2066,7 +2066,7 @@ function M.scan_tick()
             scan.ready = true
         else
             if not scan.at or now - scan.at > REPLY_TIMEOUT_MS then
-                if okB and b and b.want and b.want.id == EXALT then pick_neutral(EXALT, EXALT) else core.exchange.select(cname(EXALT), nil, { wait = false }) end
+                if okB and b and b.want and b.want.id == EXALT then pick_neutral(EXALT, EXALT) else core.exchange.select(nil, cname(EXALT), { wait = false }) end
                 scan.at = now
             end
             return
@@ -2095,7 +2095,7 @@ function M.scan_tick()
         scan = nil
         return
     end
-    local r, why = core.exchange.select(nil, cname(id), { wait = false })
+    local r, why = core.exchange.select(cname(id), nil, { wait = false })
     if not r then
         core.log("Bot: exchange: pick refused for " .. cname(id) .. ": " .. tostring(why))
         return

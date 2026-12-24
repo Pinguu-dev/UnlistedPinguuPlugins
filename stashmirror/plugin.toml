@@ -1,0 +1,10 @@
+id = "stashmirror"
+name = "Stash Mirror"
+version = "1.1.0"
+author = "Pinguu"
+description = "Shows your stash, equipment and inventory inside Unlisted as they look in game. Clicking a tab or page switches it in game too."
+icon = "package"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 150

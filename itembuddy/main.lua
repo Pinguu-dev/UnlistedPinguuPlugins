@@ -2,6 +2,7 @@ local GRIDS = {
     { inv = "main", kind = "main", panel = "inventory", pitch = true },
     { inv = "stash", kind = "stash", panel = "stash", pitch = false },
     { inv = "vendor", kind = "vendor", panel = "purchase", pitch = true },
+    { inv = "favours", kind = "ritual", panel = "favours", pitch = false },
 }
 
 local DEFAULTS = {
@@ -9,6 +10,7 @@ local DEFAULTS = {
     price_main = true,
     price_stash = true,
     price_vendor = true,
+    price_ritual = true,
     price_ground = true,
     show_total = true,
     hide_below_ex = 0,
@@ -231,6 +233,7 @@ local function grid_wanted(kind)
     if kind == "main" then return cfg.price_main end
     if kind == "stash" then return cfg.price_stash end
     if kind == "vendor" then return cfg.price_vendor end
+    if kind == "ritual" then return cfg.price_ritual end
     return false
 end
 
@@ -316,6 +319,193 @@ local function card_offset(items)
     return nil
 end
 
+local PAGED_LAYOUTS = { breach = true, map = true }
+local page_path = nil
+
+local function near_int(v)
+    local n = math.floor(v + 0.5)
+    return math.abs(v - n) < 0.08, n
+end
+
+local function read_page(e)
+    local r = e.rect
+    local kids = e.children
+    if not r or not kids or #kids == 0 then return nil end
+    local cw, ch = math.huge, math.huge
+    for _, c in ipairs(kids) do
+        if not c.rect or c.rect.w < 8 or c.rect.h < 8 then return nil end
+        cw, ch = math.min(cw, c.rect.w), math.min(ch, c.rect.h)
+    end
+    local fits_w, cols = near_int(r.w / cw)
+    local fits_h, rows = near_int(r.h / ch)
+    if not fits_w or not fits_h or cols < 6 or rows < 4 then return nil end
+    local cells = {}
+    for i, c in ipairs(kids) do
+        local fits_x, x = near_int((c.rect.x - r.x) / cw)
+        local fits_y, y = near_int((c.rect.y - r.y) / ch)
+        if not fits_x or not fits_y then return nil end
+        cells[i] = x .. "," .. y
+    end
+    return { x = r.x, y = r.y, w = cw, h = ch, cells = cells }
+end
+
+local function find_page()
+    if page_path then
+        local e = core.game_ui.get_element(page_path, { children = true })
+        local page = e and e.on_screen and read_page(e)
+        if page then return page, true end
+        page_path = nil
+    end
+    if not stash_path then return nil, false end
+    local paged = false
+    local function walk(path, depth)
+        local e = core.game_ui.get_element(path, { children = true })
+        if not (e and e.children) then return nil end
+        if depth > 5 and e.name == "pages_container" then paged = true end
+        local page = read_page(e)
+        if page then
+            page_path = path
+            return page
+        end
+        if depth >= 14 then return nil end
+        for _, c in ipairs(e.children) do
+            if c.on_screen and c.child_count > 0 and c.rect and c.rect.w > 300 and c.rect.h > 200 then
+                local sub = { table.unpack(path) }
+                sub[#sub + 1] = c.index
+                local found = walk(sub, depth + 1)
+                if found then return found end
+            end
+        end
+        return nil
+    end
+    local page = walk(stash_path, 0)
+    return page, paged or page ~= nil
+end
+
+local function page_items(items)
+    local tab = core.inventory.get_stash_tab()
+    if not tab or not PAGED_LAYOUTS[tab.layout] then
+        page_path = nil
+        return items, nil
+    end
+    local page, paged = find_page()
+    if not page then
+        if paged then return {}, nil end
+        local main = nil
+        for _, r in ipairs(core.stash.get_tab_state() or {}) do
+            if r.shown and not r.hidden then main = r.inventory_id end
+        end
+        local out = {}
+        for _, item in ipairs(items) do
+            if item.inventory_id == main then out[#out + 1] = item end
+        end
+        return out, nil
+    end
+    local wanted, count = {}, #page.cells
+    for i, key in ipairs(page.cells) do wanted[key] = i end
+    local groups = {}
+    for _, item in ipairs(items) do
+        local id = item.inventory_id or 0
+        local g = groups[id]
+        if not g then
+            g = { items = {}, hits = 0, order = 0 }
+            groups[id] = g
+        end
+        g.items[#g.items + 1] = item
+        local at = wanted[item.x .. "," .. item.y]
+        if at then g.hits = g.hits + 1 end
+        if at == #g.items then g.order = g.order + 1 end
+    end
+    local best = nil
+    for _, g in pairs(groups) do
+        if #g.items == count and g.hits == count and (not best or g.order > best.order) then best = g end
+    end
+    return best and best.items or {}, page
+end
+
+local FAVOUR_COLS, FAVOUR_ROWS = 12, 10
+local FAVOUR_READS = 400
+local favour = { path = nil, search_at = -math.huge, logged = false }
+
+local function favour_page(e, items)
+    local r = e.rect
+    if not r or not e.children or r.h < 200 then return nil end
+    local cw, ch = r.w / FAVOUR_COLS, r.h / FAVOUR_ROWS
+    if math.abs(cw - ch) > ch * 0.03 then return nil end
+    local slack = cw * 0.25
+    local hits = 0
+    for _, item in ipairs(items) do
+        local x, y = r.x + item.x * cw, r.y + item.y * ch
+        local w, h = (item.w or 1) * cw, (item.h or 1) * ch
+        for _, c in ipairs(e.children) do
+            local k = c.rect
+            if c.on_screen and k and math.abs(k.x - x) < slack and math.abs(k.y - y) < slack
+                and math.abs(k.w - w) < slack and math.abs(k.h - h) < slack then
+                hits = hits + 1
+                break
+            end
+        end
+    end
+    return { x = r.x, y = r.y, w = cw, h = ch }, hits
+end
+
+local function find_favour_page(items)
+    if favour.path then
+        local e = core.game_ui.get_element(favour.path, { children = true })
+        if e and e.on_screen then
+            local page, hits = favour_page(e, items)
+            if page and hits > 0 then return page end
+        end
+        favour.path = nil
+    end
+    local now = core.get_update_time()
+    if now - favour.search_at < 1000 then return nil end
+    favour.search_at = now
+    local queue, head, reads = { {} }, 1, 0
+    local best, best_hits, best_path, shapes = nil, 0, nil, 0
+    while queue[head] and reads < FAVOUR_READS do
+        local path = queue[head]
+        head = head + 1
+        reads = reads + 1
+        local e = core.game_ui.get_element(path, { children = true })
+        if e and e.children then
+            local page, hits = favour_page(e, items)
+            if page then
+                shapes = shapes + 1
+                if hits > best_hits then best, best_hits, best_path = page, hits, path end
+                if hits == #items then break end
+            end
+            for _, c in ipairs(e.children) do
+                if c.on_screen and c.child_count > 0 and c.rect and c.rect.w >= 200 and c.rect.h >= 200 then
+                    local sub = { table.unpack(path) }
+                    sub[#sub + 1] = c.index
+                    queue[#queue + 1] = sub
+                end
+            end
+        end
+    end
+    favour.path = best_path
+    if not favour.logged then
+        favour.logged = true
+        core.log(string.format("Item Buddy: favours grid %s, %d of %d items matched, %d grid shapes, %d elements read",
+            best and table.concat(best_path, "/") or "not found", best_hits, #items, shapes, reads))
+    end
+    return best
+end
+
+local function favour_items()
+    local f = core.league.ritual.get_favours()
+    if not f then return nil end
+    local items = {}
+    for _, o in ipairs(f.offers) do
+        if o.item and o.item.x and o.item.y then items[#items + 1] = o.item end
+    end
+    if #items == 0 then return nil end
+    local page = find_favour_page(items)
+    if not page then return nil end
+    return items, page
+end
+
 local function collect_grid(grid)
     local show_price = cfg.price_enabled and grid_wanted(grid.kind)
     local show_marks = cfg.compare_enabled and cfg.compare_markers
@@ -323,10 +513,22 @@ local function collect_grid(grid)
         view.grids[grid.inv] = nil
         return
     end
-    local items = core.inventory.get_items(grid.inv)
+    local anchor, card, page = nil, nil, nil
+    local items
+    if grid.kind == "ritual" then
+        items, page = favour_items()
+    else
+        items = core.inventory.get_items(grid.inv)
+    end
     if type(items) ~= "table" then
         view.grids[grid.inv] = nil
         return
+    end
+    if grid.kind == "stash" then
+        local r = stash_panel_rect()
+        if r then anchor = { x = r.x + r.w, y = r.y + r.h } end
+        items, page = page_items(items)
+        card = card_offset(items)
     end
     local rows = {}
     local total = 0
@@ -350,13 +552,7 @@ local function collect_grid(grid)
             if row.tag or row.mark then rows[#rows + 1] = row end
         end
     end
-    local total_tag = (show_price and cfg.show_total and total > 0) and make_tag(total) or nil
-    local anchor, card = nil, nil
-    if grid.kind == "stash" then
-        local r = stash_panel_rect()
-        if r then anchor = { x = r.x + r.w, y = r.y + r.h } end
-        card = card_offset(items)
-    end
+    local total_tag = (show_price and cfg.show_total and total > 0 and grid.kind ~= "ritual") and make_tag(total) or nil
     local last_row, last_col = 0, 0
     if total_tag and not anchor then
         for y = 1, 30 do
@@ -375,6 +571,7 @@ local function collect_grid(grid)
         last_col = last_col,
         anchor = anchor,
         card = card,
+        page = page,
     }
 end
 
@@ -511,9 +708,11 @@ end
 
 local function draw_grid(p, grid, g)
     local size = cfg.text_size
-    local r0 = core.inventory.get_cell_rect(grid.inv, 0, 0)
+    local page = g.page
+    local r0 = page or core.inventory.get_cell_rect(grid.inv, 0, 0)
     if not r0 then return end
     local px, py
+    if page then px, py = page.w, page.h end
     if grid.pitch then
         local r1 = core.inventory.get_cell_rect(grid.inv, 1, 1)
         if r1 and r1.x > r0.x and r1.y > r0.y then
@@ -552,10 +751,13 @@ end
 local function draw_ground(p)
     if not (cfg.price_enabled and cfg.price_ground) then return end
     local size = cfg.text_size
+    local cover = view.grids.favours and core.game_ui.is_open("favours") and view.grids.favours.page
     for _, g in pairs(ground.by_id) do
         if g and tag_visible(g.tag) then
             local sx, sy, on_screen = core.render.world_to_screen(g.x, g.y, g.z)
-            if on_screen then
+            local covered = on_screen and cover and sx >= cover.x and sx <= cover.x + cover.w * FAVOUR_COLS
+                and sy >= cover.y and sy <= cover.y + cover.h * FAVOUR_ROWS
+            if on_screen and not covered then
                 local tw, th = measure(p, g.tag, size)
                 local w, h = tw + 14, th + 4
                 local x, y = sx - w * 0.5, sy + 10
@@ -950,6 +1152,7 @@ local function tab_prices()
                     setting_toggle("Inventory", "price_main")
                     setting_toggle("Stash", "price_stash")
                     setting_toggle("Vendor", "price_vendor")
+                    setting_toggle("Ritual favours", "price_ritual")
                     setting_toggle("Ground items", "price_ground")
                     setting_toggle("Total above the grid", "show_total")
                     setting_number("Hide below", "hide_below_ex", { min = 0, max = 1000, step = 0.5, decimals = 1, unit = "ex" }, "0 shows every priced item")

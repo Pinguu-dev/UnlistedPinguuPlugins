@@ -1,4 +1,6 @@
 local P = require("bot.progression")
+local Store = require("bot.store")
+local Hideouts = require("bot.hideouts")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then
     core.log_warning("Bot: Expedition Farmer unavailable: " .. tostring(EF))
@@ -9,8 +11,11 @@ local A = {}
 
 A.STRATEGIES = {
     "Default", "Biome Farmer", "Citadel Rusher", "Cleansed Farmer", "Corrupted Nexus Rusher", "Deliriousness Farmer", "Atlas Points",
-    "Atlas Progression", "Jade Isles Rusher", "Expedition Farmer", "Manual Map Clearer",
+    "Atlas Progression", "Jade Isles Rusher", "Expedition Farmer", "Ritual Farmer", "Hideout Hunter", "Manual Map Clearer",
 }
+
+A.RITUAL_FARMER = "Ritual Farmer"
+A.HIDEOUT_HUNTER = "Hideout Hunter"
 
 A.TEXT = {
     ["Default"] = "Picks the next open node by your preferences (unattempted, content, distance).",
@@ -23,6 +28,8 @@ A.TEXT = {
     ["Atlas Progression"] = "Works through the Atlas quest lines group by group, then point unlocks, marked targets and exploration.",
     ["Jade Isles Rusher"] = "Heads for The Jade Isles and runs them, exploring the Atlas until they are in reach.",
     ["Expedition Farmer"] = "Progresses the Expedition quest line, then farms Expedition Logbook (or boss subarea) nodes, expands the ocean with logbooks from the stash and runs Ocean/Island maps to reveal more.",
+    ["Ritual Farmer"] = "Walks the Atlas to maps with Ritual altars and runs them. When none is close, it runs normal maps with a Ritual tablet.",
+    ["Hideout Hunter"] = "Walks to Player Hideouts with a reward, uses their beacon, runs every modified map and opens the reward chest. Without a hideout it uncovers new parts of the Atlas until one shows up.",
     ["Manual Map Clearer"] = "Never starts maps. You open and juice the map, the bot walks into your portal and clears it.",
 }
 
@@ -79,7 +86,7 @@ end
 
 function A.base_ok(n)
     if not A.quest_ok(n) then return false end
-    if n.map_type and BLOCKED_TYPES[n.map_type] then return false end
+    if n.map_type and BLOCKED_TYPES[n.map_type] and not Hideouts.is_hideout(n) then return false end
     local label = (tostring(n.area or "") .. " " .. tostring(n.area_name or "") .. " " .. tostring(n.map_pin or "")):lower()
     if label:find("recruit", 1, true) or label:find("outpost", 1, true) or label:find("kingsmarch", 1, true) then return false end
     return true
@@ -88,7 +95,7 @@ end
 function A.allowed(mc, n)
     local t = n.map_type
     local s = n.state or {}
-    if not A.base_ok(n) then return false end
+    if not A.base_ok(n) or Hideouts.is_hideout(n) then return false end
     if t == "Unique" and not mc.allow_unique then return false end
     if (t == "Citadel" or s.citadel) and not mc.allow_citadels then return false end
     if t == "Anomaly" and not mc.allow_anomalies then return false end
@@ -132,7 +139,7 @@ local function search(nodes, mc, tier, blacklist, is_dest)
     for _, n in ipairs(nodes) do by_id[n.id] = n end
     local attempted_cost = mc.attempted_cost or 1.5
     local function cost(n) return (n.state and n.state.attempted) and attempted_cost or 1 end
-    local dist, origin, done, open = {}, {}, {}, {}
+    local dist, origin, prev, done, open = {}, {}, {}, {}, {}
     for _, n in ipairs(nodes) do
         if startable(mc, n, tier, blacklist, is_dest) then
             dist[n.id] = cost(n)
@@ -159,6 +166,7 @@ local function search(nodes, mc, tier, blacklist, is_dest)
                         if nd < (dist[c] or math.huge) then
                             dist[c] = nd
                             origin[c] = origin[id]
+                            prev[c] = id
                             open[#open + 1] = c
                         end
                     end
@@ -166,7 +174,7 @@ local function search(nodes, mc, tier, blacklist, is_dest)
             end
         end
     end
-    return dist, origin, by_id
+    return dist, origin, by_id, prev
 end
 
 local function best_target(nodes, dist, is_dest, limit, tiebreak)
@@ -651,6 +659,175 @@ local function jade_isles(mc, nodes, tier, blacklist, now)
     return nil, "No more atlas nodes to run", "stop"
 end
 
+function A.is_ritual(n)
+    if n.map_pin == "Ritual" then return true end
+    for _, c in ipairs(n.content or {}) do
+        if c == "Ritual" then return true end
+    end
+    for k, v in pairs(n.stats or {}) do
+        if v > 0 and k:find("contains_ritual", 1, true) then return true end
+    end
+    return false
+end
+
+local function ritual_farmer(mc, nodes, tier, blacklist, now)
+    if Store.module("ritual").enabled == false then
+        return nil, "Ritual Farmer needs the Ritual module, switch it on", "stop"
+    end
+    local skip_attempted = mc.skip_attempted ~= false
+    local function dest(n)
+        local s = n.state or {}
+        if s.completed or s.in_progress or (skip_attempted and s.attempted) or (n.required_tier or 0) > tier then return false end
+        return A.is_ritual(n) and A.allowed(mc, n)
+    end
+    local dist, origin, by_id = search(nodes, mc, tier, blacklist, dest)
+    local near = best_target(nodes, dist, dest, mc.cost_limit or 5)
+    if near then
+        local start, why = path_to(near, dist, origin, by_id, "Ritual")
+        return start, why, start.id == near.id and "ritual" or "transit"
+    end
+    local count = #nodes
+    if load_pending(count, now) or load_more(count, now) then return nil, "loading the Atlas for Ritual maps", "wait" end
+    local far = best_target(nodes, dist, dest)
+    if far then
+        local start, why = path_to(far, dist, origin, by_id, "Ritual")
+        return start, why, start.id == far.id and "ritual" or "tablet"
+    end
+    local ex = expansion(nodes, mc, tier, blacklist, function(n)
+        return n.tablet_slots == 0 or (n.state and n.state.attempted) == true
+    end) or expansion(nodes, mc, tier, blacklist)
+    if ex then return ex, "Ritual Farmer: no Ritual map in reach, running a normal map", "tablet" end
+    return nil, "Ritual Farmer: no node fits"
+end
+
+local HIDEOUT_MAPS = 4
+local TOWER_RANGE = 10
+
+A.hunt = nil
+
+local function show_route(kind, target, prev, by_id, nodes)
+    local path, id = {}, target.id
+    while id do
+        table.insert(path, 1, by_id[id])
+        id = prev[id]
+    end
+    Hideouts.set_route(kind, path, nodes)
+end
+
+local function hideout_hunter(mc, nodes, tier, blacklist, now)
+    if Store.module("playerhideout").enabled == false then
+        return nil, "Hideout Hunter needs the Player Hideouts module, switch it on", "stop"
+    end
+    local count = #nodes
+    if not tiles.hideout_seen or now - tiles.hideout_seen > 45000 then
+        tiles.hideout_tries = {}
+        flood = { asked = {}, tickets = {}, count = 0, last = nil }
+    end
+    tiles.hideout_seen = now
+    local missing = Hideouts.sync(nodes)
+    if #missing > 0 then
+        local asked = false
+        for _, c in ipairs(missing) do
+            local key = c.x .. "," .. c.y
+            local tries = tiles.hideout_tries[key] or 0
+            if tries < TILE_MAX_ATTEMPTS and not load_pending(count, now) then
+                tiles.hideout_tries[key] = tries + 1
+                asked = request_tile(c.x, c.y, count, now) or asked
+            end
+        end
+        if asked or load_pending(count, now) then return nil, "loading the maps a beacon modified", "wait" end
+    end
+    local hmc = setmetatable({ dest_start = true }, { __index = mc })
+    local function open(n)
+        local s = n.state or {}
+        return not s.completed and not s.in_progress and (n.required_tier or 0) <= tier
+    end
+    local function modded(n) return open(n) and Hideouts.is_modded(n) and A.base_ok(n) end
+    local function hideout(n) return open(n) and Hideouts.is_hideout(n) and not Hideouts.skipped(n) and Hideouts.worth(n, mc) end
+    local function tower(n) return open(n) and (n.map_type == "Tower" or (n.state or {}).tower == true) and A.allowed(mc, n) end
+    local marked, hideouts = 0, 0
+    for _, n in ipairs(nodes) do
+        if modded(n) then marked += 1 elseif hideout(n) then hideouts += 1 end
+    end
+    A.hunt = { marked = marked, hideouts = hideouts }
+    if marked > 0 then
+        local dist, origin, by_id, prev = search(nodes, hmc, tier, blacklist, modded)
+        local target = best_target(nodes, dist, modded)
+        if target then
+            show_route("modified", target, prev, by_id, nodes)
+            local reward = Hideouts.reward(target)
+            return path_to(target, dist, origin, by_id, "Modified map" .. (reward and (" for " .. reward) or ""))
+        end
+    end
+    if hideouts > 0 then
+        local dist, origin, by_id, prev = search(nodes, hmc, tier, blacklist, hideout)
+        local target, best = nil, -math.huge
+        for _, n in ipairs(nodes) do
+            local d = dist[n.id]
+            if d and hideout(n) then
+                local value = Hideouts.value(Hideouts.reward(n)) or math.max(1, mc.hideout_min_ex or 0)
+                local rate = value / (d + HIDEOUT_MAPS)
+                if rate > best then target, best = n, rate end
+            end
+        end
+        if target then
+            show_route("hideout", target, prev, by_id, nodes)
+            return path_to(target, dist, origin, by_id, "Player Hideout (" .. tostring(Hideouts.reward(target) or "unknown reward") .. ")")
+        end
+    end
+    if load_pending(count, now) or load_all(nodes, count, now) then return nil, "loading the Atlas for Player Hideouts", "wait" end
+    if mc.hideout_towers ~= false then
+        local dist, origin, by_id, prev = search(nodes, mc, tier, blacklist, tower)
+        local target = best_target(nodes, dist, tower, TOWER_RANGE)
+        if target then
+            show_route("uncover", target, prev, by_id, nodes)
+            return path_to(target, dist, origin, by_id, "No Player Hideout, uncovering the Atlas with a tower")
+        end
+    end
+    local ex = expansion(nodes, mc, tier, blacklist)
+    if ex then
+        Hideouts.set_route("uncover", { ex }, nodes)
+        return ex, "No Player Hideout, uncovering new parts of the Atlas"
+    end
+    if load_more(count, now) then return nil, "loading Atlas nodes to uncover", "wait" end
+    return nil, "No more atlas nodes to run", "stop"
+end
+
+function A.pick_cluster(mc, possible, nodes, tier)
+    local by_id, by_xy = {}, {}
+    for _, n in ipairs(nodes) do
+        by_id[n.id] = n
+        by_xy[n.x .. "," .. n.y] = n
+    end
+    local filtered = words(mc.map_filter)
+    local function good(n)
+        local s = n.state or {}
+        if s.completed or s.in_progress then return 0 end
+        if (n.required_tier or 0) > tier or not A.allowed(mc, n) then return -1.5 end
+        local name = tostring(n.area_name or n.area or ""):lower()
+        for _, w in ipairs(filtered) do
+            if name:find(w, 1, true) then return -1.5 end
+        end
+        return s.attempted and 0.3 or 1
+    end
+    local dist = search(nodes, mc, tier, {}, function() return false end)
+    local best, best_node, best_score = nil, nil, -math.huge
+    for _, p in ipairs(possible) do
+        local n = (p.id and by_id[p.id]) or by_xy[p.x .. "," .. p.y]
+        if n then
+            local around, bad = 0, 0
+            for _, c in ipairs(n.connections or {}) do
+                local g = by_id[c] and good(by_id[c]) or 0
+                if g > 0 then around += g else bad += g end
+            end
+            local own = good(n)
+            local score = own * 2 + math.min(around, HIDEOUT_MAPS) + bad - (dist[n.id] or 10) * 0.4 - (own <= 0 and 20 or 0)
+            if score > best_score then best, best_node, best_score = p, n, score end
+        end
+    end
+    return best, best_node
+end
+
 local EF_HELP = { load_pending = load_pending, load_more = load_more, load_static = load_static, load_all = load_all, quest_ok = A.quest_ok }
 
 function A.choose(mc, nodes, tier, blacklist)
@@ -661,6 +838,8 @@ function A.choose(mc, nodes, tier, blacklist)
     local now = core.get_update_time()
     if strategy == "Atlas Progression" then return progression(mc, nodes, tier, blacklist, now) end
     if strategy == "Jade Isles Rusher" then return jade_isles(mc, nodes, tier, blacklist, now) end
+    if strategy == A.RITUAL_FARMER then return ritual_farmer(mc, nodes, tier, blacklist, now) end
+    if strategy == A.HIDEOUT_HUNTER then return hideout_hunter(mc, nodes, tier, blacklist, now) end
     if strategy == "Expedition Farmer" then
         if not EF then return nil, "Expedition Farmer failed to load", "stop" end
         return EF.choose(mc, nodes, tier, blacklist, now, EF_HELP)
