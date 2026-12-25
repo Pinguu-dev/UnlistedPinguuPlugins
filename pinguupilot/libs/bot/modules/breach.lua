@@ -1,4 +1,5 @@
 local Move = require("bot.move")
+local Store = require("bot.store")
 
 local M = {
     id = "breach",
@@ -26,16 +27,70 @@ local EDGE_ATTEMPTS = 6
 local AT_FEET = 25
 local STAB_RADIUS = 100
 local URGENT = 100000
+local STABLE_IDLE_MS = 25000
+local CLOSING_MS = 15000
+local REWARD_MS = 3500
+local REWARD_NEAR = 25
+local WATCH_MS = 500
 
-local st = { reach = {} }
+local function fresh()
+    return { reach = {}, seen = {}, watch_at = -math.huge }
+end
+
+local st = fresh()
 
 function M.on_area()
-    st = { reach = {} }
+    st = fresh()
 end
 
 local function entries()
     local ok, list = pcall(core.league.breach.get_entries)
     return ok and type(list) == "table" and list or {}
+end
+
+local function key_of(b)
+    return tostring(b.x) .. "," .. tostring(b.y)
+end
+
+local function blood()
+    local ok, v = pcall(core.league.breach.get_hive_blood)
+    return ok and type(v) == "number" and v or nil
+end
+
+local function watch(ctx, list)
+    for _, b in ipairs(list) do
+        local s = st.seen[key_of(b)]
+        if not s then
+            s = {}
+            st.seen[key_of(b)] = s
+        end
+        if b.status == "started" or b.status == "stable" then s.opened = true end
+        if b.status == "stable" then s.stable = true end
+        if s.opened and (b.status == "collapsing" or b.status == "finished") and s.status ~= b.status then s.over_at = ctx.now end
+        s.status = b.status
+    end
+    local map = ctx.bot.map
+    if not map or #list == 0 or ctx.now - st.watch_at < WATCH_MS then return end
+    st.watch_at = ctx.now
+    local r = map.breach
+    local held = blood()
+    if not r then
+        r = { wombgifts = 0, blood_start = held }
+        map.breach = r
+    end
+    r.blood, r.blood_start = held or r.blood, r.blood_start or held
+    r.total, r.closed, r.stable = #list, 0, 0
+    for _, b in ipairs(list) do
+        local s = st.seen[key_of(b)]
+        if b.status == "collapsing" or b.status == "finished" then r.closed += 1 end
+        if s.stable then r.stable += 1 end
+    end
+end
+
+local function closing(ctx, b)
+    local s = st.seen[key_of(b)]
+    if not s or not s.over_at then return false end
+    return ctx.now - s.over_at < (b.status == "collapsing" and CLOSING_MS or b.status == "finished" and REWARD_MS or 0)
 end
 
 local function state_of(e)
@@ -79,6 +134,18 @@ local function breach_mobs(ctx)
     return out
 end
 
+local function last_rare(ctx)
+    local best, bd = nil, math.huge
+    for _, m in ipairs(breach_mobs(ctx)) do
+        local d = Move.dist(ctx.pos, m)
+        if d < bd then
+            local rarity = m.entity:get_rarity()
+            if (state_of(m.entity).minimap_icon == 1 or rarity == "rare" or rarity == "unique") and reachable(ctx, "mob:" .. m.id, m.entity, 0) then best, bd = m, d end
+        end
+    end
+    return best
+end
+
 local function breach_chests(ctx)
     local out = {}
     for _, e in ipairs(core.object_manager.get_entities({ kind = "chest", path_contains = "Metadata/Chests/Breach", max_distance = 300 }) or {}) do
@@ -105,12 +172,15 @@ function M.propose(ctx, out)
     end
     if mc.clear_breaches ~= false then
         local urgent_mode = mc.prioritize_clearing ~= "Disabled"
-        for _, b in ipairs(entries()) do
+        local farming = Store.module("device").strategy == "Breach Farmer" or nil
+        local list = entries()
+        watch(ctx, list)
+        for _, b in ipairs(list) do
             local cell = { x = b.x, y = b.y }
             local key = "breach:" .. tostring(b.x) .. "," .. tostring(b.y) .. ":" .. tostring(b.status)
             if b.status == "not_started" then
                 out[#out + 1] = {
-                    key = key, kind = "breach", label = "Start breach", cell = cell, data = { x = b.x, y = b.y },
+                    key = key, kind = "breach", label = "Start breach", cell = cell, data = { x = b.x, y = b.y }, collect = farming, retry_path = true,
                     score = ctx.score(110, ctx.priority("breach"), Move.dist(ctx.pos, cell)),
                 }
             elseif b.status == "started" then
@@ -121,8 +191,13 @@ function M.propose(ctx, out)
                 }
             elseif b.status == "stable" then
                 out[#out + 1] = {
-                    key = key, kind = "breach", label = "Resume stabilised breach", cell = cell, data = { x = b.x, y = b.y },
-                    score = ctx.score(110, ctx.priority("breach_mob"), Move.dist(ctx.pos, cell)),
+                    key = key, kind = "breach", label = "Resume stabilised breach", cell = cell, data = { x = b.x, y = b.y }, collect = true, retry_path = true,
+                    score = ctx.score(160, ctx.priority("breach_mob"), Move.dist(ctx.pos, cell)),
+                }
+            elseif closing(ctx, b) then
+                out[#out + 1] = {
+                    key = key, kind = "breach", label = "Wait for the breach reward", cell = { x = ctx.pos.x, y = ctx.pos.y }, data = { x = b.x, y = b.y },
+                    collect = true, repeatable = true, score = ctx.score(20, ctx.priority("breach_mob"), 0),
                 }
             end
         end
@@ -262,17 +337,19 @@ local function run_breach(task, ctx)
         if b.x == task.data.x and b.y == task.data.y then cur = b end
     end
     if not cur then return "done", "target breach not found" end
-    if cur.status == "collapsing" or cur.status == "finished" then return "done", "breach is collapsing or finished" end
     local center = { x = cur.x, y = cur.y }
+    if cur.status == "collapsing" or cur.status == "finished" then
+        if not closing(ctx, cur) then return "done", "breach is over" end
+        if cur.radius and Move.dist(ctx.pos, center) > math.max(REWARD_NEAR, cur.radius) then Move.to(ctx, center, task.key .. ":reward", { near = REWARD_NEAR }) end
+        return "running", "the breach is closing"
+    end
     if cur.status == "not_started" then
         local d = Move.dist(ctx.pos, center)
         if d > 100 then
-            if task.state.close_once then return "fail", "too far from the breach" end
             local res, why = Move.to(ctx, center, task.key .. ":approach", { near = 60 })
             if res == "fail" then return "fail", why end
             return "running", "walking to the breach"
         end
-        task.state.close_once = true
         local dx, dy = center.x - ctx.pos.x, center.y - ctx.pos.y
         local len = math.sqrt(dx * dx + dy * dy)
         local through = center
@@ -285,20 +362,25 @@ local function run_breach(task, ctx)
         return "running", "activating the breach"
     end
     if cur.status == "stable" then
-        for _, m in ipairs(breach_mobs(ctx)) do
-            if state_of(m.entity).minimap_icon == 1 and reachable(ctx, "mob:" .. m.id, m.entity, 0) then
-                local res, why = Move.to(ctx, m, task.key .. ":rare:" .. m.id, { near = math.max(4, ctx.pilot.reach() * 0.6) })
-                if res == "fail" then
-                    ctx.bot.ignore(m.id)
-                    return "running", "breach rare unreachable (" .. tostring(why) .. ")"
-                end
-                return "running", "killing breach rare"
+        local m = last_rare(ctx)
+        if m then
+            task.state.idle_at = nil
+            local res, why = Move.to(ctx, m, task.key .. ":rare:" .. m.id, { near = math.max(4, ctx.pilot.reach() * 0.6) })
+            if res == "fail" then
+                ctx.bot.ignore(m.id)
+                return "running", "breach rare unreachable (" .. tostring(why) .. ")"
             end
+            return "running", "killing breach rare"
         end
         local res, why = Move.to(ctx, center, task.key .. ":center", { near = 8 })
-        if res == "arrived" then return "done", "breach stabilised" end
         if res == "fail" then return "fail", why end
-        return "running", "breach stabilised, returning to center"
+        if res ~= "arrived" then return "running", "breach stabilised, returning to center" end
+        task.state.idle_at = task.state.idle_at or ctx.now
+        if ctx.now - task.state.idle_at > STABLE_IDLE_MS then
+            core.log("Bot: breach at " .. key_of(cur) .. " stays open without monsters, going on")
+            return "done", "no more breach rares"
+        end
+        return "running", "waiting for the next breach rares"
     end
     return "running", "breach status " .. tostring(cur.status)
 end

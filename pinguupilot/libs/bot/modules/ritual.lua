@@ -62,13 +62,19 @@ local function reachable(ctx, key, target, radius)
 end
 
 local altar_cache = { at = -math.huge, ok = false, r = nil }
+local MANY_MISSES = 5
 
-local function altar_info()
+local function altar_info(seen)
     local now = core.get_update_time()
     local empty = not altar_cache.ok or type(altar_cache.r) ~= "table" or type(altar_cache.r.records) ~= "table" or #altar_cache.r.records == 0
-    if now - altar_cache.at > (empty and 2000 or 250) then
+    local wait = 250
+    if empty then wait = (st.misses or 0) >= MANY_MISSES and not seen and 10000 or 2000 end
+    if now - altar_cache.at > wait then
         altar_cache.ok, altar_cache.r = pcall(core.league.ritual.get_altars)
         altar_cache.at = now
+        local r = altar_cache.ok and altar_cache.r
+        local found = type(r) == "table" and (type(r.records) == "table" and #r.records > 0 or type(r.altars) == "table" and #r.altars > 0)
+        st.misses = found and 0 or (st.misses or 0) + 1
     end
     local ok, r = altar_cache.ok, altar_cache.r
     if not ok or type(r) ~= "table" then return {}, nil, nil end
@@ -195,9 +201,9 @@ function M.propose(ctx, out)
     local okT, at = pcall(ctx.area.get_area_type, ctx.area)
     local act_area = okT and at == 2
     if act_area and mc.run_in_acts == false then return end
-    local recs, completed, total = altar_info()
-    update_pulse(ctx, recs)
     local actors = interactables()
+    local recs, completed, total = altar_info(#actors > 0)
+    update_pulse(ctx, recs)
     local prio = ctx.priority("ritual")
 
     if st.shopped then

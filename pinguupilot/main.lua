@@ -476,11 +476,16 @@ local function has_charges(flask)
     return flask.charges >= flask.per_use
 end
 
+local FLASK_READ_MS = 150
+
 local function do_flasks(me, now)
     if s.grace:get() and me:has_buff("grace_period") then return end
     local vitals = me:get_vitals()
     if not vitals then return end
-    local flasks = core.flasks.get()
+    if not state.flasks or now - state.flasks_at >= FLASK_READ_MS then
+        state.flasks, state.flasks_at = core.flasks.get(), now
+    end
+    local flasks = state.flasks
     if not flasks then return end
     local life = s.use_es:get() and percent(vitals.energy_shield) or percent(vitals.life)
     local mana = percent(vitals.mana)
@@ -498,6 +503,7 @@ local function do_flasks(me, now)
             else
                 okA, r, reason = true, nil, "no context"
             end
+            state.flasks = nil
             local ok = okA and r ~= nil and (r.ret == nil or r.ret == 1)
             if not okA then reason = tostring(r) end
             if okA and r == nil and tostring(reason):find("unbound", 1, true) then
@@ -595,7 +601,7 @@ local function orbwalk(now, focused)
     local cur = core.input.get_cursor_world()
     local cell = cur and cur.grid
     if not pos or not cell then return true end
-    local ctx = { now = now }
+    local ctx = { now = now, pos = pos }
     if s.orb_roll:get() then
         local dr = core.movement.get_dodge_roll()
         if dr and dr.ready and now - orb.roll_at > 60 then
@@ -1685,17 +1691,26 @@ local CLOSE_CELLS = 12
 local CLOSE_MS = 1500
 local close = { at = -math.huge, basics = {} }
 
-local function basic_attack(tw)
+local function basic_insts()
+    local out = {}
     for id, entry in pairs(catalog.by_id) do
         local row = id:find("^player_melee") and pick_row(entry)
-        if row and row.can_use ~= false and row.weapon_ok ~= false and not rejected[id] then
+        if row and row.can_use ~= false and row.weapon_ok ~= false then
             local item = close.basics[id]
             if not item then
                 item = { uid = "basic:" .. id, id = id, name = entry.name or id, enabled = true, target = 1, count = 1, conditions = {}, settings = { range = CLOSE_CELLS } }
                 close.basics[id] = item
             end
-            local inst = instance_for(item)
-            if inst and safe(inst, "canUse", tw) then
+            out[#out + 1] = instance_for(item)
+        end
+    end
+    return out
+end
+
+local function basic_attack(tw)
+    for _, inst in ipairs(basic_insts()) do
+        if not rejected[inst.item.id] then
+            if safe(inst, "canUse", tw) then
                 safe(inst, "use", tw, nil)
                 if cast.waiting then
                     state.status = "Nothing else ready: normal attack"
@@ -1970,10 +1985,16 @@ end
 Bot.pilot.target_id = function() return state.target_id end
 Bot.pilot.strike = function(p)
     if cast.waiting or state.area_block then return false end
+    local at = Poe.Loc(p.x, p.y)
+    for _, inst in ipairs(basic_insts()) do
+        safe(inst, "useAt", at)
+        if cast.waiting then return true end
+    end
     for _, item in ipairs(SK()) do
         local inst = item.enabled and item.id and not readied:holder_of(item) and instance_for(item)
-        if inst and safe(inst, "getSkillObject") then
-            safe(inst, "useAt", Poe.Loc(p.x, p.y))
+        local types = inst and safe(inst, "getSkillObject") and safe(inst, "getSkillTypes")
+        if type(types) == "table" and types.Attack and not types.Mark and not safe(inst, "missingCharge") then
+            safe(inst, "useAt", at)
             if cast.waiting then return true end
         end
     end
@@ -1988,37 +2009,25 @@ Bot.pilot.reach = function()
     return r
 end
 
-local CHARACTER_KEYS = { "rotations", "combos", "active_rotation" }
-
-local function deep_copy(v)
-    if type(v) ~= "table" then return v end
-    local out = {}
-    for k, x in pairs(v) do out[k] = deep_copy(x) end
-    return out
-end
-
-local function use_character(name)
-    if type(name) ~= "string" or name == "" or config.character == name then return end
-    if config.character == nil then
-        config.character = name
+local Profiles = require("profiles")
+Profiles.attach({
+    config = config, elements = s, migrate = Bot.migrate,
+    changed = function()
+        release_all_held()
+        pcall(core.combat.stop_action)
+        cast.waiting = nil
+        instances, current_rotation, edit_rotation_uid = {}, nil, nil
+        rotation.last, rotation.done, rotation.last_item, rotation.repeat_uid = 0, 0, nil, nil
+        reset_run()
+        for _, rot in ipairs(config.rotations) do
+            rot.skills = rot.skills or {}
+            for _, item in ipairs(rot.skills) do migrate(item) end
+        end
         save()
-        return
-    end
-    local all = core.storage.get("character_rotations")
-    if type(all) ~= "table" then all = {} end
-    local old = {}
-    for _, k in ipairs(CHARACTER_KEYS) do old[k] = deep_copy(config[k]) end
-    all[config.character] = old
-    core.storage.set("character_rotations", all)
-    local mine = all[name]
-    for _, k in ipairs(CHARACTER_KEYS) do config[k] = deep_copy((mine or old)[k]) end
-    config.character = name
-    instances, current_rotation, edit_rotation_uid = {}, nil, nil
-    rotation.last, rotation.done, rotation.last_item, rotation.repeat_uid = 0, 0, nil, nil
-    reset_run()
-    save()
-    core.log("Co-Pilot: rotations of " .. name .. (mine and " loaded" or " started as a copy"))
-end
+        publish_values()
+        Bot.configure_evade()
+    end,
+})
 
 local Trace = require("bot.trace")
 
@@ -2049,7 +2058,7 @@ function on_tick(stage)
     if in_game then
         local me0 = core.object_manager.get_local_player()
         if me0 and me0:is_valid() then
-            use_character(me0:get_name())
+            bot_call("character", Profiles.on_character, me0:get_name())
             local te = state.target_id and core.object_manager.get_entity(state.target_id)
             if not te then
                 local okT, t = pcall(core.object_manager.get_target)
@@ -2077,6 +2086,7 @@ function on_tick(stage)
     bot_call("hotkey", Bot.poll_hotkey, focused)
     bot_call("remote", Bot.poll_remote, core.get_update_time())
     bot_call("tick", Bot.tick, now)
+    bot_call("profiles", Profiles.tick, now)
     if in_game and not Bot.running then bot_call("pickup", Picker.tick, now, focused) end
     Share.set("alive_at", now)
     Share.set("combat_on", combat_key.on)
@@ -2372,7 +2382,8 @@ function on_render()
             aim.screen = { id = state.target_id, x = sx, y = sy, on = on_screen }
         end
     end
-    local world = core.render.world()
+    local rings = s.range_circle:get() and combat_key.on or s.target_circle:get() and state.target_id
+    local world = rings and core.render.world()
     if world then
         if s.range_circle:get() and combat_key.on then
             local me = core.object_manager.get_local_player()
@@ -2777,12 +2788,16 @@ end
 
 function on_workspace()
     if Bot.ui_page then page = 2 end
-    local pch, pi = kit.segmented("copilot_page", { "Combat", "Map Bot" }, page)
+    local pch, pi = kit.segmented("copilot_page", { "Combat", "Map Bot", "Profile: " .. Profiles.current() }, page)
     if pch then page = pi end
     kit.space(6)
     hide_standard_settings()
     if page == 2 then
         bot_call("page", BotUI.workspace)
+        return
+    end
+    if page == 3 then
+        bot_call("page", require("profilespage").draw)
         return
     end
     local CombatPage = require("combatpage")
@@ -2830,6 +2845,8 @@ end
 
 function on_unload(reason)
     pcall(BuffBook.flush)
+    pcall(Profiles.flush)
+    pcall(require("bot.store").flush)
     pcall(OrbMove.sprint_stop, "unloaded")
     if reason == "reload" then
         pcall(core.storage.set, "hotkey_resume", { at = os.time(), combat = combat_key.user == true, travel = travel_key.user == true, flask = flask_key.user == true })

@@ -419,9 +419,10 @@ local function run_item(task, ctx)
     if not e or e:get_kind() ~= "item" then
         if not e and task.data and Move.dist(ctx.pos, task.data) > 20 then
             local res, why = Move.to(ctx, task.data, task.key .. ":back", { near = 12 })
-            if res == "fail" then
+            if res == "fail" or res == "arrived" then
                 st.used[task.entity_id] = true
-                return "fail", why
+                core.log("Bot: cannot get back to " .. tostring(task.data.name) .. " (" .. tostring(why or "the way ends before it") .. "), leaving it")
+                return "fail", why or "the way ends before it"
             end
             return "running", "walking back to " .. tostring(task.data.name)
         end
@@ -512,23 +513,35 @@ local function run_gold(task, ctx)
     return "running", "walking over the gold"
 end
 
-local function run_townrun(task, ctx)
+local PORTAL_RUNS = 4
+
+function M.portal_run(ctx, reason)
     local map = ctx.bot.map
     if not map then return "fail", "no map" end
-    if not can_townrun(ctx) then return "fail", "town run not possible" end
+    if not map.resume then
+        if (map.town_runs or 0) >= PORTAL_RUNS then return "fail", "left too often" end
+        if stat(ctx.me, "disable_player_portals") >= 1 then return "fail", "no portals here" end
+        local left = core.map.get_portals_left()
+        if type(left) ~= "number" or left < 1 then return "fail", "no portal left" end
+    end
     local portal = ctx.act.own_portal(ctx.me, 150)
     if portal then
         local res, why = ctx.act.interact(ctx, portal, "loot_townrun", { force = true })
         if res == "sent" and not map.resume then
             map.resume = true
             map.town_runs = (map.town_runs or 0) + 1
-            ctx.event("loot does not fit (" .. tostring(task.data and task.data.name) .. "), going to town and coming back")
+            ctx.event(reason .. ", going to town and coming back")
         end
         if res == "fail" then return "fail", why end
         return "running", "taking the portal (" .. tostring(res) .. ")"
     end
     local ok, why = ctx.act.open_portal(ctx.now, ctx.cfg.movement and ctx.cfg.movement.portal_key)
     return "running", ok and "opening a portal" or ("opening a portal (" .. tostring(why) .. ")")
+end
+
+local function run_townrun(task, ctx)
+    if not can_townrun(ctx) then return "fail", "town run not possible" end
+    return M.portal_run(ctx, "loot does not fit (" .. tostring(task.data and task.data.name) .. ")")
 end
 
 local function nearest_mob(ctx)

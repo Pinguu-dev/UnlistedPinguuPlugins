@@ -23,6 +23,7 @@ local MODULE_OF = {
 
 local FARMED = {
     ["Ritual Farmer"] = "ritual",
+    ["Breach Farmer"] = "breach",
     ["Deliriousness Farmer"] = "delirium",
     ["Expedition Farmer"] = "expedition",
 }

@@ -190,7 +190,7 @@ local SHRIKE = { { "fight", MON .. "Bird2/MutantBird2.ao" }, { "tile", ISLE .. "
 local KRUTOG = { { "fight", MON .. "Goblins/GoblinGiantBoss/GoblinGiantBoss.ao" }, { "icon", "VolcanicWarrensBossActive" }, { "tile", ISLE .. "CoralDungeon/Features/GoblinCaveArena/GoblinCaveArena_01.tdt" } }
 local SIREN = { { "fight", MON .. "SirenMonster/SirenMonsterA.ao" }, { "tile", ISLE .. "CoralDungeon/Features/SirenDonut_01.tdt" } }
 local PRISON = {
-    { "click", OBJ .. "4_5_2/Objects/PrisonerBossArenaBallistaButton" }, { "fight", MON .. "PrisonerMonsterBoss/PrisonerMonsterBoss.ao" },
+    { "ballista", OBJ .. "4_5_2/Objects/PrisonerBossArenaBallistaButton", MON .. "PrisonerMonsterBoss/PrisonerMonsterBoss.ao" }, { "fight", MON .. "PrisonerMonsterBoss/PrisonerMonsterBoss.ao" },
     { "click", OBJ .. "4_5_2/Objects/PrisonBossDoorLeverFinal" }, { "click", OBJ .. "4_5_2/Objects/PrisonBossDoorLever" },
     { "tile", ISLE .. "Prison/Features/LowerPrison/PrisonerArena01.tdt" },
 }
@@ -252,6 +252,18 @@ local function tests_of_mettle(S)
     for _, t in ipairs(open) do does[#does + 1] = { "icon", t.icon } end
     does[#does + 1] = { "tile", ISLE .. "CoralDungeon/Fill_01_forcedblank.tdt" }
     return does
+end
+
+local FORGED = { { "click", NPC .. "4_10/HoodedMentorDigsite", true }, BENEDICTUS[2] }
+local FORGE = {
+    { "fight", BENEDICTUS[1][2] }, { "after", OBJ .. "4_12/Objects/AssembleTrigger", OBJ .. "4_12/Objects/PrecursorForgeZoom" },
+    { "pass", OBJ .. "4_12/Objects/TunnelPlatform" }, { "pass", OBJ .. "4_12/Objects/WalkZoneStart" }, { "click", NPC .. "4_10/HoodedMentorDigsite" },
+    { "near", OBJ .. "4_12/Objects/AssembleTrigger", near = 3 }, { "near", OBJ .. "4_12/Objects/PrecursorForgeZoom", near = 3 }, { "near", OBJ .. "4_12/Objects/PrecursorForge" },
+    { "click", NPC .. "4_10/HoodedMentorDigsite", true }, BENEDICTUS[2],
+}
+
+local function forge(S)
+    return S.quest(MAIN) == 12 and FORGED or FORGE
 end
 
 A.passing = {}
@@ -452,7 +464,7 @@ for _, step in ipairs({
     },
     {
         name = "Survive the ambush in the church", area = "G4_8b", quest = MAIN, min = 23,
-        does = { { "field", OBJ .. "4_8b/Objects/ChurchForceFieldDoor" }, { "click", OBJ .. "4_8b/Objects/ChurchFrontDoor" }, { "hunt" }, { "near", OBJ .. "4_8b/Objects/ChurchBellsAudio" } },
+        does = { { "click", OBJ .. "4_8b/Objects/ChurchFrontDoor" }, { "field", OBJ .. "4_8b/Objects/ChurchForceFieldDoor" }, { "hunt" }, { "near", OBJ .. "4_8b/Objects/ChurchBellsAudio" } },
     },
     {
         name = "Golden Bells", area = "G4_8b", flag = "G4_8b_BellsFound", option = "goldbells",
@@ -468,11 +480,7 @@ for _, step in ipairs({
     { name = "Defeat Benedictus", area = "G4_10", quest = MAIN, min = 17, does = BENEDICTUS },
     {
         name = "Watch the Weapon being forged", area = "G4_10", quest = MAIN, min = 12, reward = true,
-        does = {
-            { "fight", BENEDICTUS[1][2] }, { "click", NPC .. "4_10/HoodedMentorDigsite" }, { "near", OBJ .. "4_12/Objects/PrecursorForgeZoom" }, { "near", OBJ .. "4_12/Objects/AssembleTrigger" },
-            { "near", OBJ .. "4_12/Objects/TunnelPlatform" }, { "near", OBJ .. "4_12/Objects/WalkZoneStart" }, { "near", OBJ .. "4_12/Objects/PrecursorForge" },
-            { "click", NPC .. "4_10/HoodedMentorDigsite", true }, BENEDICTUS[2],
-        },
+        does = forge,
     },
     town("Speak to Rhodri", 10, { { "click", RHODRI, true }, { "tile", A.ship.deck } }),
     { name = "Defeat Tavakai", area = "G4_11_2", quest = MAIN, min = 5, does = TAVAKAI },

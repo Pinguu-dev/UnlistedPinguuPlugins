@@ -11,10 +11,11 @@ local A = {}
 
 A.STRATEGIES = {
     "Default", "Biome Farmer", "Citadel Rusher", "Cleansed Farmer", "Corrupted Nexus Rusher", "Deliriousness Farmer", "Atlas Points",
-    "Atlas Progression", "Jade Isles Rusher", "Expedition Farmer", "Ritual Farmer", "Hideout Hunter", "Manual Map Clearer",
+    "Atlas Progression", "Jade Isles Rusher", "Expedition Farmer", "Ritual Farmer", "Breach Farmer", "Hideout Hunter", "Manual Map Clearer",
 }
 
 A.RITUAL_FARMER = "Ritual Farmer"
+A.BREACH_FARMER = "Breach Farmer"
 A.HIDEOUT_HUNTER = "Hideout Hunter"
 
 A.TEXT = {
@@ -29,6 +30,7 @@ A.TEXT = {
     ["Jade Isles Rusher"] = "Heads for The Jade Isles and runs them, exploring the Atlas until they are in reach.",
     ["Expedition Farmer"] = "Progresses the Expedition quest line, then farms Expedition Logbook (or boss subarea) nodes, expands the ocean with logbooks from the stash and runs Ocean/Island maps to reveal more.",
     ["Ritual Farmer"] = "Walks the Atlas to maps with Ritual altars and runs them. When none is close, it runs normal maps with a Ritual tablet.",
+    ["Breach Farmer"] = "Runs maps with a Breach and turns every other map into one with Breach tablets. Stays until every Breach is closed.",
     ["Hideout Hunter"] = "Walks to Player Hideouts with a reward, uses their beacon, runs every modified map and opens the reward chest. Without a hideout it uncovers new parts of the Atlas until one shows up.",
     ["Manual Map Clearer"] = "Never starts maps. You open and juice the map, the bot walks into your portal and clears it.",
 }
@@ -700,6 +702,74 @@ local function ritual_farmer(mc, nodes, tier, blacklist, now)
     return nil, "Ritual Farmer: no node fits"
 end
 
+A.MONASTERY = "ChayulaLeague"
+local HIVE_AREAS = { MapHive = true, ChayulaLeague_Tower = true }
+
+local function has_content(n, id)
+    if n.map_pin == id then return true end
+    for _, c in ipairs(n.content or {}) do
+        if c == id then return true end
+    end
+    for _, c in ipairs(n.contents or {}) do
+        if type(c) == "table" and c.id == id then return true end
+    end
+    return false
+end
+
+local function has_stat(n, id)
+    return n.stats ~= nil and (tonumber(n.stats[id]) or 0) > 0
+end
+
+function A.is_hive(n)
+    return HIVE_AREAS[n.area] == true or has_content(n, "BreachHive") or has_stat(n, "map_brequel_force_established_encounter")
+end
+
+function A.is_breach(n)
+    return has_content(n, "Breach") or has_stat(n, "map_contains_breach") or has_stat(n, "map_atlas_node_has_breach")
+end
+
+function A.breach_role(n)
+    return A.is_hive(n) and "hive" or A.is_breach(n) and "breach" or "tablet"
+end
+
+local function breach_farmer(mc, nodes, tier, blacklist, now)
+    if Store.module("breach").enabled == false then
+        return nil, "Breach Farmer needs the Breach module, switch it on", "stop"
+    end
+    local hives = mc.breach_hives == true
+    local skip_attempted = mc.skip_attempted ~= false
+    local bmc = hives and setmetatable({ dest_start = true }, { __index = mc }) or mc
+    local function dest(n)
+        local s = n.state or {}
+        if s.completed or s.in_progress or (skip_attempted and s.attempted) or (n.required_tier or 0) > tier then return false end
+        if A.is_hive(n) then return hives and A.base_ok(n) end
+        return A.is_breach(n) and A.allowed(mc, n)
+    end
+    local function unwanted(n)
+        return n.tablet_slots == 0 or (n.state and n.state.attempted) == true or not hives and A.is_hive(n)
+    end
+    local dist, origin, by_id = search(nodes, bmc, tier, blacklist, dest)
+    local near = best_target(nodes, dist, dest, mc.cost_limit or 5)
+    if near then
+        local start, why = path_to(near, dist, origin, by_id, "Breach")
+        if start then return start, why, A.breach_role(start) end
+    end
+    if mc.breach_tablets ~= false then
+        local normal = expansion(nodes, mc, tier, blacklist, unwanted)
+        if normal then return normal, "Breach Farmer: a normal map with Breach tablets", "tablet" end
+    end
+    local count = #nodes
+    if load_pending(count, now) or load_more(count, now) then return nil, "loading the Atlas for Breach maps", "wait" end
+    local far = best_target(nodes, dist, dest)
+    if far then
+        local start, why = path_to(far, dist, origin, by_id, "Breach")
+        if start then return start, why, A.breach_role(start) end
+    end
+    local ex = expansion(nodes, mc, tier, blacklist)
+    if ex then return ex, "Breach Farmer: no Breach map in reach, running a normal map", A.breach_role(ex) end
+    return nil, "Breach Farmer: no node fits"
+end
+
 local HIDEOUT_MAPS = 4
 local TOWER_RANGE = 10
 
@@ -839,6 +909,7 @@ function A.choose(mc, nodes, tier, blacklist)
     if strategy == "Atlas Progression" then return progression(mc, nodes, tier, blacklist, now) end
     if strategy == "Jade Isles Rusher" then return jade_isles(mc, nodes, tier, blacklist, now) end
     if strategy == A.RITUAL_FARMER then return ritual_farmer(mc, nodes, tier, blacklist, now) end
+    if strategy == A.BREACH_FARMER then return breach_farmer(mc, nodes, tier, blacklist, now) end
     if strategy == A.HIDEOUT_HUNTER then return hideout_hunter(mc, nodes, tier, blacklist, now) end
     if strategy == "Expedition Farmer" then
         if not EF then return nil, "Expedition Farmer failed to load", "stop" end
@@ -847,6 +918,19 @@ function A.choose(mc, nodes, tier, blacklist)
     local skip_attempted = mc.skip_attempted ~= false
     local limit = mc.cost_limit or 5
     local pick, why, mode = nil, nil, nil
+    local looking = "loading the rest of the Atlas, no target found yet"
+    if strategy == "Atlas Points" then
+        tiles.sweeping = nil
+    elseif tiles.sweeping and now - tiles.sweeping < limits.load_ms and load_all(nodes, #nodes, now) then
+        return nil, looking, "wait"
+    end
+    local swept = tiles.sweeping ~= nil
+    tiles.sweeping = nil
+    local function sweep()
+        if swept or not load_all(nodes, #nodes, now) then return false end
+        tiles.sweeping = now
+        return true
+    end
     if strategy == "Biome Farmer" then
         local biomes = words(mc.biomes)
         pick, why = route(nodes, mc, tier, blacklist, function(n)
@@ -864,12 +948,15 @@ function A.choose(mc, nodes, tier, blacklist)
             return n.state.citadel or n.map_type == "Citadel" or tostring(n.area or ""):find("Mothersoul", 1, true) ~= nil or n.state.wisps
         end, nil, nil, "citadel")
     elseif strategy == "Cleansed Farmer" then
-        pick, why = route(nodes, mc, tier, blacklist, function(n)
+        local function cleansed(n)
             return n.state.cleansed and not n.state.completed and not (skip_attempted and n.state.attempted)
-        end, limit, nil, "cleansed")
+        end
+        pick, why = route(nodes, mc, tier, blacklist, cleansed, limit, nil, "cleansed")
         if not pick then
+            if sweep() then return nil, looking, "wait" end
             pick, why = route(nodes, mc, tier, blacklist, function(n) return n.state.nexus and not n.state.completed end, nil, nil, "nexus")
         end
+        if not pick then pick, why = route(nodes, mc, tier, blacklist, cleansed, nil, nil, "cleansed") end
     elseif strategy == "Corrupted Nexus Rusher" then
         pick, why = route(nodes, mc, tier, blacklist, function(n) return n.state.nexus and not n.state.completed end, nil, nil, "nexus")
     elseif strategy == "Deliriousness Farmer" then
@@ -893,6 +980,7 @@ function A.choose(mc, nodes, tier, blacklist)
         if mode then return nil, why, mode end
     end
     if pick then return pick, why end
+    if strategy ~= "Atlas Points" and sweep() then return nil, looking, "wait" end
     local ex = expansion(nodes, mc, tier, blacklist)
     if ex then return ex, strategy .. ": nothing in reach, expanding the Atlas" end
     return nil, strategy .. ": no node fits"

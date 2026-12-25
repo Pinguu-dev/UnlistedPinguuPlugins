@@ -26,7 +26,7 @@ local function start_card(theme, story, mc)
                 if b.way then kit.text(b.way, { muted = true }) end
                 if b.next then kit.text("Then: " .. b.next .. (b.next_side and " (side quest)" or b.side and " (main story)" or ""), { muted = true }) end
             else
-                kit.text(story.act().act < 4 and "Goes on with the next act." or "Act 5 is not built yet.", { muted = true })
+                kit.text(story.act().act < 5 and "Goes on with the next act." or "Act 6 is not built yet.", { muted = true })
             end
             kit.space(6)
             if Bot.story_on() then

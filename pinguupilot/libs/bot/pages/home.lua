@@ -13,7 +13,7 @@ local STYLES = {
     FullClear = { title = "Clear everything", picture = "pack", text = "Explores almost the whole map. Slower, more loot." },
     BossRusher = { title = "Objectives only", picture = "boss", text = "Does just what the map asks for, then leaves." },
     ContentFarmer = { title = "League content", picture = "breach", text = "Turns on Breach, Ritual, Abyss and the rest and runs them all." },
-    Story = { title = "Story", picture = "book", text = "Plays the campaign with a new character. Acts 1 to 4 so far." },
+    Story = { title = "Story", picture = "book", text = "Plays the campaign with a new character. Acts 1 to 5 so far." },
 }
 local BOSS = { unknown = "Not found yet", none = "This map has none", alive = "Alive", dead = "Dead" }
 local EVENTS = 8

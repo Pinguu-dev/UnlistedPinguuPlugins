@@ -1,4 +1,4 @@
-local T = { left = 0, on = true }
+local T = { left = 0, on = false }
 
 function T.arm(n)
     T.left = n

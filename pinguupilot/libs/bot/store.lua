@@ -96,22 +96,39 @@ function Store.select(name)
     end
 end
 
-function Store.create(name, from_current)
-    if not name or name == "" or data.profiles[name] then return false end
-    data.profiles[name] = from_current and copy(Store.cfg()) or fill({}, defaults)
-    data.profile = name
+function Store.profile(name)
+    if not data then Store.load() end
+    return data.profiles[name]
+end
+
+function Store.put(name, values)
+    data.profiles[name] = fill(values, defaults)
+    dirty = true
+    return data.profiles[name]
+end
+
+function Store.copy_to(from, name)
+    return Store.put(name, copy(data.profiles[from]))
+end
+
+function Store.fresh(name)
+    return Store.put(name, {})
+end
+
+function Store.rename(from, name)
+    if not data.profiles[from] or data.profiles[name] then return false end
+    data.profiles[name], data.profiles[from] = data.profiles[from], nil
+    if data.profile == from then data.profile = name end
     dirty = true
     return true
 end
 
-function Store.delete(name)
-    local count = 0
-    for _ in pairs(data.profiles) do count += 1 end
-    if count <= 1 or not data.profiles[name] then return false end
+function Store.remove(name)
+    if data.profile == name then return nil end
+    local gone = data.profiles[name]
     data.profiles[name] = nil
-    if data.profile == name then data.profile = next(data.profiles) end
     dirty = true
-    return true
+    return gone
 end
 
 function Store.reset(path)

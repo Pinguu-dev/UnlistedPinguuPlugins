@@ -3,6 +3,7 @@ local P = require("bot.expedition.planner")
 local S = require("bot.expedition.solve")
 local Exact = require("bot.expedition.exact")
 local Store = require("bot.store")
+local Items = require("bot.items")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then EF = nil end
 
@@ -121,7 +122,7 @@ M.TARGET_NAMES[#M.TARGET_NAMES + 1] = ENCASED_NAME
 local function fresh()
     return {
         declined = {}, skipped = {}, fired = {}, class = {}, prog = {}, records = {}, closest = {}, reach = {},
-        det_pos = {},
+        det_pos = {}, known = {},
         plan = nil, snap = nil, snap_at = -math.huge, scan = nil, scan_at = -math.huge, tasks = {}, refresh_at = -math.huge,
         recipe_values = {}, counts = {}, visited = {}, view = nil, sends = {}, place = {}, rerolled = {}, chain = {}, chain_checked = {}, orbit = nil, sub = nil,
     }
@@ -221,9 +222,15 @@ local function area_stat(ctx, key)
     return ok and type(stats) == "table" and tonumber(stats[key]) or 0
 end
 
+local RADIUS_MS = 1000
+
 local function radius_info()
+    local now = core.get_update_time()
+    if st.radius and now - st.radius_at < RADIUS_MS then return st.radius end
     local ok, r = pcall(core.league.expedition.get_radius)
-    return ok and type(r) == "table" and r or {}
+    if not ok or type(r) ~= "table" then return {} end
+    st.radius, st.radius_at = r, now
+    return r
 end
 
 local function explosion_base(ctx)
@@ -380,8 +387,12 @@ local function remnant_blacklisted(r, black)
     return any
 end
 
+local wishes = { preference = nil, blacklist = nil, pref = {}, black = {} }
+
 local function prefs(mc)
-    return split(mc.preference), set_of(split(mc.blacklist))
+    if wishes.preference ~= mc.preference then wishes.preference, wishes.pref = mc.preference, split(mc.preference) end
+    if wishes.blacklist ~= mc.blacklist then wishes.blacklist, wishes.black = mc.blacklist, set_of(split(mc.blacklist)) end
+    return wishes.pref, wishes.black
 end
 
 local function desired_for(ctx, mc, r)
@@ -472,6 +483,25 @@ local function panel_open(r)
     return ok and v == true
 end
 
+local MARKERS_MS = 1000
+
+local function read_markers(now)
+    if st.markers and now - st.markers_at < MARKERS_MS then return st.markers end
+    local out = {}
+    local ok, markers = pcall(core.league.expedition.get_markers)
+    for _, m in ipairs(ok and type(markers) == "table" and markers or {}) do
+        local e = m.entity
+        local p = e and pos_of(e)
+        local id = e and id_of(e)
+        if p and id then
+            local ao = m.ao_path or ao_of(e)
+            out[#out + 1] = { id = id, entity = e, pos = p, path = path_of(e), type = classify_marker(ao), size = tonumber(m.extent) or size_of(e) }
+        end
+    end
+    st.markers, st.markers_at = out, now
+    return out
+end
+
 local function snapshot(ctx)
     if st.snap and ctx.now - st.snap_at < 150 then return st.snap end
     local s = { exc = {}, detonators = {}, markers = {}, remnants = {}, by_id = {}, explosives = {}, positions = {} }
@@ -518,16 +548,7 @@ local function snapshot(ctx)
         end
     end
     table.sort(s.detonators, function(a, b) return a.distance < b.distance end)
-    local okM, markers = pcall(core.league.expedition.get_markers)
-    for _, m in ipairs(okM and type(markers) == "table" and markers or {}) do
-        local e = m.entity
-        local p = e and pos_of(e)
-        local id = e and id_of(e)
-        if p and id then
-            local ao = m.ao_path or ao_of(e)
-            s.markers[#s.markers + 1] = { id = id, entity = e, pos = p, path = path_of(e), type = classify_marker(ao), size = tonumber(m.extent) or size_of(e) }
-        end
-    end
+    s.markers = read_markers(ctx.now)
     local okR, rems = pcall(core.league.expedition.get_rune_remnants)
     for _, r in ipairs(okR and type(rems) == "table" and rems or {}) do
         local e = r.entity
@@ -569,6 +590,26 @@ local function has_expedition_mod(e)
     return false
 end
 
+local MOD_RETRY_MS = 5000
+
+local function known(e, id)
+    local k = st.known[id]
+    if not k then
+        local path = path_of(e)
+        k = { skip = is_spirit(path) or path:find("RuneEncounterController", 1, true) ~= nil, ours = path:find(MONSTER_PREFIX, 1, true) == 1, mod_at = -math.huge }
+        if path == "" then return k end
+        st.known[id] = k
+    end
+    return k
+end
+
+local function modded(e, k, now)
+    if not k.mod and now - k.mod_at >= MOD_RETRY_MS then
+        k.mod, k.mod_at = has_expedition_mod(e), now
+    end
+    return k.mod
+end
+
 local function scan(ctx)
     if st.scan and ctx.now - st.scan_at < SCAN_MS then return st.scan end
     local s = { actors = {}, encased = {}, monsters = {}, chests = {}, geodes = {} }
@@ -590,11 +631,11 @@ local function scan(ctx)
     for _, e in ipairs(core.object_manager.get_entities({ path_contains = "Expedition" }) or {}) do add_actor(e) end
     for _, e in ipairs(core.object_manager.get_entities({ path_contains = "SentinelRandomEncounterObject" }) or {}) do add_actor(e) end
     for _, e in ipairs(core.object_manager.get_entities({ kind = "monster" }) or {}) do
-        if alive(e) then
-            local path = path_of(e)
+        local id = id_of(e)
+        local k = id and known(e, id)
+        if k and not k.skip and alive(e) then
             local p = pos_of(e)
-            local id = id_of(e)
-            if p and id and not is_spirit(path) and not path:find("RuneEncounterController", 1, true) then
+            if p then
                 if not targetable(e) then
                     local sm = states_of(e)
                     if sm.boss_life_bar ~= nil and sm.inherent_explosion_radius ~= nil then
@@ -602,10 +643,8 @@ local function scan(ctx)
                     end
                 end
                 local okH, hostile = pcall(e.is_hostile, e)
-                if okH and hostile ~= false and ao_of(e) ~= DAEMON_AO and not ctx.bot.is_ignored(id) then
-                    if path:find(MONSTER_PREFIX, 1, true) == 1 or (dist(ctx.pos, p) <= 200 and has_expedition_mod(e)) then
-                        s.monsters[#s.monsters + 1] = { id = id, entity = e, pos = p }
-                    end
+                if okH and hostile ~= false and (k.ours or (dist(ctx.pos, p) <= 200 and modded(e, k, ctx.now))) and not ctx.bot.is_ignored(id) and ao_of(e) ~= DAEMON_AO then
+                    s.monsters[#s.monsters + 1] = { id = id, entity = e, pos = p }
                 end
             end
         end
@@ -615,6 +654,7 @@ local function scan(ctx)
 end
 
 local function nearest_monster(ctx)
+    if st.nearest_at == ctx.now then return st.nearest end
     local best, best_immune, bd = nil, true, math.huge
     for _, m in ipairs(scan(ctx).monsters) do
         if alive(m.entity) and targetable(m.entity) and reachable(ctx, m.pos, 0) then
@@ -626,6 +666,7 @@ local function nearest_monster(ctx)
             end
         end
     end
+    st.nearest, st.nearest_at = best, ctx.now
     return best
 end
 
@@ -1148,7 +1189,57 @@ local REWARD_WAIT_MS = 4000
 local REWARD_LAST_MS = 1500
 local REWARD_RADIUS = 40
 
-local function new_items(pos, seen, record)
+local function runes_of(ctx)
+    local map = ctx.bot.map
+    if not map then return nil end
+    map.runes = map.runes or { by = {}, got = 0, got_div = 0, coming = 0, coming_div = 0, taken = 0, count = 0, unpriced = 0 }
+    return map.runes
+end
+
+local function track_runes(ctx, s)
+    local runes = runes_of(ctx)
+    if not runes then return end
+    local mc = ctx.mcfg(M.id)
+    local planned = {}
+    for _, r in ipairs(st.view and st.view.runes or {}) do planned[r.id] = r.planned end
+    for _, r in ipairs(s.remnants) do
+        local x = runes.by[r.id]
+        if r.state == 7 or r.state == 8 then
+            if x then x.taken = true end
+        elseif not (x and x.taken) then
+            local lootable = r.state == 6
+            local left_out = st.declined[r.id] or planned[r.id] == false and st.class[r.id] ~= "Standalone"
+            local recipe = r.chosen
+            if not recipe and not left_out and passes_slots(mc, r) then
+                local d = desired_for(ctx, mc, r)
+                recipe = d and d.recipe
+            end
+            runes.by[r.id] = recipe and (lootable or not left_out) and { ex = recipe_value(ctx, recipe) } or nil
+        end
+    end
+    runes.coming, runes.taken, runes.count, runes.unpriced = 0, 0, 0, 0
+    for _, x in pairs(runes.by) do
+        runes.count += 1
+        if x.taken then
+            runes.taken += 1
+        elseif x.ex > 0 then
+            runes.coming += x.ex
+        else
+            runes.unpriced += 1
+        end
+    end
+    local divine = Items.value_ex({ id = "Metadata/Items/Currency/CurrencyModValues" }) or 0
+    runes.coming_div = divine > 0 and runes.coming / divine or 0
+    runes.got_div = divine > 0 and runes.got / divine or 0
+end
+
+local function count_reward(ctx, e)
+    local runes = runes_of(ctx)
+    local ok, row = pcall(e.get_item, e)
+    if runes and ok and row then runes.got += Items.value_ex(row) or 0 end
+end
+
+local function new_items(pos, seen, record, reward_ctx)
     local fresh = 0
     for _, e in ipairs(core.object_manager.get_entities({ kind = "item" }) or {}) do
         local id = id_of(e)
@@ -1156,6 +1247,7 @@ local function new_items(pos, seen, record)
         if p and dist(p, pos) <= REWARD_RADIUS then
             fresh = fresh + 1
             if record then seen[id] = true end
+            if reward_ctx then count_reward(reward_ctx, e) end
         end
     end
     return fresh
@@ -1194,7 +1286,7 @@ local function engaged_remnant(ctx, s)
     local why
     if r and (r.state == 7 or r.state == 8) then
         g.done_at = g.done_at or ctx.now
-        if new_items(r.pos, g.items, true) > 0 then
+        if new_items(r.pos, g.items, true, ctx) > 0 then
             g.dropped_at = ctx.now
         end
         if g.dropped_at and ctx.now - g.dropped_at > REWARD_LAST_MS then
@@ -1285,6 +1377,7 @@ local function refresh(ctx)
     local prio = ctx.priority("expedition")
     reconcile(ctx, s)
     watch_rewards(ctx, s)
+    track_runes(ctx, s)
     local grab = nearest_grab(ctx, s)
     if grab then
         out[#out + 1] = {
@@ -1308,15 +1401,19 @@ local function refresh(ctx)
     if not logbook and not chain_open then
         local best, bd = nil, math.huge
         local function consider(id, p)
-            if (st.closest[id] or math.huge) <= SCOUT_DISTANCE then return end
+            if (st.closest[id] or math.huge) <= SCOUT_DISTANCE or ctx.tasks.blacklist["exped_scout:" .. id] then return end
             if not reachable(ctx, p, 0) then return end
-            local d = dist(ctx.pos, p)
+            local d = id == st.scout_id and -1 or dist(ctx.pos, p)
             if d < bd then best, bd = { id = id, pos = p }, d end
         end
         for _, m in ipairs(s.markers) do
             if m.type and marker_enabled(mc, m.type) then consider(m.id, m.pos) end
         end
         for _, d in ipairs(s.detonators) do consider(d.id, d.pos) end
+        if best and best.id ~= st.scout_id then
+            st.scout_id = best.id
+            core.log(string.format("Bot: Expedition scouting %s at %d,%d (distance %.0f)", tostring(best.id), best.pos.x, best.pos.y, bd))
+        end
         if best then
             out[#out + 1] = {
                 key = "exped_scout:" .. best.id, kind = "scout", label = "Scout expedition marker/detonator", cell = best.pos,
@@ -2393,11 +2490,30 @@ function ATTACK.defend(task, ctx)
     return a
 end
 
+local SCOUT_LIMIT_MS = 60000
+
+local function scout_stalled(ctx, id, cell)
+    st.scouting = st.scouting or {}
+    local d = dist(ctx.pos, cell)
+    local w = st.scouting[id]
+    if not w or d < w.near - 5 then
+        st.scouting[id] = { near = d, spent = 0, at = ctx.now }
+        return false
+    end
+    w.spent, w.at = w.spent + math.min(ctx.now - w.at, 250), ctx.now
+    return w.spent > SCOUT_LIMIT_MS
+end
+
 function M.run(task, ctx)
     local enemy = ATTACK.defend(task, ctx)
     if enemy then return fight(ctx, task, enemy, "Killing the attacker first") end
     if task.kind == "scout" then
         if (st.closest[task.data.id] or math.huge) <= SCOUT_DISTANCE then return "done", "scouted" end
+        if scout_stalled(ctx, task.data.id, task.cell) then
+            core.log("Bot: Expedition giving up on scouting " .. tostring(task.data.id) .. ", no closer for 60 s")
+            st.closest[task.data.id] = 0
+            return "done", "not getting closer"
+        end
         local res, why = Move.to(ctx, task.cell, task.key, { near = 10 })
         if res == "fail" then return "fail", why end
         if res == "arrived" then st.closest[task.data.id] = 0 end
@@ -2450,6 +2566,8 @@ function M.preview(ctx)
     return false, "no excavation with explosives left"
 end
 
+local DRAW_RANGE = 160 * CELL_WORLD
+
 function M.overlay(theme)
     if st.preview then
         if st.preview.solve then resume_solve(st.preview, 1) else st.preview = nil end
@@ -2464,7 +2582,8 @@ function M.overlay(theme)
         v.area = v.area or id
         v.shown = id ~= nil and id == v.area
         if not v.shown then return end
-        local ok, list = pcall(core.league.expedition.get_excavations)
+        local ok, list = true, st.snap and now - st.snap_at < 1500 and st.snap.exc
+        if not list then ok, list = pcall(core.league.expedition.get_excavations) end
         for _, x in ipairs(ok and type(list) == "table" and list or {}) do
             if x.index == v.index and (#(x.deployed or {}) > 0 or not st.fired[v.index]) then v.placed = x.deployed or {} end
         end
@@ -2483,16 +2602,21 @@ function M.overlay(theme)
     if not v.shown or not v.wplan then return end
     local plan_color, put_color, miss_color = theme.accent, { 80, 220, 120, 255 }, { 150, 150, 150, 220 }
     local wp = core.render.world()
-    if wp then
+    local me = core.object_manager.get_local_player()
+    local at = me and me:get_world_position()
+    if wp and at then
         local radius = v.radius * CELL_WORLD
+        local function near(w)
+            return w and math.abs(w.x - at.x) < DRAW_RANGE and math.abs(w.y - at.y) < DRAW_RANGE
+        end
         for i, w in ipairs(v.wplan) do
-            if w and not v.wput[i] then
+            if near(w) and not v.wput[i] then
                 wp:ring(w.x, w.y, radius, { width = 4, glow = 8, color = plan_color })
                 wp:text(w.x, w.y, "Plan " .. i, { size = 15, font = "semibold", color = plan_color })
             end
         end
         for i, w in ipairs(v.wput) do
-            if w then
+            if near(w) then
                 wp:ring(w.x, w.y, radius, { width = 5, glow = 10, color = put_color })
                 wp:text(w.x, w.y, "Placed " .. i, { size = 15, font = "semibold", color = put_color })
             end

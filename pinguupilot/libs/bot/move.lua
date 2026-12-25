@@ -20,6 +20,7 @@ local ticket = nil
 local issued_at = -math.huge
 local anchor = nil
 local stuck_level = 0
+local SEAM_ROLL_MS = 1500
 local last_pos = nil
 local rolls = nil
 local last_call = -math.huge
@@ -217,7 +218,7 @@ local function search(x, y, range)
     local region = Move.region and Move.region(near)
     local me = region and core.object_manager.get_local_player()
     local pos = me and me:get_position()
-    if pos and Move.region(pos) == region then return near end
+    if region and pos and Move.region(pos) == region then return near end
     local now = core.get_update_time()
     local area = region or math.floor(near.x / 64) .. ":" .. math.floor(near.y / 64)
     if now < (shut_regions[area] or 0) then return core.nav.find_walkable_cell(x, y, range, { reachable = true }) end
@@ -289,6 +290,62 @@ function Move.links_work()
     return dead_links() == nil
 end
 
+local WALL_FIRST, WALL_GROW, WALL_MAX, WALL_GAP = 20, 6, 6, 4
+local WALL_KEEP_MS = 120000
+local WALL_SEARCH_MS = 2500
+local walls = { list = {}, area = nil }
+
+local function walls_here()
+    local a = core.object_manager.get_current_area()
+    local id = a and a:get_id()
+    if walls.area ~= id then walls = { list = {}, area = id } end
+    local now = core.get_update_time()
+    for i = #walls.list, 1, -1 do
+        if now >= walls.list[i].till then table.remove(walls.list, i) end
+    end
+    return walls.list
+end
+
+local function walls_between(from, dest)
+    local out = nil
+    for _, w in ipairs(walls_here()) do
+        if dist(from, w) > w.radius and dist(dest, w) > w.radius then
+            out = out or {}
+            out[#out + 1] = { x = w.x, y = w.y, radius = w.radius }
+        end
+    end
+    return out
+end
+
+local function enemy_beside(pos)
+    for _, e in ipairs(core.object_manager.get_entities({ kind = "monster", max_distance = 25 }) or {}) do
+        if e:is_alive() == true and e:is_hostile() == true and e:is_targetable() == true then return true end
+    end
+    return false
+end
+
+local function add_wall(pos)
+    local list = walls_here()
+    if not path or #list >= WALL_MAX or enemy_beside(pos) then return false end
+    local radius = WALL_FIRST + WALL_GROW * #list
+    local first, fd = 1, math.huge
+    for i, c in ipairs(path) do
+        local d = dist(pos, c)
+        if d < fd then first, fd = i, d end
+    end
+    for i = first, #path do
+        local c = path[i]
+        if c.via then return false end
+        if dist(pos, c) >= radius + WALL_GAP then
+            if goal and dist(goal.dest or goal, c) <= radius then return false end
+            list[#list + 1] = { x = math.floor(c.x), y = math.floor(c.y), radius = radius, till = core.get_update_time() + WALL_KEEP_MS }
+            core.log(string.format("Bot: something not on the map blocks the way at %.0f,%.0f, looking for a way around %.0f,%.0f", pos.x, pos.y, c.x, c.y))
+            return true
+        end
+    end
+    return false
+end
+
 local function request_path(from, to, key, plain)
     from = core.nav.find_walkable_cell(from.x, from.y, 10) or from
     local dest = Move.spot(to.x, to.y, 20, true)
@@ -301,7 +358,13 @@ local function request_path(from, to, key, plain)
     local opts = { replaces = job, soft_margin = WALL_MARGIN, blocked = dead_links() }
     if stuck_level > 0 and not plain then opts.live_blockers = true end
     if Move.avoid_danger then opts.avoid_danger = { cost = 3000 } end
-    local j, why = core.nav.find_way_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, opts)
+    local around = not plain and walls_between(from, dest)
+    local j, why
+    if around then
+        j, why = core.nav.find_path_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, { replaces = job, soft_margin = WALL_MARGIN, blocked = around, avoid_danger = opts.avoid_danger, max_expanded = 400000 })
+        around = j ~= nil
+    end
+    if not j then j, why = core.nav.find_way_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, opts) end
     if not j and opts.avoid_danger then
         opts.avoid_danger = nil
         j, why = core.nav.find_way_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, opts)
@@ -346,7 +409,7 @@ local function request_path(from, to, key, plain)
     end
     job = j
     if not goal or goal.key ~= key then Move.wait_since = nil end
-    goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, live = opts.live_blockers }
+    goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, live = opts.live_blockers, around = around or nil }
     path, waypoint = nil, nil
     return true
 end
@@ -367,7 +430,7 @@ local function cells_of(res)
 end
 
 local function sync_path(from)
-    if not goal or not goal.dest or goal.sync_tried then return false end
+    if not goal or not goal.dest or goal.sync_tried or goal.around then return false end
     goal.sync_tried = true
     local ok, res, why = pcall(core.nav.find_way, { x = from.x, y = from.y }, { x = goal.dest.x, y = goal.dest.y })
     if ok and type(res) == "table" and (res.legs or res[1]) then
@@ -383,6 +446,42 @@ local function sync_path(from)
     end
     core.log("Bot: path search did not finish and the direct search failed: " .. tostring(ok and (why or res) or res) .. " (job: " .. tostring(Move.job_why) .. ")")
     return false
+end
+
+local shut_note = { at = -math.huge }
+
+function Move.note_shut(to, why)
+    local now = core.get_update_time()
+    if now - shut_note.at < 30000 then return end
+    shut_note.at = now
+    local me = core.object_manager.get_local_player()
+    local pos = me and me:get_position()
+    if not pos then return end
+    local rows = {}
+    for _, e in ipairs(core.object_manager.get_entities({ has_type = "triggerable_blockage", max_distance = 250 }) or {}) do
+        local okB, b = pcall(e.get_blockage, e)
+        local p = e:get_position()
+        if p and okB and type(b) == "table" and #rows < 25 then
+            rows[#rows + 1] = string.format("%s %d,%d%s%s%s", tostring(e:get_path()):match("([^/]+)$") or "?", p.x, p.y, b.enabled and " shut" or " open", b.locked and " locked" or "", e:is_targetable() == true and " usable" or "")
+        end
+    end
+    local over = {}
+    for _, l in ipairs(core.nav.get_links() or {}) do
+        if #over < 12 then over[#over + 1] = string.format("%s %d,%d>%d,%d", tostring(l.source), l.from.x, l.from.y, l.to.x, l.to.y) end
+    end
+    local usable = {}
+    for _, e in ipairs(core.object_manager.get_entities({ max_distance = 80 }) or {}) do
+        local k, p = e:get_kind(), e:get_position()
+        if p and #usable < 12 and k ~= "monster" and k ~= "item" and k ~= "player" and e:is_targetable() == true then
+            usable[#usable + 1] = string.format("%s %d,%d", tostring(e:get_path()):match("([^/]+)$") or "?", p.x, p.y)
+        end
+    end
+    local dead = {}
+    for _, d in ipairs(dead_links() or {}) do dead[#dead + 1] = d.x .. "," .. d.y end
+    local at = { x = math.floor(to.x), y = math.floor(to.y) }
+    core.log(string.format("Bot: no way (%s) from %d,%d to %d,%d: same ground %s, by foot %s, with crossings %s; closed things: %s; usable near: %s; crossings: %s; given up: %s", tostring(why), pos.x, pos.y, at.x, at.y,
+        tostring(Move.region and Move.region(at) and Move.region(pos) == Move.region(at)), tostring(core.nav.is_reachable(at, 20)), tostring(core.nav.is_reachable(at, 20, { links = true })),
+        table.concat(rows, " | "), table.concat(usable, " | "), table.concat(over, " | "), table.concat(dead, " | ")))
 end
 
 local function poll_path()
@@ -411,6 +510,11 @@ local function poll_path()
             Move.status = "path went stale, searching again"
             return
         end
+        if goal and goal.around and w ~= "stale" and w ~= "cancelled" then
+            walls.list = {}
+            core.log("Bot: there is no way around (" .. w .. "), trying straight on again")
+            if request_path(goal.from or goal, goal, goal.key, true) then return end
+        end
         if goal and goal.live and w ~= "stale" and w ~= "cancelled" and request_path(goal.from or goal, goal, goal.key, true) then
             Move.status = "searching without live obstacles (" .. w .. ")"
             return
@@ -431,6 +535,7 @@ local function poll_path()
         end
         Move.status = "no path: " .. w
         goal.failed = why
+        if w == "no_way" then Move.note_shut(goal.dest or goal, w) end
     end
 end
 
@@ -526,6 +631,7 @@ local function check_creep(ctx, now, pos, cell, key)
     creep.level += 1
     core.log(string.format("Bot: no way forward at %.0f,%.0f towards %.0f,%.0f, try %d", pos.x, pos.y, cell.x, cell.y, creep.level))
     if creep.level == 1 then
+        add_wall(pos)
         stuck_level = 1
         return goal and request_path(pos, goal, goal.key) and "repath" or nil
     elseif creep.level == 2 then
@@ -552,6 +658,7 @@ local function check_stuck(now, pos)
         if goal then request_path(pos, goal, goal.key) end
         return "repath"
     elseif stuck_level == 2 then
+        if goal and add_wall(pos) and request_path(pos, goal, goal.key) then return "repath" end
         local a = math.random() * math.pi * 2
         local c = core.nav.find_walkable_cell(pos.x + math.cos(a) * SIDESTEP, pos.y + math.sin(a) * SIDESTEP, SIDESTEP, { reachable = true })
         if c then
@@ -849,6 +956,13 @@ function Move.to(ctx, cell, key, opts)
     if not path then
         if anchor then anchor.at = now end
         Move.wait_since = Move.wait_since or now
+        if goal and goal.around and now - Move.wait_since > WALL_SEARCH_MS then
+            walls.list = {}
+            core.log("Bot: the search for a way around takes too long, trying straight on again")
+            request_path(pos, goal, goal.key, true)
+            Move.wait_since = now
+            return "moving"
+        end
         if now - Move.wait_since > 8000 then
             Move.reset()
             Move.wait_since = nil
@@ -860,7 +974,7 @@ function Move.to(ctx, cell, key, opts)
             Move.wait_since = nil
             return "moving"
         end
-        if now - Move.wait_since > 1500 and now - issued_at > IDLE_REISSUE_MS and clear_line(pos, cell) then
+        if now - Move.wait_since > 1500 and not (goal and goal.around) and now - issued_at > IDLE_REISSUE_MS and clear_line(pos, cell) then
             Move.issue(cell)
             issued_at = now
             Move.status = "walking directly while the path search runs"
@@ -885,6 +999,13 @@ function Move.to(ctx, cell, key, opts)
         if now - issued_at > IDLE_REISSUE_MS then
             Move.issue(l)
             issued_at = now
+        end
+        if Move.at_seam(l) then
+            if not Move.seam_since or now - Move.seam_seen > 1000 then Move.seam_since = now end
+            Move.seam_seen = now
+            if now - Move.seam_since > SEAM_ROLL_MS then Move.roll(ctx, l) end
+            Move.status = "walking across the thin line"
+            return "moving"
         end
         Move.status = "walking through the door"
         return "moving"
@@ -1068,6 +1189,62 @@ local function door_sides(t, p)
     return nil
 end
 
+local SEAM_CELLS, SEAM_SIDE, SEAM_RADIUS, SEAM_REST_MS = 4, 6, 170, 30000
+
+local function find_seam(t, at, mine, theirs)
+    local best, top = {}, 0
+    for _, dir in ipairs({ { 1, 0 }, { 0, 1 } }) do
+        local dx, dy = dir[1], dir[2]
+        for row = -SEAM_RADIUS, SEAM_RADIUS, 3 do
+            local last, last_at = 0, 0
+            for i = -SEAM_RADIUS, SEAM_RADIUS do
+                local x, y = at.x + i * dx + row * dy, at.y + i * dy + row * dx
+                local r = t.region(x, y)
+                if r == mine or r == theirs then
+                    if last ~= 0 and r ~= last and i - last_at - 1 <= SEAM_CELLS then
+                        local back = i - last_at - 1 + SEAM_SIDE
+                        local a, b = { x = x - back * dx, y = y - back * dy }, { x = x + SEAM_SIDE * dx, y = y + SEAM_SIDE * dy }
+                        if t.region(a.x, a.y) == last and t.region(b.x, b.y) == r then
+                            local free = math.min(t.clearance(a.x, a.y), t.clearance(b.x, b.y))
+                            if free > top then best, top = {}, free end
+                            if free == top then best[#best + 1] = { a, b } end
+                        end
+                    end
+                    last, last_at = r, i
+                elseif r ~= 0 then
+                    last = 0
+                end
+            end
+        end
+    end
+    return best[math.ceil(#best / 2)]
+end
+
+function Move.bridge_seam(ctx, at)
+    if doors.area ~= ctx.area:get_id() then return end
+    local s = doors.seam
+    if s and (s.link or ctx.now - s.at < SEAM_REST_MS) then return end
+    doors.seam = { at = ctx.now }
+    local okT, t = pcall(ctx.area.get_terrain, ctx.area)
+    if not okT or type(t) ~= "table" then return end
+    at = { x = math.floor(at.x), y = math.floor(at.y) }
+    local mine, theirs = t.region(math.floor(ctx.pos.x), math.floor(ctx.pos.y)), t.region(at.x, at.y)
+    if mine == 0 or theirs == 0 or mine == theirs then return end
+    local found = find_seam(t, at, mine, theirs)
+    if not found then return end
+    local a, b = found[1], found[2]
+    doors.seam = { at = ctx.now, a = a, b = b, link = core.nav.add_offmesh_connection(a, b) }
+    if not doors.seam.link then return end
+    Move.forget_regions()
+    core.log(string.format("Bot: the ground is only split by a thin line at %d,%d > %d,%d, going across there", a.x, a.y, b.x, b.y))
+end
+
+local function at_seam(l)
+    local s = doors.seam
+    return s ~= nil and s.link ~= nil and (dist(s.a, l) < 3 or dist(s.b, l) < 3)
+end
+Move.at_seam = at_seam
+
 function Move.update_door_links(ctx)
     if ctx.now - doors.at < 1000 then return end
     doors.at = ctx.now
@@ -1083,7 +1260,7 @@ function Move.update_door_links(ctx)
         local okB, b = pcall(e.get_blockage, e)
         local closed = okB and type(b) == "table" and b.enabled == true and not b.locked
         local d = id and doors.links[id]
-        if id and closed and not d and not path:find("ForceField", 1, true) and not path:find("4_5_1/Objects/PrisonDoorClosed", 1, true) and not path:find("4_5_2/Objects/JusticeDoorLocked", 1, true) and not path:lower():find("block", 1, true) then
+        if id and closed and not d and not path:find("ForceField", 1, true) and not path:find("4_5_1/Objects/PrisonDoorClosed", 1, true) and not path:find("4_5_2/Objects/JusticeDoorLocked", 1, true) and not path:lower():find("block", 1, true) and not path:lower():find("secret", 1, true) and not path:find("BossExit", 1, true) and not path:find("/Chests/", 1, true) then
             if terrain == nil then
                 local okT, t = pcall(ctx.area.get_terrain, ctx.area)
                 terrain = okT and type(t) == "table" and t.region and t or false

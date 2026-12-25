@@ -519,6 +519,7 @@ local function request_nearby(ctx, c)
 end
 
 local EXPLORE_KEEP_MS = 45000
+local REGION_FRESH_MS = 5000
 
 local function find_explore(ctx)
     if not st.terrain or ctx.now - (st.terrain_at or 0) > 30000 then
@@ -650,6 +651,12 @@ function M.live_rares()
 end
 
 function M.region(cell)
+    if core.get_update_time() - (st.terrain_at or -math.huge) > REGION_FRESH_MS then
+        local area = core.object_manager.get_current_area()
+        local fresh = area and area:get_terrain()
+        if fresh then st.terrain = fresh end
+        st.terrain_at = core.get_update_time()
+    end
     local t = st.terrain
     if not t or not cell then return nil end
     local ok, r = pcall(t.region, math.floor(cell.x + 0.5), math.floor(cell.y + 0.5))

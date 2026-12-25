@@ -32,6 +32,14 @@ local M = {
         ritual_tablets = true,
         ritual_tablet_natural = false,
         ritual_tablet_roll = false,
+        breach_tablets = true,
+        breach_tablet_count = 3,
+        breach_tablet_for = "Hiveblood",
+        breach_tablet_must = false,
+        breach_tablet_roll = false,
+        breach_tablet_hive = false,
+        breach_hives = false,
+        breach_minutes = 15,
         hideout_min_ex = 0,
         hideout_unknown = true,
         hideout_towers = true,
@@ -50,6 +58,20 @@ local M = {
         exp_use_time_limit = true,
         exp_time_limit = 10,
         exp_force_extend = false,
+        exp_way_own = false,
+        exp_way_tablets = {
+            { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
+            { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
+            { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
+            { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
+        },
+        exp_grand_own = false,
+        exp_grand_tablets = {
+            { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
+            { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
+            { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
+            { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
+        },
         manual_exit = true,
         progression = {},
         allow_unique = false,
@@ -91,6 +113,7 @@ local TAB_WAIT_MS = 10000
 local OMEN_TOGGLE_WAIT = 1000
 local BLOOM_NAME = "Sacred Bloom"
 local MAX_BLOOM_TRIES = 3
+local TABLET_SEND_MS, TABLET_SLOT_WAIT_MS, TABLET_LIMIT_MS = 900, 8000, 20000
 
 local function fresh(pins)
     return { step = "waystone", at = nil, node = nil, waystone = nil, pins = pins, note = nil }
@@ -99,6 +122,37 @@ end
 local st = fresh(nil)
 local node_fails = {}
 local blacklist = {}
+local banned = {}
+
+local function place_of(n)
+    return n.x and n.y and n.x .. "," .. n.y or tostring(n.id)
+end
+
+local function ban(n)
+    blacklist[n.id] = true
+    if n.x and n.y then banned[n.x .. "," .. n.y] = true end
+end
+
+local function rebuild_bans(nodes)
+    table.clear(blacklist)
+    if not next(banned) then return end
+    for _, n in ipairs(nodes) do
+        if banned[tostring(n.x) .. "," .. tostring(n.y)] then blacklist[n.id] = true end
+    end
+end
+
+function M.sync_node(node)
+    if not node or not node.id or not node.x or core.endgame.is_open() ~= true then return end
+    local n = core.endgame.get_node(node.id)
+    if type(n) == "table" and n.x == node.x and n.y == node.y then return end
+    for _, m in ipairs(core.endgame.get_nodes() or {}) do
+        if m.x == node.x and m.y == node.y then
+            core.log("Bot: the Atlas number of " .. tostring(node.name) .. " changed from " .. tostring(node.id) .. " to " .. tostring(m.id))
+            node.id = m.id
+            return
+        end
+    end
+end
 local run_fails = 0
 local REFUSED_KEEP_S = 6 * 3600
 local refused_nodes = nil
@@ -139,7 +193,7 @@ local bloom_tries = {}
 function M.on_area(area)
     if area and not area:is_hideout() and not area:is_town() then
         run_fails = 0
-        if st.node then node_fails[st.node.id] = nil end
+        if st.node then node_fails[place_of(st.node)] = nil end
     end
     st = fresh(st.pins)
     sends = {}
@@ -379,7 +433,7 @@ local function omens_ready(ctx, mc, names)
             end
             if not found then return false, "no omen found: " .. n end
             if not stash_open() then return "need_stash", "fetching " .. n end
-            if core.inventory.find_space(found.row.w or 1, found.row.h or 1, "main") == nil then return false, "no inventory space for " .. n end
+            if not ctx.act.has_room(found.row.w, found.row.h) then return false, "no inventory space for " .. n end
             if ctx.act.every("device_omen_withdraw", 700, ctx.now) then
                 local r, why = withdraw_from(found.row, found.tab)
                 if not r then core.log("Bot: omen withdraw refused: " .. tostring(why)) end
@@ -700,6 +754,7 @@ local function choose_node(mc, tier)
     end
     local index_of = {}
     for i, n in ipairs(nodes) do index_of[n.id] = i end
+    rebuild_bans(nodes)
     block_refused(nodes)
     Hideouts.sync(nodes)
     if mc.strategy and mc.strategy ~= "Default" then
@@ -808,6 +863,32 @@ end
 
 local logged_portals = {}
 
+local function rejoin_refusals()
+    local n = 0
+    for _, m in ipairs(core.chat.get_messages(100) or {}) do
+        if tostring(m.text or ""):find("cannot rejoin this area", 1, true) then n += 1 end
+    end
+    return n
+end
+
+local function shut_out(now)
+    if not st.refusals then
+        st.refusals, st.refusals_at = rejoin_refusals(), now
+        return false
+    end
+    if now - st.refusals_at < 300 then return false end
+    local n = rejoin_refusals()
+    local more = n > st.refusals
+    st.refusals, st.refusals_at = n, now
+    return more
+end
+
+function M.hub_portal(e)
+    local ok, target = pcall(e.get_target_area, e)
+    if ok and target == Atlas.MONASTERY then return true end
+    return tostring(e:get_name() or ""):lower():find("monastery of the keepers", 1, true) ~= nil
+end
+
 local function portals(ctx)
     local dev = core.endgame.get_map_device()
     local dev_id = dev and dev:get_id()
@@ -823,7 +904,7 @@ local function portals(ctx)
                 logged_portals[id] = true
                 core.log("Bot: hideout portal " .. path .. " kind=" .. tostring(kind) .. " owner=" .. tostring(owner))
             end
-            if owner == nil or owner == "" or owner == ctx.me:get_name() then out[#out + 1] = e end
+            if (owner == nil or owner == "" or owner == ctx.me:get_name()) and not M.hub_portal(e) then out[#out + 1] = e end
         end
     end
     return out
@@ -864,14 +945,14 @@ local function reset_node_state()
     st.open_node_failed = nil
     st.attempted_ready = nil
     st.centered = nil
-    st.inserted = nil
     st.wfp = nil
     st.pins = nil
     st.activated_at = nil
     st.tablet_plan = nil
     st.usable = nil
     st.tablet_stash_done = nil
-    st.lifted_col = nil
+    st.tablet_needed = nil
+    st.tablets_rechecked = nil
     st.quest_msgs = nil
 end
 
@@ -879,9 +960,10 @@ local function retry(ctx, why)
     run_fails = run_fails + 1
     local n = st.node
     if n and n.id then
-        node_fails[n.id] = (node_fails[n.id] or 0) + 1
-        if node_fails[n.id] >= MAX_NODE_FAILS then
-            blacklist[n.id] = true
+        local place = place_of(n)
+        node_fails[place] = (node_fails[place] or 0) + 1
+        if node_fails[place] >= MAX_NODE_FAILS then
+            ban(n)
             ctx.event("Atlas node " .. tostring(n.name) .. " blacklisted after " .. MAX_NODE_FAILS .. " failures")
         end
     end
@@ -973,15 +1055,49 @@ local function ritual_slots(mc, slots, role)
     return slots
 end
 
+M.BREACH_GAINS = { "Hiveblood", "Wombgifts", "Rare monsters" }
+local BREACH_PREFER = {
+    ["Hiveblood"] = { "breachhivebloodquantity", "breachwombgiftquantity" },
+    ["Wombgifts"] = { "breachwombgiftquantity", "breachwombgiftlevelchance", "breachhivebloodquantity" },
+    ["Rare monsters"] = { "breachadditionalrares", "breachraremonsterpotency", "breachmonsterquantity" },
+}
+
+function M.breach_slots(mc, slots, role)
+    local wanted = role ~= "hive" or mc.breach_tablet_hive == true
+    local own, rest = {}, {}
+    for _, s in ipairs(slots) do
+        local breach = (s.type .. " " .. s.contains):lower():find("breach", 1, true) ~= nil
+        if breach then s.enabled = s.enabled and wanted end
+        if not wanted then s.skip_type = "Breach" end
+        if breach and s.enabled then own[#own + 1] = s else rest[#rest + 1] = s end
+    end
+    if not wanted then return slots end
+    for i = #own + 1, math.max(1, math.min(4, tonumber(mc.breach_tablet_count) or 3)) do
+        own[i] = {
+            enabled = true, contains = "", type = "Breach", blacklist = "", optional = not (mc.breach_tablet_must == true and i == 1),
+            roll = mc.breach_tablet_roll == true, regal = "off", number = "Breach", prefer = BREACH_PREFER[mc.breach_tablet_for] or BREACH_PREFER["Hiveblood"],
+        }
+    end
+    for _, s in ipairs(rest) do own[#own + 1] = s end
+    return own
+end
+
+function M.tablet_list(mc, role)
+    if role == "grand" and mc.exp_grand_own == true then return mc.exp_grand_tablets or {} end
+    if role == "way" and mc.exp_way_own == true then return mc.exp_way_tablets or {} end
+    return mc.tablets or {}
+end
+
 local function tablet_slots_cfg(mc)
     local out = {}
-    for _, t in ipairs(mc.tablets or {}) do
+    for _, t in ipairs(M.tablet_list(mc, st.node and st.node.expedition)) do
         out[#out + 1] = {
             enabled = t.enabled == true, contains = t.contains or "", type = t.type or "Any", blacklist = t.blacklist or "",
             optional = t.optional ~= false, roll = t.roll ~= false, regal = t.regal or "off", number = #out + 1,
         }
     end
     if st.node and st.node.ritual and mc.ritual_tablets ~= false then return ritual_slots(mc, out, st.node.ritual) end
+    if st.node and st.node.breach and mc.breach_tablets ~= false then return M.breach_slots(mc, out, st.node.breach) end
     return out
 end
 
@@ -1010,7 +1126,8 @@ end
 
 local function prepare_tablets(ctx, mc)
     local slots = tablet_slots_cfg(mc)
-    st.tablet_plan = {}
+    st.tablet_plan, st.tablet_needed = {}, {}
+    st.tablets_in, st.tablets_since, st.tablets_started, st.tablet_why = nil, nil, nil, nil
     if st.node.player_hideout or not any_tablet_slot(slots) or core.endgame.is_tablet_unlocked() ~= true or st.node.simulacrum or st.node.tablet_slots == 0 then return nil end
     st.usable = st.usable or usable_slots(st.node, waystone_row(ctx))
     local choices, unloaded, tabs = tablet_choices(ctx, mc, slots, not st.tablet_stash_done)
@@ -1036,6 +1153,9 @@ local function prepare_tablets(ctx, mc)
     end
     local plan = W.tablet_placement(slots, choices, st.usable)
     for col, row in pairs(plan) do st.tablet_plan[col] = row.item_id end
+    for index, c in pairs(choices) do
+        if slots[index].optional == false and c.candidate.row.item_id ~= nil then st.tablet_needed[c.candidate.row.item_id] = true end
+    end
     return nil
 end
 
@@ -1051,7 +1171,7 @@ local function tablet_stash(ctx, mc)
         local c = choices[index]
         if c and slot.enabled then
             if c.candidate.source == W.SOURCE_STASH then
-                if core.inventory.find_space(c.candidate.row.w or 1, c.candidate.row.h or 1, "main") == nil then
+                if not ctx.act.has_room(c.candidate.row.w, c.candidate.row.h) then
                     ctx.log_once("tablet space", "Bot: no inventory space for a tablet")
                 else
                     if ctx.act.every("device_tablet_withdraw", 700, ctx.now) then
@@ -1069,67 +1189,71 @@ local function tablet_stash(ctx, mc)
     return nil
 end
 
-local function place_tablets(ctx)
-    local plan = st.tablet_plan or {}
-    if next(plan) == nil then return nil end
-    local usable = st.usable or {}
-    local inv = tower_inv()
-    local tower = core.inventory.get_items(inv) or {}
-    local main = Items.main()
-    local function in_main(id)
-        for _, r in ipairs(main) do
-            if r.item_id ~= nil and r.item_id == id then return r end
-        end
+local function open_slots(usable)
+    local n = 0
+    for i = 1, 4 do if usable and usable[i] then n += 1 end end
+    return n
+end
+
+local function tablets_stopped(s, left, why)
+    for _, row in ipairs(left) do
+        if s.tablet_needed and s.tablet_needed[row.item_id] then return "retry", "a tablet you need does not go in: " .. why end
+    end
+    core.log("Bot: map device: going on without " .. #left .. " tablet(s): " .. why)
+    s.tablets_in = true
+    return nil
+end
+
+function M.put_tablets(ctx, s, usable)
+    if s.tablets_in then return nil end
+    local wanted = {}
+    for i = 1, 4 do
+        local id = (s.tablet_plan or {})[i]
+        if id ~= nil then wanted[id] = true end
+    end
+    local left = {}
+    for _, row in ipairs(Items.main()) do
+        if row.item_id ~= nil and wanted[row.item_id] and tostring(row.class or "") == W.TABLET_CLASS then left[#left + 1] = row end
+    end
+    if #left == 0 then
+        s.tablets_in = true
         return nil
     end
-    local needs = false
-    for i = 1, 4 do
-        if usable[i] and plan[i] and in_main(plan[i]) then needs = true end
+    s.tablets_since = s.tablets_since or ctx.now
+    local waited = ctx.now - s.tablets_since
+    local free = open_slots(usable)
+    if free == 0 then
+        if waited < TABLET_SLOT_WAIT_MS then return "running", "waiting for the tablet slots to open" end
+        return tablets_stopped(s, left, "no tablet slot is open on this map")
     end
-    local cursor = core.cursor.get()
-    if cursor and cursor.empty == false then
-        if st.lifted_col then
-            if ctx.act.every("device_tablet_place", 900, ctx.now) then
-                local r, why = core.endgame.place_tablet(st.lifted_col - 1)
-                if not r then
-                    st.note = "tablet place refused: " .. tostring(why)
-                    core.log("Bot: " .. st.note)
-                end
-            end
-            return "running", "placing a tablet in slot " .. st.lifted_col
-        end
-        return "running", "the cursor holds an item"
-    end
-    if not needs then return nil end
-    if not usable[4] then
-        for _, r in ipairs(tower) do
-            if (r.x or 0) >= 3 then
-                if ctx.act.every("device_tablet_return", 900, ctx.now) then core.inventory.transfer("map_device", r, "main") end
-                return "running", "returning a tablet to the inventory"
+    if waited > TABLET_LIMIT_MS then return tablets_stopped(s, left, tostring(s.tablet_why or "it took too long")) end
+    local tower = core.inventory.get_items(tower_inv()) or {}
+    if not s.tablets_started then
+        for _, row in ipairs(tower) do
+            if not wanted[row.item_id] then
+                if ctx.act.every("device_tablet_return", TABLET_SEND_MS, ctx.now) then core.inventory.transfer("map_device", row, "main") end
+                return "running", "taking an old tablet out"
             end
         end
     end
-    for i = 1, 4 do
-        if usable[i] and plan[i] then
-            local desired = in_main(plan[i])
-            if desired then
-                local current = nil
-                for _, r in ipairs(tower) do
-                    if (r.x or 0) == i - 1 then current = r end
-                end
-                if current then
-                    if ctx.act.every("device_tablet_return", 900, ctx.now) then core.inventory.transfer("map_device", current, "main") end
-                    return "running", "returning a tablet to the inventory"
-                end
-                if ctx.act.every("device_tablet_lift", 900, ctx.now) then
-                    local r, why = core.inventory.lift("main", desired)
-                    if r then st.lifted_col = i else core.log("Bot: tablet lift refused: " .. tostring(why)) end
-                end
-                return "running", "placing a tablet in slot " .. i
+    if #tower >= free then
+        s.tablets_in = true
+        return nil
+    end
+    if ctx.act.every("device_tablet_put", TABLET_SEND_MS, ctx.now) then
+        local r, why = core.inventory.transfer("main", left[1], "map_device")
+        if r then
+            s.tablets_started = true
+        else
+            s.tablet_why = why
+            if why == "inventory_panel_closed" then
+                pcall(core.game_ui.open, "inventory", { direct = true })
+            else
+                ctx.log_once("tablet put " .. tostring(why), "Bot: map device: tablet refused: " .. tostring(why))
             end
         end
     end
-    return nil
+    return "running", "putting tablets in, " .. #left .. " left"
 end
 
 local function map_inv_empty()
@@ -1158,6 +1282,7 @@ local D = {
 function M.run(ctx)
     local mc = ctx.mcfg(M.id)
     Trace.log("device step " .. tostring(st.step))
+    if st.node and ctx.act.every("device_sync_node", 300, ctx.now) then M.sync_node(st.node) end
     if st.step == "waystone" then
         if not st.old_portals then
             st.old_portals = {}
@@ -1168,7 +1293,7 @@ function M.run(ctx)
             end
             for _, e in ipairs(portals(ctx)) do
                 st.old_portals[e:get_id()] = true
-                if dead_portals[e:get_id()] then continue end
+                if dead_portals[e:get_id()] or not resume and e:is_targetable() == false then continue end
                 local name = tostring(e:get_name() or "")
                 local sdata = ctx.bot.stats.data()
                 local last = sdata.last_left or sdata.maps[1]
@@ -1272,7 +1397,13 @@ function M.run(ctx)
                 no_waystone = EF ~= nil and EF.no_waystone(mc, node) or nil,
                 area = node.area, player_hideout = Hideouts.is_hideout(node), hideout_mod = Hideouts.is_modded(node), reward = Hideouts.reward(node),
                 ritual = mc.strategy == Atlas.RITUAL_FARMER and (mode or (Atlas.is_ritual(node) and "ritual" or "tablet")) or nil,
+                breach = mc.strategy == Atlas.BREACH_FARMER and Atlas.breach_role(node) or nil,
+                expedition = EF ~= nil and mc.strategy == EF.NAME and (EF.is_grand(node) and "grand" or "way") or nil,
             }
+            if st.node.expedition then
+                local own = st.node.expedition == "grand" and mc.exp_grand_own == true or st.node.expedition == "way" and mc.exp_way_own == true
+                core.log("Bot: Expedition: " .. (st.node.expedition == "grand" and "this is a Grand Expedition" or "this map is on the way") .. ", " .. (own and "its own tablets" or "the normal tablets"))
+            end
             if st.node.attempted and W.active_specs(mc, node) ~= (mc.specs or {}) then
                 local alt = best_of(W.active_specs(mc, node), main_rows(ctx), nil, global_words(mc), nil, nil)
                 if alt and (tonumber(alt.tier) or 0) >= (tonumber(node.required_tier) or 0) then
@@ -1311,6 +1442,7 @@ function M.run(ctx)
         else
             if timed_out(ctx) then return retry(ctx, "could not select " .. st.node.name) end
             if core.endgame.open_node and not st.open_node_failed and ctx.act.every("device_open_node", 1200, ctx.now) then
+                M.sync_node(st.node)
                 local r, why = core.endgame.open_node(st.node.id)
                 if r then
                     st.note = nil
@@ -1368,7 +1500,7 @@ function M.run(ctx)
                     end
                     why = "no currency left to roll the waystone for a Corrupted Nexus"
                 end
-                blacklist[st.node.id] = true
+                ban(st.node)
                 return retry(ctx, why)
             end
         end
@@ -1407,7 +1539,6 @@ function M.run(ctx)
             if not rx and wx == "inventory_panel_closed" then pcall(core.game_ui.open, "inventory", { direct = true }) end
             return "running", "taking a second waystone out of the device"
         end
-        local opts = {}
         if in_device == 0 then
             if not row then
                 row = pick_waystone(mc, main_rows(ctx))
@@ -1464,17 +1595,23 @@ function M.run(ctx)
             end
             if popup then return "running", "putting the waystone in" end
         end
-        local plan, usable = st.tablet_plan or {}, st.usable or {}
-        local tablets = {}
-        for i = 1, 4 do
-            if usable[i] and plan[i] then
-                for _, r in ipairs(Items.main()) do
-                    if r.item_id ~= nil and r.item_id == plan[i] then tablets[#tablets + 1] = plan[i] end
-                end
+        if in_device > 0 and not st.tablets_in then
+            local usable = usable_slots(st.node, waystone_row(ctx))
+            if not st.tablets_rechecked and st.usable and open_slots(usable) > open_slots(st.usable) then
+                st.tablets_rechecked, st.usable = true, usable
+                step("prep", "more tablet slots are open now")
+                return "running", "choosing tablets for the open slots"
             end
+            local res, note = M.put_tablets(ctx, st, usable)
+            if res == "retry" then return retry(ctx, note) end
+            if res then return res, note end
         end
-        if #tablets > 0 then opts.tablets = tablets end
-        local r, why = core.endgame.activate_map(st.node.id, opts)
+        if not core.endgame.activate_map then
+            step(in_device > 0 and "activate" or "open")
+            return "running", "opening " .. tostring(st.node.name)
+        end
+        M.sync_node(st.node)
+        local r, why = core.endgame.activate_map(st.node.id, {})
         if r then
             st.note = nil
             if r.done then
@@ -1500,7 +1637,7 @@ function M.run(ctx)
         if not W.nexus_meets(f) then
             local res, note = f.corrupted and nil or apply_actions(ctx, mc, row, "main", W.nexus_actions(f), f.sig)
             if res then return "running", "rolling the waystone for the Corrupted Nexus: " .. tostring(note) end
-            blacklist[st.node.id] = true
+            ban(st.node)
             return retry(ctx, "no currency left to roll the waystone for a Corrupted Nexus")
         end
         st.usable = nil
@@ -1520,68 +1657,6 @@ function M.run(ctx)
         step("open", "tablets ready")
         return "running", "going back to the map device"
     end
-    if st.step == "insert" then
-        if not st.active_at or ctx.now - st.active_at > 500 then
-            st.active_node, st.active_at = core.endgame.get_active_node(), ctx.now
-        end
-        local active = st.active_node
-        local in_device = 0
-        local inv = active and active.waystone_inventory
-        if not inv or inv == "" then inv = "Map1" end
-        st.map_inv = inv
-        local extra = nil
-        for _, it in ipairs(core.inventory.get_items(inv) or {}) do
-            if it.class == "Map" then
-                in_device = in_device + 1
-                if in_device > 1 then extra = it end
-            end
-        end
-        if extra then
-            if ctx.act.every("device_extra_waystone", 1500, ctx.now) then
-                local r, why = core.inventory.transfer("map_device", extra, "main")
-                if not r and why == "inventory_panel_closed" then
-                    pcall(core.game_ui.open, "inventory", { direct = true })
-                elseif not r then
-                    ctx.log_once("extra waystone", "Bot: taking the second waystone out refused: " .. tostring(why))
-                end
-            end
-            return "running", "taking a second waystone out of the device"
-        end
-        local row = nil
-        for _, r in ipairs(Items.main()) do
-            if st.waystone and r.item_id ~= nil and r.item_id == st.waystone.item_id then row = r end
-        end
-        if not row and not (st.waystone and st.waystone.item_id) then row = pick_waystone(mc, main_rows(ctx)) end
-        if st.inserted and row and in_device == 0 and ctx.now - (st.inserted_at or 0) > 5000 then st.inserted = false end
-        if in_device > 0 or (st.inserted and not row) then
-            step("tablets")
-        elseif not row then
-            return "fail", "the chosen waystone is gone"
-        else
-            if timed_out(ctx) then return retry(ctx, "waystone did not go into the device") end
-            if not st.inserted and ctx.act.every("device_insert", 2500, ctx.now) then
-                local r, why = core.inventory.transfer("main", row, "map_device")
-                if r then
-                    st.inserted = true
-                    st.inserted_at = ctx.now
-                else
-                    st.note = tostring(why)
-                    core.log("Bot: waystone transfer refused: " .. tostring(why) .. " (popup " .. tostring(active and active.slot_state) .. ")")
-                end
-            end
-            return "running", "putting the waystone in" .. (st.note and (" (" .. st.note .. ")") or "")
-        end
-    end
-    if st.step == "tablets" then
-        if timed_out(ctx) then
-            ctx.log_once("tablets timeout", "Bot: tablets could not be placed, opening the map without them")
-            step("activate")
-        else
-            local res, note = place_tablets(ctx)
-            if res then return res, note end
-            step("activate")
-        end
-    end
     if st.step == "activate" then
         if ctx.act.every("device_questmsg", 800, ctx.now) then
             local n = 0
@@ -1591,7 +1666,7 @@ function M.run(ctx)
             if st.quest_msgs == nil then
                 st.quest_msgs = n
             elseif n > st.quest_msgs and st.node then
-                blacklist[st.node.id] = true
+                ban(st.node)
                 ctx.event("Atlas node " .. tostring(st.node.name) .. " needs a quest you do not have, skipping it")
                 st.quest_msgs = nil
                 refuse_node(st.node)
@@ -1610,6 +1685,7 @@ function M.run(ctx)
         else
             if timed_out(ctx) then return retry(ctx, "the map did not open") end
             if ctx.act.every("device_activate", 1500, ctx.now) then
+                M.sync_node(st.node)
                 local r, why = core.endgame.activate_node(st.node.id)
                 if r then
                     st.activated_at = ctx.now
@@ -1641,14 +1717,15 @@ function M.run(ctx)
         end
         if not st.portal_since and st.node then Hideouts.entering(st.node) end
         st.portal_since = st.portal_since or ctx.now
-        if ctx.now - st.portal_since > 25000 then
-            st.portal_since = nil
+        local closed = shut_out(ctx.now)
+        if closed or ctx.now - st.portal_since > 25000 then
+            st.portal_since, st.refusals = nil, nil
             local pid = p:get_id()
             if pid then dead_portals[pid] = true end
             if st.reuse_id then
                 st.reuse_id = nil
                 if ctx.bot.map then ctx.bot.map.resume = false end
-                ctx.event("the open map portal does not take me in, opening a new map")
+                ctx.event(closed and "the open map is closed for me (died or left), opening a new map" or "the open map portal does not take me in, opening a new map")
                 step("waystone")
                 return "running", "the open map portal does not work"
             end

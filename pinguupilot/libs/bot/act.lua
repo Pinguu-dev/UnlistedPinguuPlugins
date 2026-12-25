@@ -285,6 +285,15 @@ function Act.pickup(ctx, entity, key)
     return "waiting"
 end
 
+function Act.has_room(w, h)
+    w, h = tonumber(w) or 1, tonumber(h) or 1
+    local cell, why = core.inventory.find_space(w, h, "main")
+    if cell or why ~= nil then return true end
+    if w > 1 or h > 1 then return false end
+    local free = core.inventory.get_free_cells("main")
+    return type(free) ~= "number" or free > 0
+end
+
 local seen_portals = {}
 
 function Act.own_portal(me, range)

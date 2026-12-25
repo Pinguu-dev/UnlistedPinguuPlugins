@@ -141,6 +141,8 @@ function O.describe()
 end
 
 local function steady(clock)
+    if shown.now and shown.read and clock - shown.read < 100 then return shown.now end
+    shown.read = clock
     local now = O.describe()
     local old = shown.now
     if old and old.title ~= now.title and clock - shown.at < HOLD_MS then return old end
@@ -180,6 +182,11 @@ local function checklist(m)
     return out
 end
 
+local function short_number(n)
+    if n >= 10000 then return string.format("%.1fk", n / 1000) end
+    return tostring(math.floor(n + 0.5))
+end
+
 local function money(div, ex)
     if div >= 1 then return string.format("%.1f div", div) end
     if ex >= 10 then return string.format("%.0f ex", ex) end
@@ -200,7 +207,7 @@ end
 
 local function draw_map(p, theme, m, explored)
     local w = p:size()
-    local limit = Store.cfg().clearing.time_limit * 60
+    local limit = Bot.time_limit() * 60
     local seconds = (core.get_update_time() - m.started) / 1000
     local late = limit > 0 and seconds > limit * LATE
     local time = W.fmt_time(seconds) .. (limit > 0 and " / " .. W.fmt_time(limit) or "")
@@ -323,6 +330,39 @@ local function caption(theme, left, right)
     end)
 end
 
+function O.rune_cells(theme, r)
+    return {
+        { "got so far", money(r.got_div, r.got), theme.success },
+        { "still to come", "~" .. money(r.coming_div, r.coming), theme.warning },
+        { "runes taken", r.taken .. " / " .. r.count },
+    }, r.unpriced > 0 and r.unpriced .. " without a price" or nil
+end
+
+local function draw_runes(theme, r)
+    local cells, note = O.rune_cells(theme, r)
+    caption(theme, "Rune profit", note)
+    panel:canvas(40, function(p) draw_numbers(p, theme, cells) end)
+end
+
+local BLOOD_FULL = 95000
+
+function O.breach_cells(theme, b)
+    local note = b.blood and short_number(b.blood) .. " Hiveblood" or nil
+    if b.blood and b.blood >= BLOOD_FULL then note = "Hiveblood is nearly full" end
+    return {
+        { "closed", b.closed .. " / " .. b.total },
+        { "stabilised", tostring(b.stable), theme.success },
+        { "Hiveblood", "+" .. short_number(math.max(0, (b.blood or 0) - (b.blood_start or b.blood or 0))), theme.warning },
+        { "wombgifts", tostring(b.wombgifts) },
+    }, note
+end
+
+local function draw_breach(theme, b)
+    local cells, note = O.breach_cells(theme, b)
+    caption(theme, "Breaches", note)
+    panel:canvas(40, function(p) draw_numbers(p, theme, cells) end)
+end
+
 local function draw_session(theme, clock)
     local cells, time = session_cells(theme, clock)
     caption(theme, "Since the start", time)
@@ -358,6 +398,8 @@ function O.render(theme)
     if m then
         local clear = Bot.by_id.clear
         panel:canvas(38, function(p) draw_map(p, theme, m, clear and clear.explored() or 0) end)
+        if m.runes and m.runes.count > 0 then draw_runes(theme, m.runes) end
+        if m.breach and m.breach.total > 0 then draw_breach(theme, m.breach) end
         if full then
             update_goals(m, clock)
             local list = checklist(m)

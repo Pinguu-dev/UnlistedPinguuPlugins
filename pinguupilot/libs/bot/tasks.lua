@@ -2,7 +2,11 @@ local Trace = require("bot.trace")
 local Tasks = {}
 
 local SWITCH_MARGIN = 1.3
-local costs = { at = -math.huge, pos = nil, map = {} }
+local function no_costs()
+    return { at = -math.huge, pos = nil, map = {}, job = nil }
+end
+local costs = no_costs()
+local plans = {}
 local FAILS_TO_BLACKLIST = 2
 local PATH_TRIES = 8
 local PATH_WAIT_MS = 10000
@@ -19,7 +23,7 @@ Tasks.no_way = {}
 Tasks.note = nil
 
 function Tasks.reset()
-    costs = { at = -math.huge, pos = nil, map = {} }
+    Tasks.reset_costs()
     Tasks.current = nil
     Tasks.proposals = {}
     Tasks.done = {}
@@ -41,54 +45,124 @@ function Tasks.score(base, priority, distance)
 end
 
 local COST_REFRESH_MS = 1000
+local COST_MOVED_MS = 400
 local COST_BATCH = 32
+local COST_CELLS = 10000
+local BLOCKED_KEEP_MS = 5000
+local FAR_KEEP_MS = 10000
+local JOB_LIMIT_MS = 5000
 local function straight(a, b)
     local dx, dy = a.x - b.x, a.y - b.y
     return math.sqrt(dx * dx + dy * dy)
 end
 
 function Tasks.reset_costs()
-    costs = { at = -math.huge, pos = nil, map = {} }
+    if costs.job then pcall(costs.job.handle.cancel, costs.job.handle) end
+    costs = no_costs()
+    plans = {}
+end
+
+local function whole(cell)
+    return { x = math.floor(cell.x + 0.5), y = math.floor(cell.y + 0.5) }
+end
+
+local function poll_far(now)
+    local job = costs.job
+    if not job then return end
+    local ok, path, why = pcall(job.handle.poll, job.handle)
+    if ok and path == nil and why == "pending" and now - job.at < JOB_LIMIT_MS then return end
+    costs.job = nil
+    local entry = { at = now, far = true, straight = job.straight }
+    if ok and type(path) == "table" and #path > 0 then
+        local length, last = 0, job.from
+        for _, p in ipairs(path) do
+            length += straight(last, p)
+            last = p
+        end
+        entry.cost = length
+    elseif why == "no_path" or why == "goal_not_walkable" then
+        entry.blocked = true
+    else
+        pcall(job.handle.cancel, job.handle)
+    end
+    costs.map[job.key] = entry
+end
+
+local function start_far(with, ctx)
+    if costs.job then return end
+    for _, t in ipairs(with) do
+        local e = costs.map[t.key]
+        if e and e.wait then
+            local from = whole(ctx.pos)
+            local ok, handle = pcall(core.nav.find_path_job, from, whole(t.cell))
+            if ok and handle then
+                costs.job = { handle = handle, key = t.key, at = ctx.now, straight = t.straight, from = from }
+            else
+                e.wait, e.at = nil, ctx.now
+            end
+            return
+        end
+    end
+end
+
+local function refresh_costs(with, ctx)
+    table.sort(with, function(a, b) return a.straight < b.straight end)
+    local cells, tasks = {}, {}
+    for i = 1, math.min(COST_BATCH, #with) do
+        local e = costs.map[with[i].key]
+        local keep = e and (e.wait or e.far and ctx.now - e.at <= FAR_KEEP_MS or e.blocked and ctx.now - e.at <= BLOCKED_KEEP_MS)
+        if not keep then
+            cells[#cells + 1] = whole(with[i].cell)
+            tasks[#tasks + 1] = with[i]
+        end
+    end
+    costs.at, costs.pos = ctx.now, { x = ctx.pos.x, y = ctx.pos.y }
+    if #cells == 0 then return end
+    local ok, rows = pcall(core.nav.get_path_costs, cells, { links = false, max_cost = 3000, max_expanded = COST_CELLS })
+    if not ok or type(rows) ~= "table" then return end
+    local old = costs.map
+    costs.map = {}
+    for _, t in ipairs(with) do costs.map[t.key] = old[t.key] end
+    for i, r in ipairs(rows) do
+        local t = tasks[i]
+        if r.cost then
+            costs.map[t.key] = { cost = r.cost, straight = t.straight, at = ctx.now }
+        elseif r.reason == "no_path" or r.reason == "goal_not_walkable" then
+            costs.map[t.key] = { blocked = true, at = ctx.now }
+        elseif r.reason == "over_budget" then
+            local e = costs.map[t.key] or {}
+            e.far, e.wait = true, true
+            costs.map[t.key] = e
+        else
+            costs.map[t.key] = nil
+        end
+    end
 end
 
 local function apply_distance(list, ctx)
     local with = {}
     for _, t in ipairs(list) do
+        t.path = nil
+        if t.marked_unreachable then t.unreachable, t.marked_unreachable = nil, nil end
         if t.cell and t.cell.x and t.cell.y then
             t.straight = straight(ctx.pos, t.cell)
             with[#with + 1] = t
         end
     end
     if #with == 0 then return end
+    poll_far(ctx.now)
     local moved = not costs.pos or straight(costs.pos, ctx.pos) > 8
-    if ctx.now - costs.at > COST_REFRESH_MS or moved then
-        table.sort(with, function(a, b) return a.straight < b.straight end)
-        local cells, keys = {}, {}
-        for i = 1, math.min(COST_BATCH, #with) do
-            cells[i] = { x = math.floor(with[i].cell.x + 0.5), y = math.floor(with[i].cell.y + 0.5) }
-            keys[i] = with[i].key
-        end
-        local ok, rows = pcall(core.nav.get_path_costs, cells, { links = false, max_cost = 3000, max_expanded = 200000 })
-        if ok and type(rows) == "table" then
-            costs.map = {}
-            for i, r in ipairs(rows) do
-                if r.cost then
-                    costs.map[keys[i]] = r.cost
-                elseif r.reason == "no_path" or r.reason == "goal_not_walkable" then
-                    costs.map[keys[i]] = false
-                end
-            end
-            costs.at, costs.pos = ctx.now, { x = ctx.pos.x, y = ctx.pos.y }
-        end
-    end
+    local age = ctx.now - costs.at
+    if age > COST_REFRESH_MS or moved and age > COST_MOVED_MS then refresh_costs(with, ctx) end
+    start_far(with, ctx)
     for _, t in ipairs(with) do
         local c = costs.map[t.key]
         local d
-        if c == false then
+        if c and c.blocked then
             d = t.straight * 3 + 50
-            t.unreachable = true
-        elseif c then
-            d = c
+            t.unreachable, t.marked_unreachable = true, true
+        elseif c and c.cost then
+            d = math.max(t.straight, c.cost + t.straight - c.straight)
         else
             d = t.straight * 1.3
         end
@@ -107,6 +181,49 @@ function Tasks.block(key)
     if key then Tasks.blacklist[key] = true end
 end
 
+local PLAN_MS = 120
+local PLAN_CURRENT_MS = 60
+local PLAN_AT_LEAST = 4
+local PLAN_BUDGET_S = 0.002
+
+local function plan(m, ctx)
+    local out = {}
+    Trace.log("propose " .. tostring(m.id))
+    local ok, err = pcall(m.propose, ctx, out)
+    if not ok then
+        ctx.log_once("propose " .. m.id, "Bot: " .. m.id .. " failed: " .. tostring(err))
+        out = {}
+    end
+    for _, t in ipairs(out) do
+        t.module = m
+        t.worth = t.score
+    end
+    plans[m] = { at = ctx.now, out = out }
+end
+
+local function plan_due(modules, ctx)
+    local due = {}
+    local current = Tasks.current and Tasks.current.module
+    for _, m in ipairs(modules) do
+        if m.propose then
+            local p = plans[m]
+            if not ctx.allows(m) then
+                plans[m] = nil
+            elseif not p or m == current and ctx.now - p.at >= PLAN_CURRENT_MS then
+                plan(m, ctx)
+            elseif ctx.now - p.at >= PLAN_MS then
+                due[#due + 1] = m
+            end
+        end
+    end
+    table.sort(due, function(a, b) return plans[a].at < plans[b].at end)
+    local started = os.clock()
+    for i, m in ipairs(due) do
+        if i > PLAN_AT_LEAST and os.clock() - started > PLAN_BUDGET_S then return end
+        plan(m, ctx)
+    end
+end
+
 local function usable(task)
     return task and task.key and not Tasks.done[task.key] and not Tasks.blacklist[task.key] and (task.score or 0) > 0
         and (Tasks.waiting[task.key] == nil or core.get_update_time() >= Tasks.waiting[task.key])
@@ -114,19 +231,12 @@ end
 
 function Tasks.collect(modules, ctx)
     local list = {}
+    plan_due(modules, ctx)
     for _, m in ipairs(modules) do
-        if m.propose and ctx.allows(m) then
-            local out = {}
-            Trace.log("propose " .. tostring(m.id))
-            local ok, err = pcall(m.propose, ctx, out)
-            if not ok then
-                ctx.log_once("propose " .. m.id, "Bot: " .. m.id .. " failed: " .. tostring(err))
-            else
-                for _, t in ipairs(out) do
-                    t.module = m
-                    if usable(t) then list[#list + 1] = t end
-                end
-            end
+        local p = plans[m]
+        for _, t in ipairs(p and p.out or {}) do
+            t.score = t.worth
+            if usable(t) then list[#list + 1] = t end
         end
     end
     pcall(apply_distance, list, ctx)
@@ -140,6 +250,12 @@ local function find(list, key)
         if t.key == key then return t end
     end
     return nil
+end
+
+local function take(task, now)
+    if task then task.state, task.chosen_at = nil, now end
+    Tasks.current = task
+    return task
 end
 
 local MIN_HOLD_MS = 4000
@@ -159,29 +275,23 @@ function Tasks.choose(list)
     end
     if cur then
         local fresh = find(list, cur.key)
-        if not fresh then
-            if best then best.chosen_at = now end
-            Tasks.current = best
-            return best
-        end
-        for k, v in pairs(fresh) do
-            if k ~= "state" and k ~= "chosen_at" then cur[k] = v end
+        if not fresh then return take(best, now) end
+        if fresh ~= cur then
+            for k, v in pairs(fresh) do
+                if k ~= "state" and k ~= "chosen_at" then cur[k] = v end
+            end
+            cur.unreachable = fresh.unreachable
         end
         local held = now - (cur.chosen_at or 0) < MIN_HOLD_MS
-        if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt) or (not held and best.score > cur.score * SWITCH_MARGIN)) then
-            best.chosen_at = now
-            Tasks.current = best
-            return best
-        end
+        if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt) or (not held and best.score > cur.score * SWITCH_MARGIN)) then return take(best, now) end
         return cur
     end
-    if best then best.chosen_at = now end
-    Tasks.current = best
-    return best
+    return take(best, now)
 end
 
 function Tasks.finish(task, status, note)
     if not task then return end
+    if task.module then plans[task.module] = nil end
     if status == "done" then
         if not task.repeatable then Tasks.done[task.key] = true end
         if task.module and task.module.id == "doors" then

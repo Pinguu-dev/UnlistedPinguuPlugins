@@ -92,10 +92,13 @@ function UI.render(theme)
         core.log_warning("Bot: overlay: " .. overlay_error)
     end
     if not Bot.running then return end
-    local wp = core.render.world()
-    if not wp then return end
     local cur = Tasks.current
     local way = Store.cfg().overlay.way
+    local loot = Bot.by_id.loot
+    local drops = loot and Store.module("loot").overlay and loot.visible() or {}
+    if #drops == 0 and not (way and (Move.path and #Move.path > 1 or cur and cur.cell)) then return end
+    local wp = core.render.world()
+    if not wp then return end
     if way and Move.path and #Move.path > 1 then
         local me = core.object_manager.get_local_player()
         local pos = me and me:get_position()
@@ -115,12 +118,9 @@ function UI.render(theme)
             wp:text(w.x, w.y, Overlay.task_title(cur.label), { size = 14, font = "semibold", color = theme.accent, lift = 160 })
         end
     end
-    local loot = Bot.by_id.loot
-    if loot and Store.module("loot").overlay then
-        for _, f in ipairs(loot.visible()) do
-            local w = core.nav.grid_to_world(f.x, f.y)
-            if w then wp:ring(w.x, w.y, 25, { width = 3, glow = 6, color = { 255, 210, 90, 200 } }) end
-        end
+    for _, f in ipairs(drops) do
+        local w = core.nav.grid_to_world(f.x, f.y)
+        if w then wp:ring(w.x, w.y, 25, { width = 3, glow = 6, color = { 255, 210, 90, 200 } }) end
     end
 end
 

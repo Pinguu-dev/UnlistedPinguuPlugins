@@ -105,7 +105,7 @@ function M.run(ctx)
                     end
                     for _, item in ipairs(core.stash.get_items(tab) or {}) do
                         if item.id == o.id then
-                            if core.inventory.find_space(item.w or 1, item.h or 1, "main") == nil then return "fail", "no room for the omen" end
+                            if not ctx.act.has_room(item.w, item.h) then return "fail", "no room for the omen" end
                             if ctx.act.every("omen_withdraw", 700, ctx.now) then
                                 local r, why = core.stash.withdraw(item, { tab = tab })
                                 if not r then core.log("Bot: omen withdraw refused: " .. tostring(why)) end

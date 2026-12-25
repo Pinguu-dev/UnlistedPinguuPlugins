@@ -27,10 +27,11 @@ local GOALS = {
     ["Jade Isles Rusher"] = { title = "Jade Isles", picture = "jade", text = "Uncovers and runs The Jade Isles." },
     ["Expedition Farmer"] = { title = "Expedition", picture = "expedition", text = "Does the quest line, then farms logbooks." },
     ["Ritual Farmer"] = { title = "Ritual", picture = "ritual", text = "Walks to maps with Ritual altars." },
+    ["Breach Farmer"] = { title = "Breach", picture = "breach", text = "Opens as many Breaches as it can, with Breach tablets on every map." },
     ["Hideout Hunter"] = { title = "Player Hideouts", picture = "playerhideout", text = "Walks to Player Hideouts and earns their reward." },
     ["Manual Map Clearer"] = { title = "I open the maps", picture = "portal", text = "Never starts a map, only clears the one you open." },
 }
-local WALK_LIMIT = { ["Biome Farmer"] = true, ["Cleansed Farmer"] = true, [Atlas.RITUAL_FARMER] = true }
+local WALK_LIMIT = { ["Biome Farmer"] = true, ["Cleansed Farmer"] = true, [Atlas.RITUAL_FARMER] = true, [Atlas.BREACH_FARMER] = true }
 local RETRY_COST = { ["Jade Isles Rusher"] = true, ["Atlas Progression"] = true, ["Expedition Farmer"] = true }
 local TABLET_TYPES = { "Any", "Breach", "Ritual", "Delirium", "Expedition", "Abyss", "Overseer", "Irradiated", "Temple" }
 local TABLET_PICTURES = {
@@ -51,6 +52,12 @@ local MAX_TIER = 16
 
 local view, quest_group = 1, nil
 local open_spec, open_tablet = nil, nil
+local tablet_set = 1
+local TABLET_SETS = {
+    { title = "Normal", list = "tablets" },
+    { title = "On the way", list = "exp_way_tablets", own = "exp_way_own", text = "Maps you run to get to a Grand Expedition" },
+    { title = "Grand Expedition", list = "exp_grand_tablets", own = "exp_grand_own", text = "Logbook areas and maps with a Grand Expedition" },
+}
 local spec_keys, next_key = setmetatable({}, { __mode = "k" }), 0
 
 local function needs_module(id, text)
@@ -84,6 +91,23 @@ local function ritual_goal(dm)
     end)
 end
 
+local function breach_goal(dm)
+    needs_module("breach", "Breach")
+    W.toggle(dm, "breach_tablets", "Use Breach tablets", "Each one adds a Breach to the map")
+    kit.reveal("breach_tablets", dm.breach_tablets == true, function()
+        W.number(dm, "breach_tablet_count", "At most", { min = 1, max = 4, unit = "tablets", detail = "How many fit depends on the mods of the waystone" })
+        W.choice(dm, "breach_tablet_for", "Best for", Bot.by_id.device.BREACH_GAINS, "Takes tablets with these mods first, then any Breach tablet")
+        W.toggle(dm, "breach_tablet_must", "Never without a tablet", "Off = runs maps without one when they are used up")
+        W.toggle(dm, "breach_tablet_roll", "Improve them first", "Uses crafting currency")
+        if (dm.tablet_tabs or "") == "" then kit.callout("info", "Choose the stash tab with your tablets under Tablets. Without it only those in your inventory are used.") end
+    end)
+    W.number(dm, "breach_minutes", "Time for a map", { min = 5, max = 60, unit = "min", detail = "Counts when it is longer than your normal time limit" })
+    W.toggle(dm, "breach_hives", "Also run Hives", "Defends Ailith, slower than a normal Breach")
+    kit.reveal("breach_hives", dm.breach_hives == true and dm.breach_tablets == true, function()
+        W.toggle(dm, "breach_tablet_hive", "Breach tablets there too")
+    end)
+end
+
 local function expedition_goal(dm)
     if not EF then return end
     W.choice(dm, "exp_mode", "Farm", EF.MODES)
@@ -91,6 +115,7 @@ local function expedition_goal(dm)
         W.choice(dm, "exp_subarea_policy", "Boss areas", EF.POLICIES, "Run them as a goal, only when they are in the way, or never")
     end)
     W.toggle(dm, "exp_auto_quest", "Quest line first", "Until the ocean is open")
+    kit.text("Tablets for the way and for the Grand Expedition: see Tablets above.", { muted = true })
     W.toggle(dm, "exp_use_time_limit", "Limit the time in Expedition areas")
     kit.reveal("exp_time", dm.exp_use_time_limit == true, function()
         W.number(dm, "exp_time_limit", "At the latest after", { min = 1, max = 60, unit = "min" })
@@ -159,6 +184,7 @@ local GOAL_SETTINGS = {
     ["Atlas Progression"] = quest_goal,
     ["Manual Map Clearer"] = function(dm) W.toggle(dm, "manual_exit", "Leave when the map is done", "Off = waits until you leave yourself") end,
     [Atlas.RITUAL_FARMER] = ritual_goal,
+    [Atlas.BREACH_FARMER] = breach_goal,
     [Atlas.HIDEOUT_HUNTER] = hideout_goal,
 }
 
@@ -380,15 +406,32 @@ local function draw_tablets(dm)
     kit.columns({ 2, 1 }, function(col)
         if col == 1 then
             kit.card("Which tablets go into the map device?", function()
+                local set = TABLET_SETS[1]
+                if EF and dm.strategy == EF.NAME then
+                    local names = {}
+                    for i, x in ipairs(TABLET_SETS) do names[i] = x.title end
+                    local picked, now_set = kit.segmented("tablet_set", names, tablet_set)
+                    if picked then tablet_set = now_set end
+                    set = TABLET_SETS[tablet_set]
+                    if set.own then
+                        W.toggle(dm, set.own, "Own tablets here", set.text)
+                        if dm[set.own] ~= true then
+                            kit.text("Uses the normal tablets.", { muted = true })
+                            return
+                        end
+                    end
+                    kit.space(4)
+                end
+                local list = dm[set.list]
                 local rows = {}
-                for i, t in ipairs(dm.tablets) do
+                for i, t in ipairs(list) do
                     rows[i] = {
-                        key = "tablet" .. i, title = "Slot " .. i, sub = t.enabled and tablet_text(t) or "Stays empty", enabled = t.enabled == true,
+                        key = set.list .. i, title = "Slot " .. i, sub = t.enabled and tablet_text(t) or "Stays empty", enabled = t.enabled == true,
                         picture = TABLET_PICTURES[tostring(t.type or ""):lower()] or "tablet", icon = "layers", fixed = true,
                     }
                 end
-                local event = RowList.draw("tablets", rows, { open = open_tablet, body = function(i)
-                    local t = dm.tablets[i]
+                local event = RowList.draw(set.list, rows, { open = open_tablet, body = function(i)
+                    local t = list[i]
                     tablet_type(t)
                     Choices.pick(t, "contains", "Must have", "tablet", { placeholder = "Anything", color = core.ui.theme().success })
                     Choices.pick(t, "blacklist", "Must not have", "tablet", { placeholder = "None", color = core.ui.theme().error })
@@ -399,7 +442,7 @@ local function draw_tablets(dm)
                 end })
                 if event then
                     local changed
-                    open_tablet, changed = RowList.apply(event, dm.tablets, open_tablet)
+                    open_tablet, changed = RowList.apply(event, list, open_tablet)
                     if changed then Store.touch() end
                 end
             end)

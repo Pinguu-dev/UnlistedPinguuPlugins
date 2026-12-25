@@ -15,6 +15,7 @@ local WELLS = {
     "Metadata/MiscellaneousObjects/HealingWellG3_1",
     "Metadata/MiscellaneousObjects/HealingWellG3Town",
     "Metadata/MiscellaneousObjects/HealingWellG4Town",
+    "Metadata/Terrain/Gallows/Act5/5_Town/Objects/A5HealingWell",
 }
 
 local st = { sends = 0 }
@@ -48,9 +49,10 @@ end
 local function find_well(ctx)
     local best, bd = nil, math.huge
     for _, e in ipairs(core.object_manager.get_entities({ path_contains = "HealingWell", max_distance = 400 }) or {}) do
-        local path = tostring(e:get_path() or "")
+        local path = tostring(e:get_path() or ""):lower()
         for _, w in ipairs(WELLS) do
-            if path == w or path:sub(1, #w + 1) == w .. "@" then
+            local wanted = w:lower()
+            if path == wanted or path:sub(1, #wanted + 1) == wanted .. "@" then
                 local p = e:get_position()
                 local d = p and ctx.move.dist(ctx.pos, p) or math.huge
                 if d < bd then best, bd = e, d end

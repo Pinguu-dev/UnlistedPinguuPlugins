@@ -27,6 +27,10 @@ local function local_transition(e, area_id)
     return nil
 end
 
+local function way_out(path)
+    return path:find("BossElevatorTransitionUp", 1, true) ~= nil or path:find("ArenaExit", 1, true) ~= nil
+end
+
 local M = Pickup.module({
     remember = false,
     id = "transitions",
@@ -68,7 +72,7 @@ local M = Pickup.module({
                     if ex and (not ex.sublevels(ctx) or ex.holding()) then t = nil end
                 end
                 if arena and t and p and not Move.spot(p.x, p.y, 20) then t = nil end
-                if t and p and (arena or (not quiet and not floor_open and not t.lands and not near_known(p))) and not path:find("BossElevatorTransitionUp", 1, true) then
+                if t and p and (arena or (not quiet and not floor_open and not t.lands and not near_known(p))) and not way_out(path) then
                     local row = Pickup.entity_row(e, "Take " .. (name ~= "" and name or "Stairs"), arena and 300 or 120)
                     if row and arena then row.interrupt = true end
                     out[#out + 1] = row
@@ -104,7 +108,7 @@ function M.unused(e, area_id)
     local t = local_transition(e, area_id)
     local p = t and not t.lands and e:get_position()
     if not p or near_known(p) then return false end
-    return not tostring(e:get_path() or ""):find("BossElevatorTransitionUp", 1, true)
+    return not way_out(tostring(e:get_path() or ""))
 end
 
 function M.on_teleport(at)

@@ -162,8 +162,8 @@ for _, name in ipairs(Bot.MODULE_FILES) do
     end
 end
 Store.load()
-do
-    local c = Store.cfg()
+
+function Bot.migrate(c)
     c.migrations = c.migrations or {}
     if not c.migrations.no_keep_away then
         c.migrations.no_keep_away = true
@@ -211,6 +211,8 @@ do
         Store.touch()
     end
 end
+
+for _, name in ipairs(Store.profile_names()) do Bot.migrate(Store.profile(name)) end
 
 local STORY_RETRY_MS = 3000
 
@@ -269,6 +271,7 @@ end
 
 local function area_kind(area)
     if not area then return "none" end
+    if area:get_id() == require("bot.atlas").MONASTERY then return "hub" end
     if area:is_hideout() then return "hideout" end
     if area:is_town() then return "town" end
     return "map"
@@ -871,6 +874,11 @@ end
 local function evade(ctx)
     local e = ctx.cfg.evade
     if not e.enabled then return false end
+    if evading.calm and not Dangers.due then
+        evading.calm = false
+        return rain_ahead(ctx)
+    end
+    evading.calm = false
     local d, why = core.nav.get_danger(ctx.pos)
     if not d then log_once("evade " .. tostring(why), "Bot: dangers not readable: " .. tostring(why)) end
     if not d or not d.in_danger then
@@ -894,6 +902,7 @@ local function evade(ctx)
             Bot.status = "waiting for the attack to end"
             return true
         end
+        evading.calm = d ~= nil
         return rain_ahead(ctx)
     end
     if d.high then
@@ -1013,14 +1022,23 @@ local function story_exit(ctx)
     return story.need_town(ctx) and "inventory full" or nil
 end
 
+function Bot.time_limit()
+    local minutes = tonumber(Store.cfg().clearing.time_limit) or 0
+    local dm = Store.module("device")
+    if minutes > 0 and dm.strategy == "Breach Farmer" and not Bot.story_on() then minutes = math.max(minutes, tonumber(dm.breach_minutes) or 0) end
+    return minutes
+end
+
 local function want_exit(ctx)
     if Bot.story_on() then return story_exit(ctx) end
     local c = ctx.cfg.clearing
+    local minutes = Bot.time_limit()
     local m = Bot.map
+    if m.walled then return "stuck inside a wall" end
     local elapsed = (ctx.now - m.started) / 1000
-    local limited = c.time_limit > 0 and tostring(ctx.area:get_id() or ""):find("^Delirium_Act1Town") == nil and ctx.area:get_id() ~= "MapUberBoss_Delirium" and not require("bot.expfarmer").at_barrier(ctx)
-    if limited and elapsed > c.time_limit * 60 + 60 then return "time limit (emergency)" end
-    if limited and elapsed > c.time_limit * 60 then return "time limit" end
+    local limited = minutes > 0 and tostring(ctx.area:get_id() or ""):find("^Delirium_Act1Town") == nil and ctx.area:get_id() ~= "MapUberBoss_Delirium" and not require("bot.expfarmer").at_barrier(ctx)
+    if limited and elapsed > minutes * 60 + 60 then return "time limit (emergency)" end
+    if limited and elapsed > minutes * 60 then return "time limit" end
     if m.deaths >= c.max_deaths then return "too many deaths" end
     if m.sub then return nil end
     local ex = Bot.by_id.expedition
@@ -1043,11 +1061,11 @@ local function want_exit(ctx)
     end
     m.done_since = nil
     if c.leave_when_full then
-        local okS, cell, why = pcall(core.inventory.find_space, 1, 1, "main")
         local okF, free = pcall(core.inventory.get_free_cells, "main")
-        local full = okS and cell == nil and why == nil
-        if okF and type(free) == "number" and free > 0 then full = false end
-        if full then return "inventory full" end
+        if not (okF and type(free) == "number" and free > 0) then
+            local okS, cell, why = pcall(core.inventory.find_space, 1, 1, "main")
+            if okS and cell == nil and why == nil then return "inventory full" end
+        end
     end
     return nil
 end
@@ -1230,14 +1248,79 @@ local function off_grid(ctx)
     return okW and w == false
 end
 
+local WALL_MS = 6000
+local WALL_MOVED = 3
+local WALL_PANEL_MS = 8000
+local WALL_CHECKPOINT_MS = 16000
+local WALL_LEAVE_MS = 45000
+
+local function wall_checkpoint(ctx, w)
+    if w.no_checkpoint then return false end
+    w.checkpoint_at = w.checkpoint_at or ctx.now
+    local tried = ctx.now - w.checkpoint_at
+    local best, bd = nil, math.huge
+    for _, c in ipairs(core.checkpoints.get_known() or {}) do
+        local d = Move.dist(ctx.pos, c)
+        if d < bd then best, bd = c, d end
+    end
+    if not best or tried > WALL_CHECKPOINT_MS then
+        w.no_checkpoint = true
+        core.log("Bot: stuck inside a wall, the checkpoint does not help")
+        Act.close_panels(ctx.now)
+        return false
+    end
+    Bot.wall_panel_until = ctx.now + 3000
+    Bot.status = "unstuck: using the checkpoint"
+    if core.checkpoints.is_panel_open() == true or tried > WALL_PANEL_MS then
+        if Act.every("wall_travel", 1500, ctx.now) then
+            local r, why = core.checkpoints.travel(best.id)
+            core.log(string.format("Bot: stuck inside a wall at %.0f,%.0f, travelling to the checkpoint at %d,%d: %s", ctx.pos.x, ctx.pos.y, best.x, best.y, r and "sent" or tostring(why)))
+        end
+        return true
+    end
+    if Act.every("wall_checkpoint", 1500, ctx.now) then
+        for _, e in ipairs(core.object_manager.get_entities({ path_contains = "Checkpoints/Checkpoint", max_distance = 60 }) or {}) do
+            Act.send_interact(e)
+            break
+        end
+    end
+    return true
+end
+
+local function leave_wall(ctx)
+    local w = unwalk.from
+    if not w or Move.dist(w, ctx.pos) > WALL_MOVED then
+        unwalk.from = { x = ctx.pos.x, y = ctx.pos.y, at = ctx.now }
+        return false
+    end
+    if ctx.now - w.at < WALL_MS then return false end
+    if wall_checkpoint(ctx, w) then return true end
+    local status, note = Bot.by_id.loot.portal_run(ctx, "stuck inside a wall")
+    if status ~= "running" then
+        log_once("wall " .. tostring(note), "Bot: stuck inside a wall, no way out by portal: " .. tostring(note))
+        if ctx.now - w.at > WALL_LEAVE_MS then Bot.map.walled = true end
+        return Bot.map.walled ~= true
+    end
+    if not w.told then
+        w.told = true
+        core.log(string.format("Bot: stuck inside a wall at %.0f,%.0f, leaving through a portal and coming back", ctx.pos.x, ctx.pos.y))
+        for key in pairs(Tasks.blacklist) do
+            if tostring(key):find("^loot:") or tostring(key):find("^breach:") then Tasks.blacklist[key], Tasks.failed[key], Tasks.path_fails[key], Tasks.waiting[key] = nil, nil, nil, nil end
+        end
+    end
+    Bot.status = "unstuck: leaving through a portal (" .. tostring(note) .. ")"
+    return true
+end
+
 local function unstuck(ctx)
     if not off_grid(ctx) then
-        unwalk.since = nil
+        unwalk.since, unwalk.from = nil, nil
         Bot.unwalk_since = nil
         return false
     end
     unwalk.since = unwalk.since or ctx.now
     Bot.unwalk_since = unwalk.since
+    if leave_wall(ctx) then return true end
     if ctx.now - unwalk.since < 500 or ctx.now - unwalk.since > 15000 or Bot.pilot.casting() then return false end
     local t = unwalk.terrain
     local x, y = math.floor(ctx.pos.x), math.floor(ctx.pos.y)
@@ -1553,6 +1636,33 @@ local function town_tick(ctx)
     Bot.status = "waiting in " .. ctx.area:get_name()
 end
 
+local HUB_PORTAL_MS = 8000
+
+local function hub_tick(ctx)
+    if visit.area ~= ctx.area:get_id() then
+        visit = { done = {}, area = ctx.area:get_id(), arrived = ctx.now }
+        Move.reset()
+        Bot.event("this is the Breach monastery, not a map, going back to the hideout")
+    end
+    Bot.phase = "town"
+    Bot.status = "leaving the monastery"
+    if ctx.now - visit.arrived > HUB_PORTAL_MS then
+        for _, e in ipairs(core.object_manager.get_entities({ kind = "portal", max_distance = 150 }) or {}) do
+            if e:is_targetable() == true then
+                Act.interact(ctx, e, "hub_portal", { retry_ms = 1500, force = true })
+                Bot.status = "leaving the monastery through the portal"
+                return
+            end
+        end
+    end
+    if Act.every("hub_leave", 4000, ctx.now) then
+        local ok, why = core.chat.command("hideout", nil, { direct = true })
+        if not ok then log_once("hub_leave", "Bot: /hideout refused: " .. tostring(why)) end
+    end
+end
+
+Bot.hub_tick = hub_tick
+
 function Bot.start()
     if Bot.running then return end
     Trace.arm(0)
@@ -1693,7 +1803,7 @@ function Bot.tick(now)
     local ph = Bot.by_id.playerhideout
     local story = Bot.story_on() and Bot.by_id.story
     local shopping = input.game_paused and now - Bot.paused_since < 40000
-        and (core.game_ui.is_open("favours") == true or (ph ~= nil and ph.selecting()) or (story and (story.selecting() or core.game_ui.is_open("reward") == true)))
+        and (now < (Bot.wall_panel_until or 0) or core.game_ui.is_open("favours") == true or (ph ~= nil and ph.selecting()) or (story and (story.selecting() or core.game_ui.is_open("reward") == true)))
     if story and input.game_paused and not shopping and now - Bot.paused_since < PLAYER_PANEL_MS then
         for _, panel in ipairs(PLAYER_PANELS) do
             if core.game_ui.is_open(panel) == true then
@@ -1779,6 +1889,8 @@ function Bot.tick(now)
     if kind == "map" then
         Bot.phase = "map"
         map_tick(ctx)
+    elseif kind == "hub" then
+        hub_tick(ctx)
     else
         town_tick(ctx)
     end
@@ -1852,6 +1964,8 @@ function Bot.note_loot(item)
         total.value += item.value
         total.value_ex += item.value_ex
     end
+    local breach = Bot.map.breach
+    if breach and tostring(item.name):find("Wombgift", 1, true) then breach.wombgifts += item.stack end
     table.insert(Bot.pickups, 1, { name = item.name, stack = item.stack, value = item.value, value_ex = item.value_ex, visual_id = item.visual_id, at = os.time() })
     Bot.pickups[PICKUPS + 1] = nil
 end

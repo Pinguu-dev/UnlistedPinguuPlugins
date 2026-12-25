@@ -538,6 +538,9 @@ function W.tablet_score(slot, row)
                     break
                 end
             end
+            for i, w in ipairs(slot.prefer or {}) do
+                if t:find(w, 1, true) then s += 2 ^ (#slot.prefer - i + 1) end
+            end
         end
     end
     return s
@@ -598,9 +601,10 @@ function W.tablet_choose(slot, locations, reserved, exalt_mode)
     for _, list in ipairs(locations) do
         for _, c in ipairs(list) do
             if not reserved[c] and W.tablet_matches(slot, c.row) then
-                if not (best and c.source > best.source) then
+                local farther = best ~= nil and c.source > best.source
+                if not farther or slot.prefer then
                     local score = W.tablet_score(slot, c.row)
-                    if not (best and score < best_score) then
+                    if not (best and (score < best_score or farther and score == best_score)) then
                         local act = nil
                         if c.source ~= W.SOURCE_TOWER then act = W.tablet_next(c.row, slot, exalt_mode) end
                         if not (best and score == best_score and (best_action == nil or act ~= nil)) then

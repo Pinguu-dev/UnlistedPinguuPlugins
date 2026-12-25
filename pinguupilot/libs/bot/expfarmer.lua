@@ -112,6 +112,14 @@ local function is_sub(n) return area(n):find(SUBAREA_PREFIX, 1, true) == 1 end
 local function is_map(n) return area(n):match("^Map") ~= nil end
 local function is_km(n) return area(n) == EF.KINGSMARCH end
 local function st_of(n) return n.state or {} end
+
+function EF.is_grand(n)
+    if is_main(n) then return true end
+    for _, c in ipairs(n.content or {}) do
+        if c == "GrandExpedition" then return true end
+    end
+    return false
+end
 local function tier_ok(n, tier) return (tonumber(n.required_tier) or 0) <= tier end
 
 local function unlock_ok(n, H)
@@ -482,7 +490,7 @@ local function ensure_logbook(ctx, mc, D)
     if r then return r, n end
     for _, s in ipairs((D.loaded_rows(tabs))) do
         if s.row.id == LOGBOOK_ID then
-            if core.inventory.find_space(s.row.w or 1, s.row.h or 1, "main") == nil then return "fail", "No inventory space for an Expedition Logbook" end
+            if not ctx.act.has_room(s.row.w, s.row.h) then return "fail", "No inventory space for an Expedition Logbook" end
             if ctx.act.every("ef_logbook_withdraw", 700, ctx.now) then
                 local res, why = D.withdraw_from(s.row, s.tab)
                 if not res then core.log("Bot: logbook withdraw refused: " .. tostring(why)) end
@@ -533,7 +541,7 @@ local function ensure_sagas(ctx, mc, D)
                     if not found then
                         if not optional then return "fail", "Required Saga not found in saga stash tabs (" .. name .. ")" end
                         oc.saga_skip[name] = true
-                    elseif core.inventory.find_space(found.row.w or 1, found.row.h or 1, "main") == nil then
+                    elseif not ctx.act.has_room(found.row.w, found.row.h) then
                         if not optional then return "fail", "Cannot fit Saga in inventory: " .. name end
                         oc.saga_skip[name] = true
                     else

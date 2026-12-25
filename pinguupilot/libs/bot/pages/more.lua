@@ -12,38 +12,6 @@ local VIEWS = { "General", "What comes first", "For finding problems" }
 local TASK_ROWS, EVENT_ROWS = 18, 25
 
 local view = 1
-local new_name = ""
-local confirm = nil
-
-local function profile_card()
-    kit.card("Profiles", function()
-        local names, current = Store.profile_names(), Store.profile_name()
-        kit.text("A profile keeps all Map Bot settings, e.g. one for each character.", { muted = true })
-        kit.field("In use", function()
-            local ch, i = kit.dropdown("bot_profile", names, table.find(names, current) or 1)
-            if ch then
-                Store.select(names[i])
-                confirm = nil
-                Bot.configure_evade()
-            end
-        end)
-        kit.field("New profile", function()
-            local _, v = kit.input("bot_profile_name", new_name, { hint = "Name" })
-            new_name = v
-        end)
-        if kit.button("Copy this one", { kind = "secondary", icon = "plus" }) and Store.create(new_name, true) then new_name = "" end
-        kit.same_line()
-        if kit.button("Start fresh", { kind = "secondary" }) and Store.create(new_name, false) then new_name = "" end
-        if #names < 2 then return end
-        kit.same_line()
-        if confirm ~= current then
-            if kit.button("Delete " .. current, { kind = "ghost", icon = "trash-2" }) then confirm = current end
-        elseif kit.button("Really delete " .. current, { kind = "danger", icon = "trash-2" }) then
-            Store.delete(current)
-            confirm = nil
-        end
-    end)
-end
 
 local function break_card(c)
     kit.card("Breaks", function()
@@ -132,7 +100,6 @@ function M.draw()
     if view == 1 then
         kit.columns({ 1, 1 }, function(col)
             if col == 1 then
-                profile_card()
                 break_card(c)
             else
                 game_card(c)
