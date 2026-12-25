@@ -17,6 +17,11 @@ local PROJECTILE_S = 0.9
 local KEEP_S = 2.5
 local TELEPORT_RADIUS = 8
 local ARC_STEP = 15
+local HEAVY_SWING = 30
+local AHEAD_S = 1.2
+local AHEAD_CELLS = 25
+local AHEAD_STEP = 4
+local falling = {}
 
 local ATTACKS = { slam = true, nova = true, cone = true, beam = true }
 local RARITY = { normal = "white", white = "white", magic = "magic", rare = "rare", unique = "unique" }
@@ -95,6 +100,8 @@ local function wanted(cfg, row)
     local k = row.kind
     if k == "projectile" then return cfg.projectiles ~= false end
     if k == "delayed" then return cfg.delayed ~= false end
+    local basic = tostring(row.skill or ""):find("^MeleeAtAnimationSpeed") ~= nil
+    if k == "melee" and row.boss and not basic and (row.radius or row.length or 0) >= HEAVY_SWING and cfg.attacks ~= false and cfg.attack_unique ~= false then return true end
     if k == "melee" then return cfg.melee ~= false and from_rarity(cfg, "melee_", row, true) end
     return ATTACKS[k] == true and cfg.attacks ~= false and from_rarity(cfg, "attack_", row, false)
 end
@@ -103,7 +110,7 @@ local function kinds_of(cfg)
     local out = {}
     if cfg.projectiles ~= false then out[#out + 1] = "projectile" end
     if cfg.delayed ~= false then out[#out + 1] = "delayed" end
-    if cfg.melee ~= false then out[#out + 1] = "melee" end
+    if cfg.melee ~= false or cfg.attacks ~= false and cfg.attack_unique ~= false then out[#out + 1] = "melee" end
     if cfg.attacks ~= false then
         for k in pairs(ATTACKS) do out[#out + 1] = k end
     end
@@ -130,7 +137,7 @@ end
 
 function D.clear()
     publish({})
-    D.due = nil
+    D.due, falling = nil, {}
 end
 
 local function set_live(on, why)
@@ -181,6 +188,7 @@ function D.update(ctx, cfg)
     set_live(true)
     local react = tonumber(cfg.react) or 1
     local list, due = {}, nil
+    falling = {}
     for _, row in ipairs(rows) do
         local shape = wanted(cfg, row) and row.confidence ~= "unknown" and D.shape(row)
         if shape then
@@ -193,6 +201,7 @@ function D.update(ctx, cfg)
                 keep = t == nil or t <= math.max(react, D.exit_time(row, ctx.pos) + WALK_SPARE)
                 high = keep
             end
+            if t and t <= AHEAD_S and row.kind ~= "projectile" and (shape.kind == "circle" or shape.kind == "ring") then falling[#falling + 1] = shape end
             if keep then
                 shape.high, shape.ttl, shape.label = high, TTL, row.kind
                 list[#list + 1] = shape
@@ -203,6 +212,21 @@ function D.update(ctx, cfg)
     teleports(cfg, ctx.pos, list)
     D.due = due
     publish(list)
+end
+
+function D.ahead(from, to)
+    if #falling == 0 then return false end
+    local dx, dy = to.x - from.x, to.y - from.y
+    local len = math.sqrt(dx * dx + dy * dy)
+    local reach = math.min(len, AHEAD_CELLS)
+    for r = 0, reach, AHEAD_STEP do
+        local x, y = from.x + dx * r / math.max(len, 1), from.y + dy * r / math.max(len, 1)
+        for _, s in ipairs(falling) do
+            local d = math.sqrt((s.x - x) ^ 2 + (s.y - y) ^ 2)
+            if d <= (s.radius or s.outer) and d >= (s.inner or 0) then return true end
+        end
+    end
+    return false
 end
 
 function D.can_walk(from, to)

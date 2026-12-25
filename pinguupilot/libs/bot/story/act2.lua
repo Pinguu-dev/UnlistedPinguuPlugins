@@ -49,6 +49,11 @@ A.options = {
     { id = "sisters", label = "Sisters of Garukhan", reward = "+10% lightning resistance" },
 }
 
+A.storm = {
+    area = "G2_12", helper = ASALA_MODEL, state = "sandstorm_defence", buff = "perennial_king_sand_storm",
+    effect = "Metadata/Effects/Spells/monsters_effects/Act2_FOUR/PerennialKing/ao/sand_storm_arena.ao",
+}
+
 A.rings = {
     { id = "ruby", label = "Fire", item = "Metadata/Items/Rings/FourRing3", altar = "Fire" },
     { id = "sapphire", label = "Cold", item = "Metadata/Items/Rings/FourRing4", altar = "Cold" },
@@ -90,6 +95,10 @@ end
 
 local function horn_ready(S)
     return S.flag("EyeOfTheTitanUsed") and S.flag("EssenceOfTheWaterGodUsed")
+end
+
+local function horn_used(S)
+    return S.flag("SandstormHornUsed") or S.flag("Visited-G2_8")
 end
 
 local offering = {}
@@ -209,15 +218,15 @@ A.steps = {
         does = { { "talk", ZARKA, "A Crown of Stone Reward" } },
     },
     {
-        name = "Take the Horn of the Vastiri", area = "G2_town", flag = "AncientGateKeyHeld", reward = true, when = horn_ready,
+        name = "Take the Horn of the Vastiri", area = "G2_town", flag = "AncientGateKeyHeld", reward = true, when = horn_ready, unless = horn_used,
         does = { { "talk", ZARKA, "The Horn of the Vastiri" } },
     },
     {
-        name = "Return to the sandstorm", area = "G2_town", flag = "InSandstormTown", unless = function(S) return S.flag("SandstormHornUsed") end,
+        name = "Return to the sandstorm", area = "G2_town", flag = "InSandstormTown", unless = horn_used,
         does = { { "caravan", "G2_3s" } },
     },
     {
-        name = "Sound the horn", area = "G2_town", flag = "SandstormHornUsed",
+        name = "Sound the horn", area = "G2_town", flag = "SandstormHornUsed", unless = horn_used,
         does = { { "click", OBJ .. "2_town/Objects/ClearSandstorm", true } },
     },
     town("Speak to Asala about Deshar", 14, ASALA),
@@ -261,7 +270,6 @@ A.steps = {
     {
         name = "Defeat Jamanra", area = "G2_12", quest = MAIN, min = 4,
         does = {
-            { "shelter", "Metadata/Effects/Spells/monsters_effects/Act2_FOUR/PerennialKing/ao/sand_storm_arena.ao", ASALA_MODEL },
             { "release", MON .. "PerennialKingStage2/PerennialKingStage2.ao", "death_idle_01", ASALA_MODEL },
             { "fight", MON .. "PerennialKingStage2/PerennialKingStage2.ao" }, { "tile", DESERT .. "FarudinCarts/Features/DreadnoughtArena_02.tdt" },
             { "tile", DESERT .. "FarudinCarts/Features/DreadnoughtArena_03.tdt" },

@@ -54,6 +54,8 @@ local STATES = {
     { "^on a break", "Taking a break", nil, "info" }, { "^leaving: ", "Leaving the map", nil, "info" }, { "^opening a portal", "Leaving the map", "Opening a portal", "info" },
     { "^killing what is left", "Leaving the map", "Killing what is left first", "info" },
     { "^dodging", "Dodging", nil, "warning" }, { "^evading", "Dodging", "Stepping out of danger", "warning" }, { "^leaving the deadly fog", "Dodging", "Out of the deadly fog", "warning" },
+    { "^going into the shield", "Sandstorm", "Going into the shield", "warning" }, { "^waiting in the shield", "Sandstorm", "Waiting in the shield", "info" },
+    { "^fighting in the shield", "Sandstorm", "Fighting in the shield", "warning" },
     { "^poisoned", "Dodging", "Poisoned or bleeding", "warning" }, { "^taking damage", "Dodging", "Taking damage", "warning" }, { "^losing life", "Dodging", "Losing life", "warning" },
     { "^nothing to do", "Looking around", nil, "info" }, { "^waiting for the map graph", "Looking around", nil, "info" },
     { "^looking for a way on", "Looking for a way on", "Doors and stairs", "info" },
@@ -147,12 +149,6 @@ local function steady(clock)
     return now
 end
 
-local function story_goals()
-    local done, total, step = Bot.by_id.story.progress(core.get_update_time())
-    if not step then return {} end
-    return { { text = step.name, ok = false, detail = (done + 1) .. " of " .. total } }
-end
-
 local function update_goals(m, now)
     if m.story then return end
     if goals.map ~= m then goals = { map = m, at = -math.huge, order = {}, by_id = {} } end
@@ -172,7 +168,7 @@ local function update_goals(m, now)
 end
 
 local function checklist(m)
-    if m.story then return story_goals() end
+    if m.story then return {} end
     local out = {}
     for _, g in ipairs(goals.order) do out[#out + 1] = g end
     for _, x in ipairs(m.checklist or {}) do
@@ -230,6 +226,32 @@ local function draw_goals(p, theme, list)
         local dw = detail ~= "" and p:measure(detail, { size = 11 }) + 10 or 0
         p:text(24, y + 1, fit(p, g.text, w - 24 - dw, { size = 12 }), { size = 12, color = g.ok and theme.muted or theme.text })
         if dw > 0 then p:text(w, y + 2, detail, { size = 11, color = theme.muted, align = "right" }) end
+    end
+end
+
+function O.story_lines(b)
+    local lines = {}
+    if b.reward then lines[#lines + 1] = { "gift", "Reward: " .. b.reward } end
+    if b.way then lines[#lines + 1] = { "map-pin", b.way } end
+    if b.next then lines[#lines + 1] = { "arrow-right", "Then: " .. b.next .. (b.next_side and " (side quest)" or b.side and " (main story)" or "") } end
+    return lines
+end
+
+local function draw_story(p, theme, b, lines)
+    local w, h = p:size()
+    local color = b.side and theme.warning or theme.accent
+    local label = b.side and "SIDE QUEST" or "MAIN STORY"
+    local lw = p:measure(label, { size = 10, font = "bold" }) + 14
+    p:rect(0, 0, w, h, { color = faded(color, 22), rounding = 8 })
+    p:rect(0, 0, 3, h, { color = color, rounding = 2 })
+    p:rect(10, 6, lw, 17, { color = faded(color, 70), rounding = 5 })
+    p:text(17, 8, label, { size = 10, font = "bold", color = theme.text })
+    p:text(w - 8, 8, "Step " .. b.count, { size = 11, color = theme.muted, align = "right" })
+    p:text(10, 27, fit(p, b.name, w - 18, { size = 14, font = "semibold" }), { size = 14, font = "semibold", color = theme.text })
+    for i, line in ipairs(lines) do
+        local y = 31 + i * 18
+        p:icon(10, y + 1, W.icon(line[1]) or "check", { size = 12, color = color })
+        p:text(28, y, fit(p, line[2], w - 36, { size = 12 }), { size = 12, color = theme.text2 })
     end
 end
 
@@ -327,6 +349,11 @@ function O.render(theme)
     local full = cfg.style ~= "small"
     local text = notice()
     if text then panel:canvas(24, function(p) draw_notice(p, theme, text) end) end
+    local quest = Bot.story_on() and Bot.by_id.story.brief(clock)
+    if quest then
+        local lines = O.story_lines(quest)
+        panel:canvas(54 + #lines * 18, function(p) draw_story(p, theme, quest, lines) end)
+    end
     local m = Bot.map
     if m then
         local clear = Bot.by_id.clear

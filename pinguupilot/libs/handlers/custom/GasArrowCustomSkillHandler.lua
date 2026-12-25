@@ -1,5 +1,6 @@
 local SkillHandler = require("handler")
 local Poe = SkillHandler.Poe
+local ERarity = SkillHandler.ERarity
 
 local TORNADO_AOS = {
     "Metadata/Effects/Spells/bow_tornado_shot/tornado.ao",
@@ -9,7 +10,7 @@ local TORNADO_AOS = {
 local H = SkillHandler:extend()
 
 H.shortName = "[S] Gas Arrow"
-H.description = "Shoots Gas Arrow into a Blazing Vortex or Tornado Shot near the target, never at the monster. Holds fire without a tornado."
+H.description = "Prefers a Blazing Vortex or Tornado Shot near the target. With 'Only into a tornado' on it holds fire when none is in range, otherwise it shoots the target when it has at least the chosen rarity."
 H.manualOnly = true
 
 H:setCanHandle(function(info)
@@ -20,7 +21,19 @@ H.settings = {
     range = 80,
     canFly = true,
     tornadoRadius = 60,
+    onlyVortex = true,
+    minRarity = ERarity.White,
 }
+
+H.settingLabels = { tornadoRadius = "Tornado this close to the target", onlyVortex = "Only into a tornado", minRarity = "Min rarity without a tornado" }
+
+function H:onlyVortex()
+    return self.settings.onlyVortex ~= false
+end
+
+function H:meetsFallbackRarity(target)
+    return target ~= nil and target:getRarity() >= (self.settings.minRarity or ERarity.White)
+end
 
 function H:tornadoes()
     return Poe.cached("gas_tornadoes", function()
@@ -52,13 +65,22 @@ function H:canUse(target)
     if target == nil then return false, "no target" end
     local ok, why = self:baseCanUse(target)
     if not ok then return false, why end
-    if not self:tornadoNear(target, nil) then return false, "no tornado" end
+    if self:tornadoNear(target, nil) then return true, nil end
+    if self:onlyVortex() then return false, "no tornado" end
+    if not self:meetsFallbackRarity(target) then return false, "target rarity too low" end
+    local near, far = self:isInRange(target, self.settings.range, true, self.settings.canFly ~= false)
+    if not near then return false, far or "target out of range" end
     return true, nil
 end
 
 function H:use(target, location)
     local loc = self:tornadoNear(target, location)
-    if loc then self:super():use(nil, loc) end
+    if loc then
+        self:super():use(nil, loc)
+        return
+    end
+    if self:onlyVortex() or not self:meetsFallbackRarity(target) then return end
+    self:super():use(target, location)
 end
 
 function H:prefire(location)

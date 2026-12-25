@@ -202,6 +202,70 @@ CustomPatterns_Bosses:add("Metadata/Monsters/PerennialKingStage2/PerennialKingSt
 		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Circle(boss:getLocation(), 60, 20))
 	end
 end)
+local JAMANRA = "Metadata/Monsters/PerennialKingStage2/PerennialKingStage2.ao"
+local JAMANRA_BEACON = "Metadata/Monsters/PerennialKingStage2/PerennialKingBeacon.ao"
+local JAMANRA_BEAM = "Metadata/Effects/Spells/monsters_effects/Act2_FOUR/PerennialKing/ao/beacon_control_beam.ao"
+local JAMANRA_FENCE = "Metadata/Effects/Spells/monsters_effects/Act2_FOUR/PerennialKing/ao/electric_fence_border.ao"
+
+local function jamanraThrowsSpear()
+	for _, boss in ipairs(Infinity.PoE2.getActorsByAnimatedMetaPath(JAMANRA)) do
+		local animation = boss:getCurrentAnimation()
+
+		if animation ~= nil and (animation.name == "beacon_spear_throw_01" or animation.name == "beacon_spear_throw_02") and animation.position > 0.6 then
+			return true
+		end
+	end
+
+	return false
+end
+
+CustomPatterns_Bosses:add(JAMANRA_BEACON, function(beacon, query)
+	local id = beacon:getActorId()
+	local location = beacon:getLocation()
+	local destination = beacon:getDestination()
+	local state = beacon:getStateValueMap()
+
+	if state.tracking == 2 then
+		query.addBox(true, id, 300, location, destination + location:getDirectionVector(destination) * 10, 20)
+	elseif state.tracking == 1 then
+		if jamanraThrowsSpear() then
+			query.addBox(true, id, 300, location, location + Vector3(0, -100, 0):getRotatedZ(beacon:getRotation()), 20)
+		end
+	elseif state.orbiting == 1 then
+		for _, other in ipairs(Infinity.PoE2.getActorsByAnimatedMetaPath(JAMANRA_BEACON)) do
+			if other:getActorId() > id and other:getStateValue("orbiting") == 1 then
+				local direction = location:getDirectionVector(other:getLocation())
+
+				query.addBox(true, id, 300, location - direction * 10, other:getLocation() + direction * 10, 20)
+			end
+		end
+	elseif #Infinity.PoE2.getActorsByAnimatedMetaPath(JAMANRA_BEAM) > 0 then
+		local direction = location:getDirectionVector(destination)
+
+		query.addBox(true, id, 300, location - direction * 10, destination + direction * 10, 20)
+	else
+		query.addCircle(true, id, 300, destination, 55)
+	end
+end)
+CustomPatterns_Bosses:add(JAMANRA_FENCE, function(fence, query)
+	local fences = {}
+
+	for _, other in ipairs(Infinity.PoE2.getActorsByAnimatedMetaPath(JAMANRA_FENCE)) do
+		if other:getCurrentAnimationName() ~= "" then
+			table.insert(fences, other)
+		end
+	end
+
+	table.sort(fences, function(a, b)
+		return a:getActorId() < b:getActorId()
+	end)
+
+	for i = 1, #fences - 1, 2 do
+		if fences[i]:getActorId() == fence:getActorId() then
+			query.addBox(true, fence:getActorId(), 300, fences[i]:getLocation(), fences[i + 1]:getLocation(), 12)
+		end
+	end
+end)
 CustomPatterns_Bosses:add("Metadata/Effects/Spells/monsters_effects/Act2_FOUR/PerennialKing/ao/beacon_arcspray_beam.ao", function(arc, query)
 	query.addPolygon(true, arc:getActorId(), 100, PolygonsXY.Circle(arc:getLocation(), 30, 20))
 end)
@@ -486,6 +550,140 @@ CustomPatterns_Bosses:add("Metadata/Monsters/VaalMonsters/ViperNapuatzi/ViperNap
 		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Circle(boss:getLocation(), 40, 12))
 	end
 end)
+local OVERLORD = "Metadata/Monsters/TwilightOrder/TwilightOrderExcavationOverlord/"
+local OVERLORD_FX = "Metadata/Effects/Spells/monsters_effects/Act4_FOUR/TwilightOrderOverlord/ao/"
+local CHIEF = "Metadata/Monsters/KaruiChieftain/KaruiChieftain"
+local CHIEF_FX = "Metadata/Effects/Spells/monsters_effects/Act4_FOUR/Tavakai/"
+local OVERLORD_BOLTS = { rock_attack_01 = 0.25, rock_attack_02 = 0.445, snake_attack_01 = 0.66, snake_attack_02 = 0.441 }
+
+CustomPatterns_Bosses:add(OVERLORD .. "TwilightOrderExcavationOverlord.ao", function(boss, query)
+	local animation = boss:getCurrentAnimation()
+
+	if animation == nil then
+		return
+	end
+
+	local id, location, rotation, position = boss:getActorId(), boss:getLocation(), boss:getRotation(), animation.position
+	local bolt = OVERLORD_BOLTS[animation.name]
+
+	if bolt ~= nil and position >= bolt then
+		query.addBox(true, id, 100, location, location + Vector3(0, -200, 0):getRotatedZ(rotation), 20)
+	end
+
+	if animation.name == "retreat_combo_01" then
+		query.addBox(position >= 1.27, id, 100, location, location + Vector3(0, -80, 0):getRotatedZ(rotation), 40)
+	end
+
+	if animation.name == "lightning_warp_01" and boss:getCurrentAction() ~= nil then
+		query.addPolygon(true, id, 100, PolygonsXY.Pill(location, location + Vector3(0, -60, 0):getRotatedZ(rotation), 10, 20))
+	end
+
+	if animation.name == "lightning_snake_barrage_01" then
+		if position >= 2.752 and position <= 4.169 or position >= 6.179 and position <= 7.596 or position >= 9.592 then
+			query.addBox(true, id, 100, location, location + Vector3(0, -200, 0):getRotatedZ(rotation), 40)
+		else
+			query.addPolygon(false, id, 100, PolygonsXY.Cone(location, location + Vector3(0, -80, 0):getRotatedZ(rotation), 180, 20))
+		end
+	end
+end)
+duplicate(OVERLORD .. "TwilightOrderExcavationOverlord.ao", OVERLORD .. "TwilightOrderOverlordMAP.ao")
+
+local function blast(first, last, radius)
+	return function(effect, query)
+		local animation = effect:getCurrentAnimation()
+
+		if animation ~= nil and animation.position >= first and animation.position <= last then
+			query.addCircle(false, effect:getActorId(), 100, effect:getLocation(), radius)
+		end
+	end
+end
+
+CustomPatterns_Bosses:add(OVERLORD_FX .. "maze_donut_blast.ao", blast(5, math.huge, 80))
+CustomPatterns_Bosses:add(OVERLORD_FX .. "maze_detonation_blast.ao", blast(0, 5, 80))
+CustomPatterns_Bosses:add(OVERLORD_FX .. "maze_detonation_blast_rect.ao", blast(0, 5, 170))
+CustomPatterns_Bosses:add(OVERLORD_FX .. "rock_controller.ao", function(rock, query)
+	if rock:getCurrentAnimationName() ~= "" then
+		query.addCircle(true, rock:getActorId(), 100, rock:getLocation(), 25)
+	end
+end)
+CustomPatterns_Bosses:add(OVERLORD_FX .. "rock_storm_lightning_rod.ao", function(rod, query)
+	if rod:getCurrentAnimationName() == "Detonate" then
+		query.addCircle(true, rod:getActorId(), 100, rod:getLocation(), 25)
+	end
+end)
+
+local function tavakai(form)
+	return function(boss, query)
+		local animation = boss:getCurrentAnimation()
+
+		if animation == nil then
+			return
+		end
+
+		local id, location, rotation, name, position = boss:getActorId(), boss:getLocation(), boss:getRotation(), animation.name, animation.position
+		local action = boss:getCurrentAction()
+		local landing = action and action:getDestinationLocation()
+
+		if name == "leap_slam_01" and (form ~= 2 or position >= 0.797) and (landing ~= nil or form == 3) then
+			query.addCircle(true, id, 100, landing or location, form == 3 and 30 or 20)
+		end
+
+		if form == 1 and name == "hook_combo_slam_cleave_01" then
+			query.addCircle(true, id, 100, location, 30)
+		end
+
+		if form == 3 and name == "inject_synthol_01" and (position >= 4.312 and position <= 4.937 or position >= 5.342 and position <= 5.901 or position >= 6.329 and position <= 6.836) then
+			query.addPolygon(true, id, 100, PolygonsXY.Cone(location, location + Vector3(0, -200, 0):getRotatedZ(rotation), 60, 20))
+		end
+
+		if name == "slam_combo_01" then
+			query.addCircle(true, id, 100, location, 60)
+		end
+
+		if name == "warcry_01" then
+			query.addCircle(true, id, 100, location, 80)
+		end
+
+		if name == "unhinged_01" then
+			query.addPolygon(true, id, 100, PolygonsXY.Pill(location, location + Vector3(0, -20, 0):getRotatedZ(rotation), 20, 20))
+		end
+
+		if name == "rolling_slam_combo_01" then
+			query.addPolygon(true, id, 100, PolygonsXY.Pill(location, location + Vector3(0, -20, 0):getRotatedZ(rotation), 25, 20))
+		end
+
+		if name == "jade_sunder_01" and position >= 1.647 then
+			query.addPolygon(true, id, 100, PolygonsXY.Cone(location, location + Vector3(0, -100, 0):getRotatedZ(rotation), 60, 20))
+		end
+	end
+end
+
+for form = 1, 3 do
+	CustomPatterns_Bosses:add(CHIEF .. "T" .. form .. ".ao", tavakai(form))
+end
+
+CustomPatterns_Bosses:add(CHIEF_FX .. "spiral_spike.ao", function(spike, query)
+	local name = spike:getCurrentAnimationName()
+
+	if name == "idle_peaking" or name == "peaking_to_up" then
+		query.addCircle(true, spike:getActorId(), 100, spike:getLocation(), 10)
+	end
+end)
+CustomPatterns_Bosses:add(CHIEF_FX .. "unearth_mine.ao", function(mine, query)
+	if mine:getCurrentAnimationName() ~= "" then
+		query.addCircle(true, mine:getActorId(), 100, mine:getLocation(), 25)
+	end
+end)
+CustomPatterns_Bosses:add(CHIEF_FX .. "mine_spike.ao", function(mine, query)
+	local name = mine:getCurrentAnimationName()
+
+	if name ~= "" then
+		query.addCircle(true, mine:getActorId(), 100, mine:getLocation(), name == "explode" and 20 or name == "charge_infused" and 15 or 12)
+	end
+end)
+CustomPatterns_Bosses:add(CHIEF_FX .. "ocean_skyfall.ao", function(ocean, query)
+	query.addCircle(true, ocean:getActorId(), 100, ocean:getLocation(), 10)
+end)
 CustomPatterns_Bosses:add("Metadata/Monsters/Doryani/TrueDoryani/TrueDoryani.ao", function(boss, query)
 	local animation = boss:getCurrentAnimation()
 
@@ -511,8 +709,30 @@ CustomPatterns_Bosses:add("Metadata/Monsters/Doryani/TrueDoryani/TrueDoryani.ao"
 		query.addPolygon(true, boss:getActorId() + 1000000, 100, PolygonsXY.Pill(location, refract, 10, 20))
 	end
 end)
+local LAST_STAND_HEALTH = 10
+local LAST_STAND_MS = 11500
+local last_stand = { id = nil, at = 0, name = nil }
+
+local function falling_mech(mech, animation, query)
+	if mech:isAttackable() or mech:getHealthPercent() > LAST_STAND_HEALTH then
+		if last_stand.id == mech:getActorId() then last_stand.id = nil end
+		return false
+	end
+	local now = core.get_update_time()
+	if last_stand.id ~= mech:getActorId() then last_stand = { id = mech:getActorId(), at = now, name = nil } end
+	local name = animation and animation.name or "none"
+	if last_stand.name ~= name then
+		last_stand.name = name
+		core.log(string.format("Bot: the machine is beaten and about to explode: %s after %.1f s", name, (now - last_stand.at) / 1000))
+	end
+	if now - last_stand.at > LAST_STAND_MS then return false end
+	query.addCircle(false, mech:getActorId() + 2000000, 100, mech:getLocation(), 70)
+	return true
+end
+
 CustomPatterns_Bosses:add("Metadata/Monsters/DoryaniMechSuit/CrabMech.ao", function(mech, query)
 	local animation = mech:getCurrentAnimation()
+	falling_mech(mech, animation, query)
 
 	if animation == nil then
 		return

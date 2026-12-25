@@ -114,7 +114,7 @@ function Act.approach(ctx, entity, key, opts)
     end
     if approach.sends >= (opts.close_after or CLOSE_AFTER_SENDS) and entity:get_kind() ~= "portal" then
         if not approach.spot then
-            approach.spot = core.nav.find_walkable_cell(p.x, p.y, 20, { reachable = true, links = true }) or p
+            approach.spot = Move.spot(p.x, p.y, 20) or p
             local okI, ip = pcall(entity.get_interaction_point, entity, { radius = 12 })
             ip = okI and type(ip) == "table" and ip or {}
             core.log(string.format("Bot: %s ignores the click from %.0f cells (%s, in range %s, sight %s), walking up to %d,%d", tostring(entity:get_path()), d, tostring(ip.status),

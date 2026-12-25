@@ -1,4 +1,5 @@
 local Pickup = require("bot.pickup")
+local Move = require("bot.move")
 
 local KNOWN_RADIUS = 25
 local QUIET_MS = 10000
@@ -22,7 +23,7 @@ local function local_transition(e, area_id)
     local ok, t = pcall(e.get_area_transition, e)
     if not ok or not t then return nil end
     if t.disabled or t.ready == false then return nil end
-    if t["local"] or t.kind == "teleport" or t.area == area_id then return t end
+    if t["local"] or t.kind == "teleport" or t.kind == "local" or t.area == area_id then return t end
     return nil
 end
 
@@ -66,7 +67,7 @@ local M = Pickup.module({
                     local ex = ctx.bot.by_id.expedition
                     if ex and (not ex.sublevels(ctx) or ex.holding()) then t = nil end
                 end
-                if arena and t and p and not core.nav.find_walkable_cell(math.floor(p.x), math.floor(p.y), 20, { reachable = true, links = true }) then t = nil end
+                if arena and t and p and not Move.spot(p.x, p.y, 20) then t = nil end
                 if t and p and (arena or (not quiet and not floor_open and not t.lands and not near_known(p))) and not path:find("BossElevatorTransitionUp", 1, true) then
                     local row = Pickup.entity_row(e, "Take " .. (name ~= "" and name or "Stairs"), arena and 300 or 120)
                     if row and arena then row.interrupt = true end

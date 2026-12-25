@@ -19,7 +19,15 @@ local function start_card(theme, story, mc)
                 return
             end
             kit.text("Act " .. story.act().act .. ": " .. (step and step.name or "finished"), { color = theme.text })
-            kit.text(step and "This is next." or "Act 3 is not built yet.", { muted = true })
+            local b = step and story.brief(core.get_update_time())
+            if b then
+                kit.pill(b.side and "Side quest" or "Main story", { color = b.side and theme.warning or theme.accent })
+                if b.reward then kit.text("Reward: " .. b.reward, { muted = true }) end
+                if b.way then kit.text(b.way, { muted = true }) end
+                if b.next then kit.text("Then: " .. b.next .. (b.next_side and " (side quest)" or b.side and " (main story)" or ""), { muted = true }) end
+            else
+                kit.text(story.act().act < 4 and "Goes on with the next act." or "Act 5 is not built yet.", { muted = true })
+            end
             kit.space(6)
             if Bot.story_on() then
                 kit.text("Story is on. Press Start above.", { muted = true })
@@ -64,6 +72,7 @@ local function rule_card(story, mc)
         local a = story.act()
         if a.charms then pick_row(mc, "charm", a.charms, "Charm against", "Reward for the King in the Mists", true) end
         if a.rings then pick_row(mc, "ring", a.rings, "Ring against", "Elemental Offering in the Buried Shrines") end
+        for _, p in ipairs(a.picks or {}) do pick_row(mc, p.key, p.rows, p.label, p.detail) end
         W.number(mc, "fight_distance", "Fight from", { min = 0, max = 80, unit = "cells", detail = "0 = as far as your skills reach" })
         W.number(mc, "deaths", "Stop after dying", { min = 1, max = 50, unit = "times", detail = "In the same area" })
         W.toggle(mc, "empty_bag", "Go to town when the bag is full", "Sells and stashes as set on the Town page")
@@ -76,7 +85,7 @@ local function step_rows(story, mc)
     local _, index = story.current(core.get_update_time())
     for i, s in ipairs(story.act().steps) do
         if not (s.option and mc[s.option] == false) then
-            out[#out + 1] = { name = s.name, state = not index and "done" or i < index and "done" or i == index and "now" or "later" }
+            out[#out + 1] = { name = s.name, side = s.option ~= nil, state = not index and "done" or i < index and "done" or i == index and "now" or "later" }
             if i == index then current = #out end
         end
     end
@@ -98,7 +107,9 @@ local function list_card(theme, story, mc)
                 else
                     p:circle(14, y + 11, 5, { border = r.state == "now" and theme.accent or theme.muted, border_width = 1.5 })
                 end
-                p:text(30, y + 3, D.fit(p, r.name, w - 36, { size = 13 }), { size = 13, color = r.state == "now" and theme.text or r.state == "done" and theme.muted or theme.text2 })
+                local tag = r.side and p:measure("Side quest", { size = 11 }) + 14 or 0
+                if r.side then p:text(w - 6, y + 4, "Side quest", { size = 11, color = r.state == "done" and theme.muted or theme.warning, align = "right" }) end
+                p:text(30, y + 3, D.fit(p, r.name, w - 36 - tag, { size = 13 }), { size = 13, color = r.state == "now" and theme.text or r.state == "done" and theme.muted or theme.text2 })
             end
         end)
         kit.text((first + n - 1) .. " of " .. #rows .. " steps shown", { muted = true })

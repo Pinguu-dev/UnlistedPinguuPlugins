@@ -323,7 +323,7 @@ local function reachable(p, r)
 end
 
 local function walkable_near(x, y, r)
-    return core.nav.find_walkable_cell(x, y, r or 20, { reachable = true, links = true })
+    return Move.spot(x, y, r or 20)
 end
 
 local function live(out, key, p, label, near, extra)

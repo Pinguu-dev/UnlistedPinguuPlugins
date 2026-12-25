@@ -202,14 +202,14 @@ end
 
 local function reachable(cell, radius)
     Trace.log("clear is_reachable")
-    local ok, r = pcall(core.nav.is_reachable, { x = math.floor(cell.x + 0.5), y = math.floor(cell.y + 0.5) }, radius or 0, { links = true })
+    local ok, r = pcall(core.nav.is_reachable, { x = math.floor(cell.x + 0.5), y = math.floor(cell.y + 0.5) }, radius or 0, { links = Move.links_work() })
     return ok and r == true
 end
 
 local function closest_reachable(cell, limit)
     if reachable(cell, 0) then return { x = cell.x, y = cell.y }, true end
     Trace.log("clear find_walkable_cell")
-    local ok, c = pcall(core.nav.find_walkable_cell, cell.x, cell.y, limit, { reachable = true, links = true })
+    local ok, c = pcall(Move.spot, cell.x, cell.y, limit)
     if ok and type(c) == "table" and c.x then return { x = c.x, y = c.y }, true end
     return { x = cell.x, y = cell.y }, false
 end
@@ -533,11 +533,12 @@ local function find_explore(ctx)
     if fr and fr.id and (st.tiles_done[fr.id] or ctx.tasks.blacklist["explore:" .. fr.id]) then fr = nil end
     if not fr or ctx.now - (fr.at or 0) > 1500 then
         Trace.log("clear find_frontier")
-        local res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = true })
+        local links = Move.links_work()
+        local res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = links })
         if res and res.id and ctx.tasks.blacklist["explore:" .. res.id] then
             mark_tile(res.id)
             Trace.log("clear find_frontier2")
-            res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = true })
+            res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = links })
         end
         if not res and why ~= st.frontier_why then
             st.frontier_why = why
@@ -655,6 +656,8 @@ function M.region(cell)
     if ok and r and r > 0 then return r end
     return nil
 end
+
+Move.region = M.region
 
 function M.floor()
     return st.floor, st.floor_open

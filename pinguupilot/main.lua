@@ -210,6 +210,21 @@ PRESETS[#PRESETS + 1] = {
     end,
 }
 
+PRESETS[#PRESETS + 1] = {
+    id = "ready_stance_v1",
+    apply = function(cfg)
+        for _, r in ipairs(cfg.rotations or {}) do
+            local blade = nil
+            for _, it in ipairs(r.skills or {}) do
+                if it.id == "channelled_bloodied_blade" then blade = it end
+            end
+            for _, it in ipairs(r.skills or {}) do
+                if blade and it.id == "charged_slash" and it.during == nil then it.during = blade.uid end
+            end
+        end
+    end,
+}
+
 config.presets = config.presets or {}
 for _, preset in ipairs(PRESETS) do
     if not config.presets[preset.id] and preset.apply then
@@ -825,7 +840,7 @@ local function is_attack(id)
 end
 
 own_skills = function(rot)
-    if not Bot.story_on() or not Bot.running then return nil end
+    if not Bot.story_on() or not Bot.running or next(catalog.by_id) == nil then return nil end
     local now = core.get_update_time()
     if now - own.at < 500 then return own.use and own.list or nil end
     own.at = now
@@ -975,7 +990,7 @@ local function conditions_met(list, c)
     if not c then return true, nil end
     for _, cond in ipairs(list or {}) do
         local def = CONDITION_BY_LABEL[cond.label]
-        if def then
+        if def and not (c.close and cond.label == "Enemy distance >=") then
             local value = cond.value
             if def.kind == "text" or def.kind == "stacks" then
                 value = clean(value)
@@ -1446,6 +1461,30 @@ local function each_instance(items, fn)
     end
 end
 
+local readied = require("readied").new({
+    skills = function() return SK() end,
+    now = function() return core.get_update_time() end,
+    release = function(key) release_key(key) end,
+    stance = function()
+        local me = Poe.getLocalPlayer()
+        return me ~= nil and (me.e:has_buff("readied_stance") == true or me.e:has_buff("blood_stance") == true)
+    end,
+    current = function(item) return action_is(tick.action_name, item.id, item.name) end,
+    duration = function(item)
+        local inst = instance_for(item)
+        return inst and tonumber(safe(inst, "calculateAnimationDuration")) or 0
+    end,
+    use = function(item, target)
+        local inst = instance_for(item)
+        if not inst or rejected[item.id] then return false end
+        local ok, why = safe(inst, "canUse", target)
+        inst.lastReason = ok and "ready" or tostring(why)
+        if not ok then return false end
+        safe(inst, "use", target, nil)
+        return cast.waiting ~= nil
+    end,
+})
+
 local function update_waiting(seq, action_name)
     local w = cast.waiting
     if not w then return "idle" end
@@ -1513,7 +1552,7 @@ local function update_waiting(seq, action_name)
             bad_count[tostring(w.key) .. "#" .. tostring(w.set)] = nil
         end
         aim_at_ground[w.id .. "#miss"] = 0
-        if w.key and held[w.key] then release_key(w.key) end
+        if w.key and held[w.key] and not readied:started(w.item, w.key) then release_key(w.key) end
         cast.waiting = nil
         return "started", w.id, w.item
     end
@@ -1642,11 +1681,45 @@ local function rotation_order()
     return order
 end
 
+local CLOSE_CELLS = 12
+local CLOSE_MS = 1500
+local close = { at = -math.huge, basics = {} }
+
+local function basic_attack(tw)
+    for id, entry in pairs(catalog.by_id) do
+        local row = id:find("^player_melee") and pick_row(entry)
+        if row and row.can_use ~= false and row.weapon_ok ~= false and not rejected[id] then
+            local item = close.basics[id]
+            if not item then
+                item = { uid = "basic:" .. id, id = id, name = entry.name or id, enabled = true, target = 1, count = 1, conditions = {}, settings = { range = CLOSE_CELLS } }
+                close.basics[id] = item
+            end
+            local inst = instance_for(item)
+            if inst and safe(inst, "canUse", tw) then
+                safe(inst, "use", tw, nil)
+                if cast.waiting then
+                    state.status = "Nothing else ready: normal attack"
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function attack_anyway(tw)
+    if not tw or tw:getDistanceToPlayer() - tw:getObjectSize() > CLOSE_CELLS then return false end
+    close.at = core.get_update_time()
+    if tick.cond_ctx and tick.cond_ctx.close then return basic_attack(tw) end
+    return false
+end
+
 local function rotation_tick(tw)
     if swap_pending() then
         state.status = "Swapping weapon set"
         return
     end
+    if tick.cond_ctx then tick.cond_ctx.close = tw ~= nil and core.get_update_time() - close.at < CLOSE_MS and tw:getDistanceToPlayer() - tw:getObjectSize() <= CLOSE_CELLS end
     if swap.for_uid and active_set() == swap.want then
         local uid = swap.for_uid
         swap.for_uid = nil
@@ -1675,7 +1748,9 @@ local function rotation_tick(tw)
     local order = rotation_order()
     for pos, index in ipairs(order) do
         local item = SK()[index]
-        if item.enabled and item.id then
+        local holder = readied:holder_of(item)
+        if holder and instances[item.uid] then instances[item.uid].inst.lastReason = "waits for " .. (holder.name or holder.id) .. " to be held" end
+        if item.enabled and item.id and not holder then
             local inst = instance_for(item)
             if inst then
                 local ok, why = safe(inst, "canUse", tw)
@@ -1717,6 +1792,7 @@ local function rotation_tick(tw)
             trace(string.format("every skill says target out of range: distance %.1f, size %.1f, search range %d", tw:getDistanceToPlayer(), tw:getObjectSize(), s.range:get()))
         end
     end
+    if attack_anyway(tw) then return end
     if next(rejected) ~= nil then rejected = {} end
     swap.stay = false
     state.status = tw and "No skill can be used" or ("No target" .. (state.no_target_why and (" (" .. state.no_target_why .. ")") or ""))
@@ -1854,6 +1930,13 @@ local function do_skills(me, now)
     end
     if result == "waiting" then return end
 
+    local moving = action_name ~= nil and tostring(action_name):lower():find("move", 1, true) ~= nil
+    local holding, hold_note = readied:tick(combat_key.on and tw or nil, busy == true and not moving)
+    if holding then
+        state.status = hold_note
+        return
+    end
+
     local ch_item, ch_inst = channeling(items)
     if ch_item then
         trace("blocked by channel " .. tostring(ch_item.id) .. " (action " .. tostring(action_name) .. ")")
@@ -1879,11 +1962,23 @@ end
 Bot.pilot.casting = function()
     if state.area_block or Bot.phase ~= "map" or not combat_key.on then return false end
     if cast.waiting and core.get_update_time() - (cast.waiting.at or 0) < 350 then return true end
+    if readied:holding() then return true end
     local _, inst = channeling(active_items())
     if inst and safe(inst, "shouldPreventMovement", nil) then return true end
     return false
 end
 Bot.pilot.target_id = function() return state.target_id end
+Bot.pilot.strike = function(p)
+    if cast.waiting or state.area_block then return false end
+    for _, item in ipairs(SK()) do
+        local inst = item.enabled and item.id and not readied:holder_of(item) and instance_for(item)
+        if inst and safe(inst, "getSkillObject") then
+            safe(inst, "useAt", Poe.Loc(p.x, p.y))
+            if cast.waiting then return true end
+        end
+    end
+    return false
+end
 Bot.pilot.out_of_reach = function() return state.out_at ~= nil and core.get_update_time() - state.out_at < 300 end
 Bot.pilot.reach = function()
     local r = state.reach or s.range:get()
@@ -2513,6 +2608,24 @@ local function draw_cast_options(prefix, item, in_rotation)
     kit.text(cd_text(item.id, item.set), { muted = true })
 end
 
+local function draw_hold_option(prefix, item)
+    local ids, labels, index = { false }, { "Any time" }, 1
+    for _, other in ipairs(edited_rotation().skills) do
+        if other.uid ~= item.uid and other.during ~= item.uid then
+            ids[#ids + 1], labels[#labels + 1] = other.uid, "While holding " .. (other.name or other.id or "?")
+            if other.uid == item.during then index = #ids end
+        end
+    end
+    kit.field("Use it", function()
+        local changed, picked = kit.dropdown(prefix .. "during", labels, index)
+        if changed then
+            item.during = ids[picked] or nil
+            dirty = true
+        end
+        kit.tooltip("Holds the other skill until you are in Ready or Blood Stance, then uses this one from the stance")
+    end, { detail = "For sword skills that are stronger from a stance" })
+end
+
 local function draw_item_options(prefix, item, in_rotation)
     item.conditions = item.conditions or {}
     draw_conditions(prefix .. "c", item.conditions)
@@ -2520,6 +2633,7 @@ local function draw_item_options(prefix, item, in_rotation)
     kit.grid(2, function(i)
         if i == 1 then
             draw_cast_options(prefix, item, in_rotation)
+            if in_rotation then draw_hold_option(prefix, item) end
         else
             draw_handler(prefix, item)
         end

@@ -13,7 +13,7 @@ local SPOT_CELLS = 20
 local function stand_at(st, id, t, now)
     local s = st.spots[id]
     if not s or now - s.at > SPOT_MS then
-        local c = core.nav.find_walkable_cell(t.x, t.y, SPOT_CELLS, { reachable = true, links = true })
+        local c = Move.spot(t.x, t.y, SPOT_CELLS)
         s = { at = now, x = c and c.x or t.x, y = c and c.y or t.y }
         st.spots[id] = s
     end

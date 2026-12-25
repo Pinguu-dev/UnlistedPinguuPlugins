@@ -1,5 +1,5 @@
 {
-  "lua.pinguupilot.bot_status": "pos=1764,2657 goal=- path=idle\nrunning=true\nphase=idle\nstatus=waiting: game paused\ntask=-\nnote=nil\nmove=nil\ne1=21:23:42 resumed after a plugin reload\ne2=21:23:42 started (Story, profile Default)",
+  "lua.pinguupilot.bot_status": "pos=460,1506 goal=462,1591 path=moving\nrunning=true\nphase=map\nstatus=Go to the lever: moving [running]\ntask=story: Go to the lever\nnote=Kill mob (nearby): killed\nmove=nil\np1=story: Go to the lever (47.99)\ne1=01:27:15 story: Slay the Prisoner\ne2=01:27:15 entered Solitary Confinement\ne3=01:27:15 resumed after a plugin reload\ne4=01:27:15 started (Story, profile Default)",
   "lua.pinguupilot.range_circle": true,
   "lua.pinguupilot.orb_key": 5,
   "lua.pinguupilot.overlay_x": 26,
@@ -13,7 +13,7 @@
   "lua.pinguupilot.spam_ms": 60,
   "lua.pinguupilot.orb_roll": true,
   "lua.pinguupilot.spam_range": 30,
-  "lua.pinguupilot.mana_spam": true,
+  "lua.pinguupilot.mana_spam": false,
   "lua.pinguupilot.life_spam": false,
   "lua.pinguupilot.pack": true,
   "lua.pinguupilot.combat_key": 86,

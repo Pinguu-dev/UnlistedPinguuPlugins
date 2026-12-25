@@ -337,6 +337,11 @@ function A:isAlive()
     return ok and v == true
 end
 
+function A:getHealthPercent()
+    local ok, v = pcall(self.e.get_health_percent, self.e)
+    return ok and tonumber(v) or 100
+end
+
 function A:isHostile()
     local ok, v = pcall(self.e.is_hostile, self.e)
     return ok and v ~= false

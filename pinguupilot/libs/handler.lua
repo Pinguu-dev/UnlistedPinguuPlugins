@@ -281,6 +281,22 @@ function SkillHandler:calculateAnimationDuration()
     return duration / (1 + self:getPlayerStat("virtual_action_speed_+%") / 100)
 end
 
+local CHARGES = { { type = "SkillConsumesFrenzyChargesOnUse", name = "Frenzy" }, { type = "SkillConsumesPowerChargesOnUse", name = "Power" }, { type = "SkillConsumesEnduranceChargesOnUse", name = "Endurance" } }
+
+function SkillHandler:missingCharge()
+    local types = self:getSkillTypes()
+    if not types.RequiresCharges then return nil end
+    local me, missing = Poe.getLocalPlayer(), nil
+    if not me then return nil end
+    for _, c in ipairs(CHARGES) do
+        if types[c.type] then
+            if me:getBuffCharges(c.name:lower() .. "_charge") > 0 or (me["get" .. c.name .. "Charges"](me) or 0) > 0 then return nil end
+            missing = missing or c.name
+        end
+    end
+    return missing
+end
+
 function SkillHandler:baseCanUse(target, checks)
     checks = checks or {}
     local row = self:getSkillObject()
@@ -303,6 +319,10 @@ function SkillHandler:baseCanUse(target, checks)
         if self:getStat("skill_is_triggered") ~= 0 or self:getStat("skill_disabled_unless_cloned") ~= 0 then
             return false, "skill is triggered"
         end
+    end
+    if checks.charges ~= false then
+        local charge = self:missingCharge()
+        if charge then return false, "needs a " .. charge .. " Charge" end
     end
     if checks.comboCount ~= false then
         local required = self:getStat("virtual_skill_required_number_of_combo_stacks")

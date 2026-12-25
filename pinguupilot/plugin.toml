@@ -1,6 +1,6 @@
 id = "pinguupilot"
 name = "Pinguu-Pilot"
-version = "4.5.7"
+version = "4.9.7"
 author = "Pinguu"
 description = "Fights, drinks flasks and picks up loot for you while you play. Or let the Map Bot do it all: run maps, sell, stash and open the next one."
 icon = "crosshair"
