@@ -1,0 +1,10 @@
+id = "mappi"
+name = "Mappi"
+version = "1.0.0"
+author = "Pinguu"
+description = "Travels to market sellers, checks that it is exactly the item you picked, and buys it."
+icon = "shopping-cart"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 100
