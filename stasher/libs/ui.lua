@@ -7,6 +7,7 @@ local Ui = {}
 local BAG_W, BAG_H = 12, 5
 local BAG_CELL_MAX = 52
 local GRID_MAX = 520
+local MISSING_ROWS = 5
 local NOTE_MS = 12000
 local ART_PER_FRAME = 8
 local RARITY = {
@@ -142,10 +143,10 @@ local function draw_bag()
             local over, clicked = p:hit(x, y, w, h)
             local color = plan.stay and th.muted or group_color(plan.label)
             draw_item(p, row, x, y, w, h, color, over, plan.stay)
-            if plan.stay and plan.label == "Locked" then p:icon(x + w - 17, y + h - 17, "key-round", { size = 13, color = th.warning }) end
+            if plan.stay and plan.label == "Locked" then p:icon(x + w - 17, y + h - 17, "lock", { size = 13, color = th.warning }) end
             if over then
                 tip = item_lines(row, th)
-                tip[#tip + 1] = { plan.stay and "Stays here: " .. plan.label or "Goes to " .. plan.label, color, 12, "semibold" }
+                tip[#tip + 1] = { plan.unset and "Stays here: pick a tab below" or plan.stay and "Stays here: " .. plan.label or "Goes to " .. plan.label, color, 12, "semibold" }
                 if plan.by then tip[#tip + 1] = { "Because of: " .. plan.by, th.muted, 12, "regular" } end
                 tip[#tip + 1] = { plan.label == "Locked" and "Click to unlock" or "Click to lock", th.muted, 12, "regular" }
             end
@@ -160,7 +161,7 @@ local function draw_bag()
                 if not taken[key] then
                     local over, clicked = p:hit(cx * cell, cy * cell, cell, cell)
                     if over then p:rect(cx * cell + 1, cy * cell + 1, cell - 2, cell - 2, { color = alpha(th.text, 16), rounding = 4 }) end
-                    if cfg.locked[key] then p:icon((cx + 0.5) * cell - 7, (cy + 0.5) * cell - 7, "key-round", { size = 14, color = alpha(th.warning, 170) }) end
+                    if cfg.locked[key] then p:icon((cx + 0.5) * cell - 7, (cy + 0.5) * cell - 7, "lock", { size = 14, color = alpha(th.warning, 170) }) end
                     if clicked and not Engine.job then
                         Engine.toggle_lock({ x = cx, y = cy })
                         save()
@@ -198,6 +199,29 @@ local function bag_card()
     end)
 end
 
+local function new_uid()
+    cfg.next_uid += 1
+    return cfg.next_uid - 1
+end
+
+local function missing_card()
+    if #Engine.missing == 0 then return end
+    kit.card("Needs a tab", function()
+        local names = tab_names()
+        for i = 1, math.min(#Engine.missing, MISSING_ROWS) do
+            local need = Engine.missing[i]
+            kit.field(need.label .. "  " .. need.count, function()
+                local ch, pick = kit.dropdown("need_" .. need.label, names, 0, { placeholder = #names > 0 and "Pick a tab" or "Open your stash once" })
+                if ch and names[pick] then
+                    Rules.assign(cfg.rules, need, names[pick], new_uid)
+                    save()
+                end
+            end)
+        end
+        if #Engine.missing > MISSING_ROWS then kit.text("And " .. #Engine.missing - MISSING_ROWS .. " more item types.", { muted = true }) end
+    end)
+end
+
 local function targets_card()
     kit.card("Where it goes", function()
         if #Engine.groups == 0 then
@@ -208,15 +232,14 @@ local function targets_card()
             local g = Engine.groups[i]
             return {
                 title = g.label, detail = g.count .. (g.count == 1 and " item" or " items"),
-                icon = g.stay and "minus" or "archive", icon_color = g.stay and core.ui.theme().muted or group_color(g.label),
+                icon = g.stay and "minus" or "package", icon_color = g.stay and core.ui.theme().muted or group_color(g.label),
             }
         end, { fill = true })
     end)
 end
 
 local function add_rule(cat)
-    local rule = { uid = cfg.next_uid, cat = cat, text = "", tabs = {}, enabled = true }
-    cfg.next_uid += 1
+    local rule = { uid = new_uid(), cat = cat, text = "", tabs = {}, enabled = true }
     Rules.insert(cfg.rules, rule)
     open_rule = tostring(rule.uid)
     save()
@@ -285,13 +308,10 @@ local function rules_card()
         if #Engine.tabs > 0 then
             kit.same_line()
             if kit.button("Suggest rules", { kind = "secondary", icon = "sparkles" }) then
-                local n = Rules.suggest(cfg.rules, Engine.tabs, function()
-                    cfg.next_uid += 1
-                    return cfg.next_uid - 1
-                end)
+                local n = Rules.suggest(cfg.rules, Engine.tabs, new_uid)
                 Engine.note = {
                     kind = n > 0 and "success" or "info", at = core.get_update_time(),
-                    text = n > 0 and n .. (n == 1 and " rule" or " rules") .. " added from your tab names." or "No further tab name matches an item type.",
+                    text = n > 0 and n .. (n == 1 and " rule" or " rules") .. " added from your tab names." or #Engine.missing > 0 and "Your tab names match nothing else. Pick the tab under Needs a tab." or "Your tab names match nothing else.",
                 }
                 save()
             end
@@ -336,6 +356,7 @@ local function stash_page()
     kit.columns({ 1, 1 }, function(i)
         if i == 1 then
             bag_card()
+            missing_card()
             targets_card()
         else
             rules_card()
@@ -368,7 +389,7 @@ local function tidy_page()
     local tab, preview = Engine.shown, Engine.preview
     local job = Engine.job
     if not Engine.open and not job then
-        kit.empty("archive", "Your stash is closed", "Open it in game to see the tab here, or let Stasher walk there.")
+        kit.empty("package", "Your stash is closed", "Open it in game to see the tab here, or let Stasher walk there.")
         action("Open and tidy", "layers", Engine.start_sort)
         return
     end
@@ -382,7 +403,7 @@ local function tidy_page()
                     kit.space(6)
                     draw_tab(preview)
                 elseif tab and tab.layout ~= "grid" then
-                    kit.empty("archive", "This tab keeps its own order", "Pick a normal, premium or quad tab.")
+                    kit.empty("package", "This tab keeps its own order", "Pick a normal, premium or quad tab.")
                 else
                     kit.empty("refresh-cw", "Reading the tab")
                 end
@@ -435,7 +456,7 @@ end
 
 function Ui.draw()
     art_left = ART_PER_FRAME
-    kit.heading("Stasher", { icon = "archive" })
+    kit.heading("Stasher", { icon = "package" })
     local ch, i = kit.tabs("pages", { "Stash", "Tidy" }, page)
     if ch then page = i end
     kit.space(6)

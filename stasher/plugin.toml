@@ -1,9 +1,9 @@
 id = "stasher"
 name = "Stasher"
-version = "1.0.0"
+version = "1.2.0"
 author = "Pinguu"
 description = "Puts your inventory into the right stash tabs with one key and tidies up messy tabs."
-icon = "archive"
+icon = "package"
 entry = "main.lua"
 sdk = "25"
 default_enabled = true

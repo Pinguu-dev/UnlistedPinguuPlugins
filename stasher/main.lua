@@ -1,5 +1,6 @@
 local Engine = require("engine")
 local Ui = require("ui")
+local Button = require("button")
 
 local DEFAULTS = { affinity = true, rest = "", tidy = false, close = false, delay = 60, sort_mode = "smart", sort_fill = "col_major", next_uid = 1 }
 
@@ -29,6 +30,11 @@ local keys = {
     },
 }
 
+local show_button = core.ui.checkbox({
+    id = "bag_button", label = "Button in the inventory", panel = "In game", default = true,
+    tooltip = "Shows a Stash inventory button under your bag in towns and hideouts",
+})
+
 local in_game = false
 
 local function bind_keys()
@@ -49,7 +55,12 @@ end
 function on_tick(stage)
     in_game = stage == core.stage.IN_GAME
     bind_keys()
-    if in_game then Engine.tick(core.get_update_time()) end
+    if in_game then
+        Engine.tick(core.get_update_time())
+        Button.update(show_button:get())
+    else
+        Button.hide()
+    end
 end
 
 function on_inventory_changed(inventory)
@@ -67,8 +78,9 @@ end
 local hud = core.hud.panel({ id = "progress", title = "Stasher", x = 24, y = 160, width = 240 })
 
 function on_render()
+    local shown = Button.render()
     local job = Engine.job
-    if not job then return end
+    if not job or shown then return end
     hud:meter(job.text, job.total > 0 and job.done / job.total or 0, { text = job.total > 0 and (job.done .. " / " .. job.total) or "" })
 end
 

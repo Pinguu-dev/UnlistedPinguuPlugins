@@ -4,7 +4,7 @@ local Packer = require("sort.packer")
 local Planner = require("sort.planner")
 local Slice = require("sort.slice")
 
-local E = { open = false, tabs = {}, items = {}, plan = {}, groups = {}, job = nil, note = nil, preview = nil }
+local E = { open = false, tabs = {}, items = {}, plan = {}, groups = {}, missing = {}, job = nil, note = nil, preview = nil }
 
 local BAG_W, BAG_H = 12, 5
 local OPEN_MS = 15000
@@ -186,13 +186,14 @@ local function decide(row)
         end
     end
     if not out.label and out.ask then out.label = "Affinity tab" end
-    if not out.label then return { row = row, stay = true, label = rule and "Tab not found" or "No rule" } end
+    if not out.label then return { row = row, stay = true, label = rule and "Tab not found" or "No tab set", unset = not rule } end
     return out
 end
 
 local function make_plan()
     dirty.plan = false
     local plan, groups, by_label = {}, {}, {}
+    local missing, by_need = {}, {}
     for _, row in ipairs(E.items) do
         local p = decide(row)
         plan[#plan + 1] = p
@@ -204,13 +205,24 @@ local function make_plan()
             groups[#groups + 1] = g
         end
         g.count += 1
+        if p.unset then
+            local cat, text, label = Rules.category_of(row)
+            local need = by_need[label]
+            if not need then
+                need = { cat = cat, text = text, label = label, count = 0 }
+                by_need[label] = need
+                missing[#missing + 1] = need
+            end
+            need.count += 1
+        end
     end
+    table.sort(missing, function(a, b) return a.label < b.label end)
     table.sort(groups, function(a, b)
         if (a.stay or false) ~= (b.stay or false) then return not a.stay end
         if a.count ~= b.count then return a.count > b.count end
         return a.label < b.label
     end)
-    E.plan, E.groups = plan, groups
+    E.plan, E.groups, E.missing = plan, groups, missing
 end
 
 function E.to_stash()
