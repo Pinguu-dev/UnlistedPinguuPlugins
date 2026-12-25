@@ -1,0 +1,10 @@
+id = "wealthvault"
+name = "Wealth Vault"
+version = "1.0.1"
+author = "Pinguu"
+description = "Shows what your stash is worth, what moved this week and what is worth selling now."
+icon = "coins"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 50
