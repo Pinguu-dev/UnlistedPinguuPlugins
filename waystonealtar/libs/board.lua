@@ -1,19 +1,10 @@
+local fit = require("fit")
+
 local kit = core.ui.kit
-local GAP, ROW, HEAD, TILE_MIN = 6, 36, 26, 205
+local GAP, ROW, HEAD, TILE_MIN = 6, 36, 26, 225
 
 local function alpha(c, a)
     return { c[1], c[2], c[3], a }
-end
-
-local function fit(p, text, width, opts)
-    if p:measure(text, opts) <= width then return text end
-    local n = #text
-    while n > 1 do
-        n -= 1
-        local cut = text:sub(1, n) .. "…"
-        if p:measure(cut, opts) <= width then return cut end
-    end
-    return ""
 end
 
 local function mark(p, x, y, size, icon, color, on, th)

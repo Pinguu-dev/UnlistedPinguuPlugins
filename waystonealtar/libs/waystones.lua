@@ -1,7 +1,7 @@
 local checker = require("regex").checker()
 
 local Recipe = {
-    class = "Map", one = "waystone", many = "waystones", group_key = "tiers", group_title = "Tiers", group_columns = 8, side = 3,
+    class = "Map", one = "waystone", many = "waystones", group_key = "tiers", group_title = "Tiers", group_columns = 8, group_ranges = true, side = 3, sorts = true,
     limits = { "exalt", "chaos", "vaal" }, banned_title = "Never these mods", regex_hint = '"effectiveness" "!burning"', closed_text = "Your waystones stay in the stash. The orbs come to them.",
 }
 
@@ -75,10 +75,11 @@ function Recipe.goal(key)
     return Recipe.GOALS[2]
 end
 
+local TIERS = {}
+for tier = 1, 16 do TIERS[tier] = { key = tier, label = tostring(tier), base = "Metadata/Items/Maps/MapKeyTier" .. tier } end
+
 function Recipe.groups()
-    local out = {}
-    for tier = 1, 16 do out[tier] = { key = tier, label = tostring(tier) } end
-    return out
+    return TIERS
 end
 
 function Recipe.sections()
@@ -277,18 +278,29 @@ function Recipe.matches(w, cfg)
     return not rx.error and not excluded and hits >= rx.wanted
 end
 
+local function miss(why)
+    return "aside", nil, why, true
+end
+
 function Recipe.judge(w, cfg, stock, chaos_used)
     local goal = Recipe.goal(cfg.goal)
     local rank = RANK[w.rarity]
     if not w.readable then return "wait", nil, "Not readable yet" end
-    if w.corrupted then return "done", nil, "Corrupted" end
     if not rank then return "aside", nil, "Unique" end
-    if not w.identified then return "roll", "wisdom" end
+    if not w.identified then
+        if w.corrupted then return "aside", nil, "Corrupted, unidentified" end
+        return "roll", "wisdom"
+    end
     local rx, check = checker(cfg.regex)
     if rx.error then return "aside", nil, "The regex has an error" end
     local hits, excluded = check(w)
-    if rank == 1 then return "roll", "alch" end
     local bad = Recipe.banned(w, cfg) or excluded and { label = "Excluded by the regex" }
+    if w.corrupted then
+        local gap = bad and bad.label or missing(w, cfg) or regex_gap(hits, rx) or #w.mods < goal.mods and "only " .. mods_text(w)
+        if gap then return miss("Corrupted, " .. gap) end
+        return "done", nil, "Corrupted"
+    end
+    if rank == 1 then return "roll", "alch" end
     if rank == 2 then
         if not bad and (stock.alch or 0) == 0 and (stock.regal or 0) > 0 then return "roll", "regal" end
         return "roll", "alch"
@@ -296,15 +308,15 @@ function Recipe.judge(w, cfg, stock, chaos_used)
     local can_chaos = cfg.chaos and (chaos_used or 0) < cfg.chaos_max
     if bad then
         if can_chaos then return "roll", "chaos" end
-        return "aside", nil, bad.label
+        return miss(bad.label)
     end
     if #w.mods < goal.mods and #w.mods < MAX_MODS then
         local lost = goal.mods == MAX_MODS and out_of_reach(w, cfg)
         if lost and can_chaos then return "roll", "chaos" end
-        if lost then return "aside", nil, lost end
+        if lost then return miss(lost) end
         if goal.mods < MAX_MODS then
             local gap = missing(w, cfg) or regex_gap(hits, rx)
-            if gap then return "aside", nil, gap end
+            if gap then return miss(gap) end
             return "done", nil, mods_text(w)
         end
         return "roll", "exalt"
@@ -312,7 +324,7 @@ function Recipe.judge(w, cfg, stock, chaos_used)
     local low = missing(w, cfg) or regex_gap(hits, rx)
     if low then
         if can_chaos then return "roll", "chaos" end
-        return "aside", nil, low
+        return miss(low)
     end
     if goal.key == "corrupt" then return "roll", "vaal" end
     return "done", nil, mods_text(w)

@@ -6,8 +6,8 @@ local RANK = { normal = 1, magic = 2, rare = 3 }
 local FOLDER = "Metadata/Items/TowerAugment/"
 
 local Recipe = {
-    class = "TowerAugmentation", one = "tablet", many = "tablets", group_key = "types", group_title = "Types", group_columns = 2, side = SIDE,
-    limits = { "exalt", "chaos" }, regex_hint = '"rity$" "^monsters h"', banned_title = "Never these mods", counts_wishes = true, careful = true,
+    class = "TowerAugmentation", one = "tablet", many = "tablets", group_key = "types", group_title = "Types", group_columns = 4, side = SIDE,
+    limits = { "exalt", "chaos" }, regex_hint = '"rity$" "^monsters h"', banned_title = "Never these mods", counts_wishes = true, careful = true, sorts = true,
     closed_text = "Your tablets stay in the stash. The orbs come to them.",
 }
 
@@ -284,6 +284,10 @@ local function unlocked(orb)
     return "roll", orb
 end
 
+local function miss(why)
+    return "aside", nil, why, true
+end
+
 local function regex_text(hits, rx)
     return "Regex " .. hits .. " of " .. rx.wanted
 end
@@ -319,10 +323,10 @@ function Recipe.judge(w, cfg, stock, chaos_used)
     local bad = Recipe.banned(w, cfg) or excluded and { label = "Excluded by the regex" }
     if rank == 2 then
         if not juice then
-            if bad then return "aside", nil, bad.label end
+            if bad then return miss(bad.label) end
             if #w.mods < goal.mods then return "roll", "aug" end
-            if got < need then return "aside", nil, wish_text(got, need) end
-            if hits < rx.wanted then return "aside", nil, regex_text(hits, rx) end
+            if got < need then return miss(wish_text(got, need)) end
+            if hits < rx.wanted then return miss(regex_text(hits, rx)) end
             return "done", nil, mods_text(w)
         end
         if careful and not bad then
@@ -338,7 +342,7 @@ function Recipe.judge(w, cfg, stock, chaos_used)
     if not why and hits < rx.wanted and (not juice or #w.mods >= MAX_MODS) then why = regex_text(hits, rx) end
     if why then
         if juice and can_chaos then return "roll", "chaos" end
-        return "aside", nil, why
+        return miss(why)
     end
     if juice and #w.mods < MAX_MODS then return unlocked("exalt") end
     return "done", nil, mods_text(w)

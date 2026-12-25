@@ -15,11 +15,15 @@ local function config(key, defaults, tables)
     return cfg
 end
 
-local waystone_cfg = config("config", { goal = "juice", chaos = false, chaos_max = 3, fine = false, regex = "", tiers = { [13] = true, [14] = true, [15] = true } }, { "banned", "caps", "want_mods", "want_bonus" })
-local tablet_cfg = config("tablets", { goal = "juice", chaos = false, chaos_max = 3, fine = false, regex = "", careful = false, want_count = 1 }, { "banned", "caps", "want_mods", "want_bonus" })
+local waystone_cfg = config("config", { goal = "juice", chaos = false, chaos_max = 3, regex = "", tiers = { [13] = true, [14] = true, [15] = true } }, { "banned", "caps", "want_mods", "want_bonus" })
+local tablet_cfg = config("tablets", { goal = "juice", chaos = false, chaos_max = 3, regex = "", careful = false, want_count = 1 }, { "banned", "caps", "want_mods", "want_bonus" })
 if not tablet_cfg.types then
     tablet_cfg.types = {}
     for _, t in ipairs(Tablets.TYPES) do tablet_cfg.types[t.key] = true end
+end
+
+for _, cfg in ipairs({ waystone_cfg, tablet_cfg }) do
+    cfg.sort = cfg.sort or { on = false, good = false, bad = false }
 end
 
 local engines = { new_engine(Waystones, waystone_cfg), new_engine(Tablets, tablet_cfg) }
