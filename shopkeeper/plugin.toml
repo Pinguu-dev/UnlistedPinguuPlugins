@@ -1,0 +1,10 @@
+id = "shopkeeper"
+name = "Shopkeeper"
+version = "1.1.1"
+author = "Pinguu"
+description = "Finds market prices for your items, puts them up for sale and lowers what does not sell."
+icon = "store"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 50
