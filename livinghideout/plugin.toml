@@ -1,0 +1,10 @@
+id = "livinghideout"
+name = "Living Hideout"
+version = "1.0.0"
+author = "Pinguu"
+description = "Turns your hideout into a command center: holograms over your stash, Ange and the Map Device show what is waiting. Click one to walk there."
+icon = "sparkles"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 50
