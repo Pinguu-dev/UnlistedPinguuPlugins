@@ -1,0 +1,10 @@
+id = "coinflow"
+name = "Coinflow"
+version = "1.0.7"
+author = "Pinguu"
+description = "Replaces the Currency Exchange window: pick an item, see the best price, trade with one click."
+icon = "coins"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 50
