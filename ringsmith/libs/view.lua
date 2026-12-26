@@ -244,6 +244,7 @@ local function step_card(pen, plan, cfg, th, set)
     pen:text(38, 370, plan.title, 17, th.text, nil, "bold")
     local n = paragraph(pen, 38, 396, plan.text, 520, 13, th.text2, 3)
     local y = 400 + n * 18
+    if plan.id == "nocost" and pen:chip(38, 440, 258, 30, "Go on without spell cost", { size = 12 }) then Smith.accept() end
     if plan.removes and #plan.removes > 0 then
         local names = {}
         for i, m in ipairs(plan.removes) do names[i] = m.text end
@@ -253,7 +254,7 @@ local function step_card(pen, plan, cfg, th, set)
     for i, m in ipairs(need) do
         if i <= 3 then material(pen, 34 + (i - 1) * 179, 464, 174, m.id, m.n, th) end
     end
-    if plan.step == 4 then
+    if plan.step == 4 and not hunting then
         if pen:chip(34, 525, 78, 30, "T1 only", { on = cfg.regen == 6, size = 12 }) then set("regen", 6) end
         if pen:chip(118, 525, 88, 30, "50% is ok", { on = cfg.regen == 5, size = 12 }) then set("regen", 5) end
         if pen:chip(222, 525, 160, 30, "Annul, then exalt", { on = cfg.method == "annul", size = 12 }) then set("method", cfg.method == "annul" and "chaos" or "annul") end
@@ -406,7 +407,7 @@ function View.draw(pen, plan, cfg, th, now, set, close)
         choices(pen, mods, th, now)
     elseif View.offer and not Trader.run then
         offer_ask(pen, cfg, th)
-    elseif not Shop.run and (Base.search or Base.searched and (not ring or plan and plan.base)) then
+    elseif not Shop.run and (Base.search or plan and plan.id == "nocost" or Base.searched and (not ring or plan and plan.base)) then
         offers(pen, cfg, th)
     else
         shopping(pen, ring, cfg, th)

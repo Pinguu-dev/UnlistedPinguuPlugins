@@ -119,6 +119,7 @@ function Recipe.read(row, stats)
             local role, tier = role_of(m.id)
             local mod = { id = m.id, role = role, tier = tier, text = text_of(m, role), value = m.values and m.values[1], fractured = m.fractured == true or row.fractured == true and (role == "wind" or role == "blood"), crafted = m.crafted == true or role == "pct" and m.id:find("^Essence") ~= nil }
             local list = m.kind == "prefix" and ring.prefixes or ring.suffixes
+            if m.id:find("^SpellCostEfficiency") then ring.saves = true end
             list[#list + 1] = mod
             if role ~= "other" and role ~= "mark" and role ~= "veiled" and not ring[role] then ring[role] = mod end
             if role == "mark" or role == "veiled" then ring[role] = mod end
@@ -149,6 +150,7 @@ function Recipe.base_faults(ring, kind)
     if not ring.mana and not (kind == "cheap" and #ring.prefixes == 1) and kind ~= "own" then add("no +165 mana or more") end
     if #ring.prefixes > 2 and kind ~= "own" and not ring.pct then add("the third prefix is taken") end
     if #ring.suffixes ~= 2 and not ring.fractured and kind ~= "own" then add(#ring.suffixes .. (#ring.suffixes == 1 and " suffix" or " suffixes") .. " instead of 2") end
+    if kind == "own" and not ring.saves then add("no spell cost efficiency, and it can never be added") end
     if kind == "own" and #ring.prefixes > 2 then add("all three prefixes are taken, freeing one costs extra") end
     if kind == "own" and #ring.suffixes == 1 then add("only one suffix, a second one has to be added later") end
     if ring.crafted and not ring.pct then add("already has a crafted modifier") end
@@ -215,6 +217,10 @@ function Recipe.plan(ring, cfg, flags)
             step = 2, id = "vial", manual = "vial", orb = ID.vial, count = 1, omens = {}, mark = worst, title = "Put the Bloodvial on a suffix",
             text = "Right click the vial, click the ring, then pick: " .. worst.text, button = "Get the vial ready", warn = #faults > 0 and "Careful: " .. table.concat(faults, ", ") or nil,
         }
+    end
+    local complete = ring.pct and ring.cooldown and ring.regen and ring.regen.tier >= cfg.regen
+    if not ring.saves and not flags.nocost and not complete then
+        return { step = ring.pct and 4 or 3, id = "nocost", title = "Spell cost efficiency is missing", text = "No orb, essence or bone can add it to a ring. Only rings from the Genesis Tree can have it, so I stop here.", block = true, base = true }
     end
     if not ring.pct then
         if not ring.wind.fractured then return { step = 3, id = "loose", title = "+1 Wind is not locked", text = "The game does not show it as fractured, so the essence could remove it. I will not touch this ring.", block = true } end

@@ -162,6 +162,14 @@ local function refresh(now)
     Smith.ring, Smith.index, Smith.flags = new, pick, flags_of(new)
 end
 
+function Smith.accept()
+    local ring = Smith.ring
+    if not ring or Smith.run then return end
+    Smith.flags.nocost = true
+    known[ring.key] = Smith.flags
+    on_save()
+end
+
 function Smith.cycle(by)
     if Smith.run or #Smith.rings < 2 then return end
     local i = ((Smith.index or 1) - 1 + by) % #Smith.rings + 1
