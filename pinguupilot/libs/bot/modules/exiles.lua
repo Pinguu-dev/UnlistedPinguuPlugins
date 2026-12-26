@@ -222,6 +222,7 @@ local function run_exile(task, ctx)
         if res == "fail" then return "fail", why end
         return "running", "closing in"
     end
+    Move.circle(ctx, p, reach)
     return "running", "fighting"
 end
 

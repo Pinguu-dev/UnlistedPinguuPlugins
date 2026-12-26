@@ -257,7 +257,7 @@ function M.run(task, ctx)
         if not alive(e) then return "done", "killed" end
         local p = pos_of(e)
         if not p then return "done", "gone" end
-        local res, why = Move.to(ctx, p, task.key, { near = math.max(4, ctx.pilot.reach() * 0.6) })
+        local res, why = Move.to(ctx, p, task.key, { near = math.max(4, ctx.pilot.reach() * 0.6), circle = true })
         if res == "fail" then
             ctx.bot.ignore(task.entity_id)
             return "fail", why

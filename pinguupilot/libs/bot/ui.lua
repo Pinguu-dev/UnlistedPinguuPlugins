@@ -4,6 +4,7 @@ local Tasks = require("bot.tasks")
 local Move = require("bot.move")
 local W = require("bot.widgets")
 local Overlay = require("bot.overlay")
+local Lock = require("bot.baglock")
 local D = require("draw")
 
 local UI = {}
@@ -91,6 +92,7 @@ function UI.render(theme)
         overlay_error = tostring(err)
         core.log_warning("Bot: overlay: " .. overlay_error)
     end
+    Lock.render(theme)
     if not Bot.running then return end
     local cur = Tasks.current
     local way = Store.cfg().overlay.way

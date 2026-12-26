@@ -346,6 +346,13 @@ local function add_wall(pos)
     return false
 end
 
+local Stairs = require("bot.stairs")
+local HOP_REACHED = 8
+
+local function hop_cell(hop)
+    return { x = hop.x, y = hop.y, via = true, via_kind = "telepad", lands = hop.lands }
+end
+
 local function request_path(from, to, key, plain)
     from = core.nav.find_walkable_cell(from.x, from.y, 10) or from
     local dest = Move.spot(to.x, to.y, 20, true)
@@ -355,6 +362,32 @@ local function request_path(from, to, key, plain)
         or Move.spot(to.x, to.y, 250, true)
         or core.nav.find_walkable_cell(to.x, to.y, 30)
         or to
+    local okH, hop = pcall(Stairs.next, from, dest, dead_links())
+    if not okH then
+        core.log("Bot: stairs not readable: " .. tostring(hop))
+        hop = nil
+    end
+    if hop then
+        local hj = nil
+        if dist(from, hop) >= HOP_REACHED then
+            hj = core.nav.find_path_job({ x = from.x, y = from.y }, { x = hop.x, y = hop.y }, { replaces = job, soft_margin = WALL_MARGIN, avoid_danger = Move.avoid_danger and { cost = 3000 } or nil })
+            hop = hj and hop
+        elseif job then
+            pcall(job.cancel, job)
+        end
+        if hop then
+            job = hj
+            if not goal or goal.key ~= key then Move.wait_since = nil end
+            goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, hop = hop, sync_tried = true }
+            waypoint = nil
+            path = not hj and { hop_cell(hop) } or nil
+            if path then
+                Move.path = path
+                Move.progress = 1
+            end
+            return true
+        end
+    end
     local opts = { replaces = job, soft_margin = WALL_MARGIN, blocked = dead_links() }
     if stuck_level > 0 and not plain then opts.live_blockers = true end
     if Move.avoid_danger then opts.avoid_danger = { cost = 3000 } end
@@ -496,6 +529,7 @@ local function poll_path()
             goal.failed = "empty_path"
             return
         end
+        if goal and goal.hop then cells[#cells + 1] = hop_cell(goal.hop) end
         path = cells
         Move.path = cells
         Move.progress = 1
@@ -889,6 +923,10 @@ local function sprint_step(ctx, pos, target, cell, ev)
     return true
 end
 
+function Move.circle()
+    return false
+end
+
 function Move.to(ctx, cell, key, opts)
     opts = opts or {}
     if not cell or not cell.x or not cell.y or math.abs(cell.x) > 100000 or math.abs(cell.y) > 100000 then
@@ -904,6 +942,7 @@ function Move.to(ctx, cell, key, opts)
     last_call = now
     if dist(pos, cell) <= near then
         Move.status = "arrived"
+        if opts.circle then Move.circle(ctx, cell, near) end
         return "arrived"
     end
     if goal and goal.key == key and goal.dest and dist(goal, cell) <= REPATH_GOAL_SHIFT and dist(goal.dest, cell) > near and dist(pos, goal.dest) <= math.max(near, 6) then
@@ -1052,7 +1091,7 @@ function Move.to(ctx, cell, key, opts)
                 local r = core.combat.interact(e, c, { queued = true })
                 if r and r.instance_id then core.combat.release_skill(r.instance_id, { queued = true }) end
             end
-            core.log("Bot: using " .. tostring(target.via_kind or "link") .. " " .. tostring(e:get_path()))
+            core.log(string.format("Bot: using %s %s at %.0f,%.0f towards %.0f,%.0f (%s)", tostring(target.via_kind or "link"), tostring(e:get_path()), pos.x, pos.y, cell.x, cell.y, tostring(key)))
         end
         Move.status = e and "taking the stairs" or "walking onto the link"
         if not e then Move.issue(target) end

@@ -93,7 +93,7 @@ Store.register("", {
     clearing = {
         time_limit = 10, require_completed = true, explore_pct = 0, kill_bosses = true, kill_rares = true,
         kill_nearby = true, nearby_distance = 35, mob_limit = 0, max_deaths = 3, leave_when_full = true, town_when_full = true, wake_radius = 30,
-        fight_distance = 10, objectives_only = false,
+        fight_distance = 10, circle = true, objectives_only = false,
     },
     overlay = { enabled = true, style = "full", way = true },
     evade = {
@@ -103,7 +103,7 @@ Store.register("", {
         attacks = true, delayed = true, react = 1, attack_white = false, attack_magic = false, attack_rare = true, attack_unique = true,
         boss_patterns = true, effect_patterns = true, sanctum_patterns = true, ultimatum_patterns = true,
         void_fog = true, void_fog_high = false, void_fog_radius = 50,
-        dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, roll_travel = false,
+        strike = true, strike_every = 2, dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, roll_travel = false,
         sprint_travel = false, sprint_range = 80,
     },
     ignore = { timer = 10, threshold = 0, white = true, magic = true, rare = false, unique = false },
@@ -380,23 +380,28 @@ function Bot.engage_watch(ctx)
     return false
 end
 
-local survive = { cornered = -math.huge, hp = nil, hit_at = -math.huge, pos = nil, still_at = 0, tid = nil, thp = nil, dealt_at = 0, dest = nil, dest_at = -math.huge, issued_at = -math.huge }
+local Circle = require("bot.circle")
+local NO_DAMAGE_MS = 3000
 
-local function pool(me)
-    local okV, v = pcall(me.get_vitals, me)
-    if not okV or type(v) ~= "table" then return nil end
-    local life = v.life and tonumber(v.life.current) or 0
-    local es = v.energy_shield and tonumber(v.energy_shield.current) or 0
-    return life + es, life, es
+function Move.circle(ctx, target, near)
+    if Store.cfg().clearing.circle == false then return false end
+    if engage.tid ~= nil and engage.tid == Bot.pilot.target_id() and engage.hp_at and ctx.now - engage.hp_at > NO_DAMAGE_MS then return false end
+    return Circle.step(ctx, target, near)
 end
 
-function survive.record(ctx, life, es)
+local survive = { cornered = -math.huge, hp = nil, hit_at = -math.huge, pos = nil, still_at = 0, tid = nil, thp = nil, dealt_at = 0, dest = nil, dest_at = -math.huge, issued_at = -math.huge }
+
+survive.vitals = require("bot.vitals")
+survive.MANA_HIT = 0.12
+
+function survive.record(ctx, v)
     local h = survive.hist or {}
     survive.hist = h
     local last = h[#h]
-    if last and ((last.life == life and last.es == es) or ctx.now - last.at < 200) then return end
-    local row = { at = ctx.now, life = life, es = es, x = ctx.pos.x, y = ctx.pos.y, status = tostring(Bot.status) }
-    if last and life + es < last.life + last.es - 80 then
+    local mana = v.part > 0 and v.mana or nil
+    if last and ((last.life == v.life and last.es == v.es and last.mana == mana) or ctx.now - last.at < 200) then return end
+    local row = { at = ctx.now, life = v.life, es = v.es, mana = mana, left = v.left, x = ctx.pos.x, y = ctx.pos.y, status = tostring(Bot.status) }
+    if last and v.left < last.left - math.min(80, v.full * 0.08) then
         local near = {}
         for _, e in ipairs(core.object_manager.get_entities({ max_distance = 35 }) or {}) do
             local okK, kind = pcall(e.get_kind, e)
@@ -429,7 +434,8 @@ function survive.report()
     local now = core.get_update_time()
     for _, row in ipairs(h) do
         if now - row.at <= 6000 then
-            core.log(string.format("Bot: death log -%.2f s life %d shield %d at %d,%d %s%s", (now - row.at) / 1000, row.life, row.es, row.x, row.y, row.status, row.info and " | " .. row.info or ""))
+            core.log(string.format("Bot: death log -%.2f s life %d shield %d%s at %d,%d %s%s", (now - row.at) / 1000, row.life, row.es, row.mana and " mana " .. math.floor(row.mana) or "",
+                row.x, row.y, row.status, row.info and " | " .. row.info or ""))
         end
     end
     survive.hist = nil
@@ -508,18 +514,16 @@ function Bot.hit_at()
     return survive.hit_at
 end
 
-function survive.flee(ctx, life)
-    local okV, v = pcall(ctx.me.get_vitals, ctx.me)
-    local max = okV and type(v) == "table" and v.life and tonumber(v.life.max) or 0
-    if max <= 1 then return false end
+function survive.flee(ctx, v)
+    if v.life_max <= 1 then return false end
     local draining = false
     for _, name in ipairs({ "poison", "bleeding" }) do
         local ok, has = pcall(ctx.me.has_buff, ctx.me, name)
         if ok and has == true then draining = true end
     end
     local limit = survive.fleeing and 0.6 or 0.4
-    if not draining or life / max >= limit then
-        if survive.fleeing then core.log(string.format("Bot: poison or bleeding is over, going on (life %d%%)", math.floor(life / max * 100))) end
+    if not draining or v.body >= limit then
+        if survive.fleeing then core.log(string.format("Bot: poison or bleeding is over, going on (life %d%%)", math.floor(v.body * 100))) end
         survive.fleeing, survive.flee_cell, survive.flee_from = nil, nil, nil
         return false
     end
@@ -530,7 +534,7 @@ function survive.flee(ctx, life)
     if not near then return false end
     if not survive.fleeing then
         survive.fleeing = true
-        core.log(string.format("Bot: poison or bleeding at %d%% life, getting away from the enemies", math.floor(life / max * 100)))
+        core.log(string.format("Bot: poison or bleeding at %d%% life, getting away from the enemies", math.floor(v.body * 100)))
         survive.report()
     end
     if not survive.flee_cell or Move.dist(ctx.pos, survive.flee_cell) < 6 then
@@ -567,15 +571,123 @@ function survive.side_cell(ctx, target)
     return fallback
 end
 
+Bot.survive = survive
+
+survive.strike = {}
+survive.STRIKE_MS = 1200
+survive.STRIKE_GAP_S = 0.6
+survive.STRIKE_WAIT_MS = 1500
+survive.STRIKE_RETRY_MS = 500
+survive.STRIKE_RESET_MS = 1500
+survive.STRIKE_MIN_SHARE = 0.35
+
+function Bot.striking()
+    local at = survive.strike.open
+    return at ~= nil and core.get_update_time() < at + survive.STRIKE_MS
+end
+
+function survive.acting(me)
+    local ok, a = pcall(me.get_action_state, me)
+    return ok and type(a) == "table" and a.busy == true and a.moving ~= true and not tostring(a.action):lower():find("move", 1, true)
+end
+
+function survive.strike_now(ctx, near)
+    local s, now, e = survive.strike, ctx.now, ctx.cfg.evade
+    if e.strike == false then
+        s.open, s.since = nil, nil
+        return false
+    end
+    local casting = Bot.pilot.casting()
+    if Bot.dodge_until and now < Bot.dodge_until then
+        s.blocked_at, s.since = now, s.since or now
+    elseif not s.open and now - (s.blocked_at or -math.huge) > survive.STRIKE_RESET_MS then
+        s.since = nil
+    end
+    if casting and s.since then s.since = now end
+    local must = Bot.dodge_must and now < Bot.dodge_must or survive.now ~= nil and survive.now.share < survive.STRIKE_MIN_SHARE and not survive.is_cornered(now)
+    if s.open then
+        s.cast = s.cast or casting
+        local done = s.cast and not casting and not survive.acting(ctx.me)
+        if not must and not done and now - s.open < survive.STRIKE_MS then
+            Bot.status = "attacking between dodges"
+            return true
+        end
+        if not s.cast then s.retry_at = now + survive.STRIKE_RETRY_MS end
+        s.open, s.cast = nil, nil
+        return false
+    end
+    if not s.since or must or now < (s.retry_at or 0) then return false end
+    local waited = now - s.since - (tonumber(e.strike_every) or 2) * 1000
+    if waited < 0 then return false end
+    local due = Dangers.due
+    if due and due.t and due.t < survive.STRIKE_GAP_S and waited < survive.STRIKE_WAIT_MS then return false end
+    if near(Bot.pilot.reach()) == 0 then return false end
+    s.open, s.cast = now, nil
+    Move.stop_moving()
+    core.log(string.format("Bot: %.1f s without an attack, attacking between dodges", (now - s.since) / 1000))
+    Bot.status = "attacking between dodges"
+    return true
+end
+
+survive.JAM_MS = 500
+survive.JAM_ROLL_MS = 300
+survive.JAM_CELLS = 2
+survive.JAM_GAP_MS = 400
+survive.JAM_NEAR = 12
+survive.JAM_LOSS = 0.08
+
+function survive.jam(ctx, near)
+    local now, v, j = ctx.now, survive.now, survive.jammed
+    if not v then return false end
+    if not j or now - j.seen > survive.JAM_GAP_MS or Move.dist(j, ctx.pos) > survive.JAM_CELLS then
+        survive.jammed = { x = ctx.pos.x, y = ctx.pos.y, at = now, seen = now, left = v.left }
+        return false
+    end
+    j.seen = now
+    if now - j.at < survive.JAM_MS or j.left - v.left < v.full * survive.JAM_LOSS then return false end
+    if Bot.dodge_must and now < Bot.dodge_must or Bot.status == "waiting for the attack to end" or near(survive.JAM_NEAR) == 0 then return false end
+    if not j.rolled then
+        j.rolled = true
+        local dr = core.movement.get_dodge_roll()
+        local cell = dr and dr.ready and retreat_cell(ctx)
+        if cell and Move.roll(ctx, cell, survive.JAM_ROLL_MS, true) then
+            j.at = now - survive.JAM_MS + survive.JAM_ROLL_MS
+            Bot.status = "surrounded, rolling out"
+            core.log("Bot: surrounded while dodging, rolling out")
+            return true
+        end
+    end
+    if ctx.cfg.evade.strike == false then return false end
+    local s = survive.strike
+    survive.jammed = nil
+    survive.cornered = math.max(survive.cornered, now + survive.STRIKE_MS)
+    s.open, s.cast = now, nil
+    Move.stop_moving()
+    Bot.status = "attacking between dodges"
+    core.log("Bot: surrounded while dodging, attacking to get free")
+    return true
+end
+
+function survive.sense(ctx)
+    local v = survive.vitals.read(ctx.me)
+    survive.now = v
+    if not v then
+        survive.hp, survive.mana = nil, nil
+        return
+    end
+    survive.record(ctx, v)
+    local hp = v.life + v.es
+    if survive.hp and hp < survive.hp - 1 or v.part > 0 and survive.mana and v.mana < survive.mana - v.mana_max * survive.MANA_HIT then survive.hit_at = ctx.now end
+    survive.hp, survive.mana = hp, v.mana
+end
+
 function Bot.survive_watch(ctx)
     local now = ctx.now
-    local hp, life, es = pool(ctx.me)
-    if hp then survive.record(ctx, life, es) end
-    if hp and survive.hp and hp < survive.hp - 1 then survive.hit_at = now end
-    survive.hp = hp
+    local v = survive.now
+    local hp = v and v.left
     survive.corner(ctx)
     local cornered = survive.is_cornered(now)
-    if hp and not cornered and survive.flee(ctx, life) then return true end
+    if v and not cornered and survive.flee(ctx, v) then return true end
     if not survive.pos or Move.dist(survive.pos, ctx.pos) > 3 then
         survive.pos, survive.still_at, survive.still_hp = { x = ctx.pos.x, y = ctx.pos.y }, now, hp
     end
@@ -602,7 +714,7 @@ function Bot.survive_watch(ctx)
         return true
     end
     survive.dest = nil
-    if hp and tp and now - survive.hit_at < 400 and now - survive.still_at > 500 and survive.still_hp - hp > survive.still_hp * 0.12 then
+    if hp and tp and now - survive.hit_at < 400 and now - survive.still_at > 500 and survive.still_hp - hp > survive.still_hp * (v.part > 0 and 0.25 or 0.12) then
         local cell = survive.side_cell(ctx, tp)
         if cell then
             survive.dest, survive.dest_at, survive.issued_at = cell, now, now
@@ -640,6 +752,7 @@ function Bot.combat_wanted()
     if Bot.hold_combat_until and core.get_update_time() < Bot.hold_combat_until then return false end
     local now = core.get_update_time()
     if Bot.dodge_must and now < Bot.dodge_must then return false end
+    if Bot.striking() then return Bot.running and Bot.phase == "map" end
     if Bot.dodge_until and now < Bot.dodge_until and not survive.is_cornered(now) then return false end
     return Bot.running and Bot.phase == "map"
 end
@@ -825,7 +938,7 @@ local function deadly_fog(ctx)
     end
     if d <= cfg.inner - FOG_MARGIN / 2 then return false end
     if Act.every("fog_log", 1000, ctx.now) then
-        core.log(string.format("Bot: in the deadly fog, %.0f cells from the middle, life and shield %s", d, tostring(pool(ctx.me))))
+        core.log(string.format("Bot: in the deadly fog, %.0f cells from the middle, %.0f%% of life and shield left", d, survive.vitals.share(ctx.me) * 100))
     end
     Bot.status = "leaving the deadly fog"
     if not Move.roll(ctx, fog.center, 900, true) and Act.every("fog_walk", 150, ctx.now) then Move.urgent(ctx, fog.center) end
@@ -1436,6 +1549,41 @@ local function exit_map(ctx, reason)
     Bot.status = "opening a portal (" .. reason .. ")"
 end
 
+local function dodge(ctx)
+    if Patterns then
+        local okU, errU = pcall(Patterns.update, ctx, ctx.cfg.evade)
+        if not okU then log_once("patterns", "Bot: evade patterns error: " .. tostring(errU)) end
+    end
+    local okD, errD = pcall(Dangers.update, ctx, ctx.cfg.evade)
+    if not okD then log_once("dangers", "Bot: danger radar error: " .. tostring(errD)) end
+    local sp = Bot.by_id.specials
+    if sp and sp.hold_still then
+        local okH, hold = pcall(sp.hold_still, ctx)
+        if okH and hold then
+            if not Bot.holding_still then Move.stop_moving() end
+            Bot.holding_still = true
+            Bot.status = "standing still (Ritual of Meditation)"
+            return true
+        end
+        Bot.holding_still = false
+    end
+    return evade(ctx)
+end
+
+function Bot.dodge_first(ctx)
+    local m = Bot.map
+    if Bot.phase ~= "map" or not m or Bot.map_new then return false end
+    ctx.dodged = true
+    if survive.strike_now(ctx, enemies_near) then return true end
+    local away = dodge(ctx)
+    if away then
+        survive.jam(ctx, enemies_near)
+        survive.dest, survive.flee_cell = nil, nil
+        survive.pos, survive.still_at = { x = ctx.pos.x, y = ctx.pos.y }, ctx.now
+    end
+    return away
+end
+
 local function map_tick(ctx)
     if not Bot.map or Bot.map_new then
         Bot.map_new = false
@@ -1457,24 +1605,7 @@ local function map_tick(ctx)
     end
     update_ignore(ctx.now)
     pcall(Move.update_door_links, ctx)
-    if Patterns then
-        local okU, errU = pcall(Patterns.update, ctx, ctx.cfg.evade)
-        if not okU then log_once("patterns", "Bot: evade patterns error: " .. tostring(errU)) end
-    end
-    local okD, errD = pcall(Dangers.update, ctx, ctx.cfg.evade)
-    if not okD then log_once("dangers", "Bot: danger radar error: " .. tostring(errD)) end
-    local sp = Bot.by_id.specials
-    if sp and sp.hold_still then
-        local okH, hold = pcall(sp.hold_still, ctx)
-        if okH and hold then
-            if not Bot.holding_still then Move.stop_moving() end
-            Bot.holding_still = true
-            Bot.status = "standing still (Ritual of Meditation)"
-            return
-        end
-        Bot.holding_still = false
-    end
-    if evade(ctx) then return end
+    if not ctx.dodged and dodge(ctx) then return end
     if unstuck(ctx) then return end
     local reason = want_exit(ctx)
     if not Bot.running then return end
@@ -1871,6 +2002,10 @@ function Bot.tick(now)
             return
         end
     end
+    if Bot.phase == "map" then
+        survive.sense(ctx)
+        if Bot.dodge_first(ctx) then return end
+    end
     if Bot.phase == "map" and Bot.survive_watch(ctx) then return end
     if Bot.phase == "map" and Bot.engage_watch(ctx) then return end
     for _, m in ipairs(Bot.modules) do
@@ -1897,6 +2032,7 @@ function Bot.tick(now)
 end
 
 function Bot.area_change(area)
+    Circle.reset()
     local keep = Bot.map and Bot.map.resume and area and (area_kind(area) ~= "map" or area:get_id() == Bot.map.id)
     local sub_switch = Bot.map and not Bot.map.finished and area and area_kind(area) == "map" and (sub_area(area) or (Bot.map.sub and area:get_id() == Bot.map.id))
     Bot.map_new = true

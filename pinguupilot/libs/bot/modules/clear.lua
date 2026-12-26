@@ -1132,7 +1132,10 @@ local function run_fight(task, ctx)
         if res == "fail" then return "fail", why end
         return "running", "closing in"
     end
-    if fighting then return "running", "fighting" end
+    if fighting then
+        Move.circle(ctx, p, reach * 0.7)
+        return "running", "fighting"
+    end
     local idle = ctx.now - task.state.idle_since
     if not bossish and idle > IDLE_GIVE_UP_MS then
         ctx.bot.ignore(id)

@@ -398,7 +398,7 @@ local function clear_ritual(task, ctx)
     if s.mob then
         s.empty_loops = 0
         local reach = ctx.pilot.reach()
-        local res = Move.to(ctx, s.mob, task.key .. ":mob:" .. tostring(s.mob.id), { near = math.max(4, reach * 0.5) })
+        local res = Move.to(ctx, s.mob, task.key .. ":mob:" .. tostring(s.mob.id), { near = math.max(4, reach * 0.5), circle = true })
         if res == "fail" then
             ctx.bot.ignore(s.mob.id)
             s.mob = nil

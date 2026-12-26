@@ -2,6 +2,7 @@ local Items = require("bot.items")
 local Store = require("bot.store")
 local Stash = require("bot.modules.stash")
 local W = require("bot.waystones")
+local Lock = require("bot.baglock")
 
 local M = {
     id = "reforge",
@@ -133,7 +134,11 @@ local function kinds(mc)
 end
 
 local function main_rows()
-    return core.inventory.get_items("main", { details = true }) or {}
+    local rows = core.inventory.get_items("main", { details = true }) or {}
+    for i = #rows, 1, -1 do
+        if Lock.is_locked_item(rows[i]) then table.remove(rows, i) end
+    end
+    return rows
 end
 
 local function reforgable_any(list, row)

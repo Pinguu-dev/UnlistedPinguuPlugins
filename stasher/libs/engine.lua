@@ -3,11 +3,12 @@ local Grid = require("sort.grid")
 local Packer = require("sort.packer")
 local Planner = require("sort.planner")
 local Slice = require("sort.slice")
+local Walk = require("walk")
 
 local E = { open = false, tabs = {}, items = {}, plan = {}, groups = {}, missing = {}, job = nil, note = nil, preview = nil }
 
 local BAG_W, BAG_H = 12, 5
-local OPEN_MS = 15000
+local OPEN_MS = 60000
 local OPEN_RETRY_MS = 4000
 local TAB_MS = 8000
 local SHOW_RETRY_MS = 700
@@ -272,6 +273,7 @@ end
 local function finish(kind, text)
     local job = E.job
     E.job = nil
+    Walk.stop()
     if releasing then release_interact() end
     local parked = 0
     for _ in pairs(job.parked or {}) do parked += 1 end
@@ -330,6 +332,7 @@ end
 
 local function run_open(job, now)
     if E.open then
+        Walk.stop()
         if releasing then release_interact() end
         if select(2, cursor_item()) == false then return finish("error", REASONS.cursor_not_empty) end
         if read_tabs(now) and E.shown then
@@ -343,6 +346,10 @@ local function run_open(job, now)
     if now - job.at > OPEN_MS then
         return finish("error", job.refused and reason(job.refused) or "The stash did not open.")
     end
+    local way = Walk.to_stash(now)
+    if way == "blocked" then return finish("error", "I cannot reach your stash, something is in the way.") end
+    job.text = way == "walking" and "Walking to your stash" or "Opening the stash"
+    if way == "walking" then return end
     if job.asked and now - job.asked < (job.refused and 1000 or OPEN_RETRY_MS) then return end
     job.asked = now
     local ok, why = call(core.stash.open)
@@ -861,6 +868,7 @@ function E.tick(now)
 end
 
 function E.area_changed()
+    Walk.stop()
     if E.job then
         E.job.parked = nil
         E.job = nil

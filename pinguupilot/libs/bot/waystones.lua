@@ -635,19 +635,29 @@ function W.tablet_choices(slots, usable, tower_rows, main_rows, stash_list, exal
     end
     local slot_count = 0
     for i = 1, 4 do if usable[i] then slot_count += 1 end end
-    local choices, reserved, used = {}, {}, 0
+    local choices, closed, reserved, used = {}, {}, {}, 0
     for index, slot in ipairs(slots) do
         if slot.enabled == true then
-            if used >= slot_count then break end
-            used += 1
-            local choice = W.tablet_choose(slot, { tower, main, stash }, reserved, exalt_mode)
-            if choice then
-                reserved[choice.candidate] = true
-                choices[index] = choice
+            if used >= slot_count then
+                closed[index] = true
+            else
+                used += 1
+                local choice = W.tablet_choose(slot, { tower, main, stash }, reserved, exalt_mode)
+                if choice then
+                    reserved[choice.candidate] = true
+                    choices[index] = choice
+                end
             end
         end
     end
-    return choices
+    return choices, closed
+end
+
+function W.tablet_absent(slots, choices, closed)
+    for index, slot in ipairs(slots) do
+        if slot.enabled and not slot.optional and choices[index] == nil and not (closed and closed[index]) then return slot end
+    end
+    return nil
 end
 
 function W.tablet_placement(slots, choices, usable)

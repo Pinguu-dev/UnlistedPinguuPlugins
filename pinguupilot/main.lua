@@ -1760,6 +1760,12 @@ local function rotation_tick(tw)
             end
         end
     end
+    local Circle = require("bot.circle")
+    local circling = Bot.running and Circle.active()
+    if circling and Circle.walking() and not Bot.striking() then
+        state.status = "Walking around the target"
+        return
+    end
     local order = rotation_order()
     for pos, index in ipairs(order) do
         local item = SK()[index]
@@ -1771,6 +1777,16 @@ local function rotation_tick(tw)
                 local ok, why = safe(inst, "canUse", tw)
                 if ok and rejected[item.id] then ok, why = false, "ignored by the server, trying the next skill" end
                 if ok and swap.stay and item.set and item.set ~= active_set() then ok, why = false, "staying on the current weapon set" end
+                if ok and Bot.striking() then
+                    local types = safe(inst, "getSkillTypes")
+                    if type(types) == "table" and (types.AppliesCurse or types.Mark) then ok, why = false, "only damage between dodges" end
+                end
+                if ok and circling then
+                    local types = safe(inst, "getSkillTypes")
+                    if type(types) == "table" and (types.AppliesCurse or types.Mark) then
+                        if Circle.cursed(tw, item.id) then ok, why = false, "the target is already cursed" else Circle.note_curse(tw, item.id) end
+                    end
+                end
                 inst.lastReason = ok and "ready" or tostring(why)
                 if ok then
                     swap.stay = false

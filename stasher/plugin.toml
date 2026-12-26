@@ -1,6 +1,6 @@
 id = "stasher"
 name = "Stasher"
-version = "1.2.0"
+version = "1.2.1"
 author = "Pinguu"
 description = "Puts your inventory into the right stash tabs with one key and tidies up messy tabs."
 icon = "package"

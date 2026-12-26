@@ -302,7 +302,7 @@ local function clear_unstable(task, ctx, circles)
     end
     if best then
         task.state.edge = nil
-        local res, why = Move.to(ctx, best, task.key .. ":mob:" .. best.id, { near = reach })
+        local res, why = Move.to(ctx, best, task.key .. ":mob:" .. best.id, { near = reach, circle = true })
         if res == "fail" then
             ctx.bot.ignore(best.id)
             return "running", "breach mob unreachable (" .. tostring(why) .. ")"
@@ -365,7 +365,7 @@ local function run_breach(task, ctx)
         local m = last_rare(ctx)
         if m then
             task.state.idle_at = nil
-            local res, why = Move.to(ctx, m, task.key .. ":rare:" .. m.id, { near = math.max(4, ctx.pilot.reach() * 0.6) })
+            local res, why = Move.to(ctx, m, task.key .. ":rare:" .. m.id, { near = math.max(4, ctx.pilot.reach() * 0.6), circle = true })
             if res == "fail" then
                 ctx.bot.ignore(m.id)
                 return "running", "breach rare unreachable (" .. tostring(why) .. ")"
@@ -440,7 +440,7 @@ local function run_stabiliser(task, ctx)
         end
     end
     if best then
-        Move.to(ctx, { x = best.x, y = best.y }, task.key .. ":mob", { near = math.max(4, ctx.pilot.reach() * 0.6) })
+        Move.to(ctx, { x = best.x, y = best.y }, task.key .. ":mob", { near = math.max(4, ctx.pilot.reach() * 0.6), circle = true })
         return "running", "fighting mobs around the stabiliser"
     end
     Move.to(ctx, loc, task.key .. ":stay", { near = 10 })

@@ -355,6 +355,16 @@ local function load_all(nodes, count, now)
     return flood.last ~= nil and now - flood.last < FLOOD_SETTLE_MS
 end
 
+local SWEEP_KEEP_MS = 60000
+
+local function sweep(nodes, now)
+    if tiles.swept_at and now - tiles.swept_at < SWEEP_KEEP_MS then return false end
+    tiles.sweeping = tiles.sweeping or now
+    if now - tiles.sweeping < limits.load_ms and load_all(nodes, #nodes, now) then return true end
+    tiles.sweeping, tiles.swept_at = nil, now
+    return false
+end
+
 local function present_rows(nodes)
     local rows, xy = {}, {}
     for _, n in ipairs(nodes) do
@@ -732,6 +742,12 @@ function A.breach_role(n)
     return A.is_hive(n) and "hive" or A.is_breach(n) and "breach" or "tablet"
 end
 
+local WATER = { Water = true, Ocean = true }
+
+function A.is_water(n)
+    return WATER[tostring(n.biome_id or n.biome or "")] == true
+end
+
 local function breach_farmer(mc, nodes, tier, blacklist, now)
     if Store.module("breach").enabled == false then
         return nil, "Breach Farmer needs the Breach module, switch it on", "stop"
@@ -754,18 +770,18 @@ local function breach_farmer(mc, nodes, tier, blacklist, now)
         local start, why = path_to(near, dist, origin, by_id, "Breach")
         if start then return start, why, A.breach_role(start) end
     end
+    if sweep(nodes, now) then return nil, "loading the rest of the Atlas, no Breach map found yet", "wait" end
     if mc.breach_tablets ~= false then
-        local normal = expansion(nodes, mc, tier, blacklist, unwanted)
+        local normal = mc.breach_no_water ~= false and expansion(nodes, mc, tier, blacklist, function(n) return unwanted(n) or A.is_water(n) end)
+            or expansion(nodes, mc, tier, blacklist, unwanted)
         if normal then return normal, "Breach Farmer: a normal map with Breach tablets", "tablet" end
     end
-    local count = #nodes
-    if load_pending(count, now) or load_more(count, now) then return nil, "loading the Atlas for Breach maps", "wait" end
     local far = best_target(nodes, dist, dest)
     if far then
         local start, why = path_to(far, dist, origin, by_id, "Breach")
         if start then return start, why, A.breach_role(start) end
     end
-    local ex = expansion(nodes, mc, tier, blacklist)
+    local ex = mc.breach_no_water ~= false and expansion(nodes, mc, tier, blacklist, A.is_water) or expansion(nodes, mc, tier, blacklist)
     if ex then return ex, "Breach Farmer: no Breach map in reach, running a normal map", A.breach_role(ex) end
     return nil, "Breach Farmer: no node fits"
 end
@@ -919,18 +935,6 @@ function A.choose(mc, nodes, tier, blacklist)
     local limit = mc.cost_limit or 5
     local pick, why, mode = nil, nil, nil
     local looking = "loading the rest of the Atlas, no target found yet"
-    if strategy == "Atlas Points" then
-        tiles.sweeping = nil
-    elseif tiles.sweeping and now - tiles.sweeping < limits.load_ms and load_all(nodes, #nodes, now) then
-        return nil, looking, "wait"
-    end
-    local swept = tiles.sweeping ~= nil
-    tiles.sweeping = nil
-    local function sweep()
-        if swept or not load_all(nodes, #nodes, now) then return false end
-        tiles.sweeping = now
-        return true
-    end
     if strategy == "Biome Farmer" then
         local biomes = words(mc.biomes)
         pick, why = route(nodes, mc, tier, blacklist, function(n)
@@ -953,7 +957,7 @@ function A.choose(mc, nodes, tier, blacklist)
         end
         pick, why = route(nodes, mc, tier, blacklist, cleansed, limit, nil, "cleansed")
         if not pick then
-            if sweep() then return nil, looking, "wait" end
+            if sweep(nodes, now) then return nil, looking, "wait" end
             pick, why = route(nodes, mc, tier, blacklist, function(n) return n.state.nexus and not n.state.completed end, nil, nil, "nexus")
         end
         if not pick then pick, why = route(nodes, mc, tier, blacklist, cleansed, nil, nil, "cleansed") end
@@ -980,7 +984,7 @@ function A.choose(mc, nodes, tier, blacklist)
         if mode then return nil, why, mode end
     end
     if pick then return pick, why end
-    if strategy ~= "Atlas Points" and sweep() then return nil, looking, "wait" end
+    if strategy ~= "Atlas Points" and sweep(nodes, now) then return nil, looking, "wait" end
     local ex = expansion(nodes, mc, tier, blacklist)
     if ex then return ex, strategy .. ": nothing in reach, expanding the Atlas" end
     return nil, strategy .. ": no node fits"

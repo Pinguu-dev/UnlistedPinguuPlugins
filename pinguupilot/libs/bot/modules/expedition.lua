@@ -1636,7 +1636,7 @@ end
 
 local function fight(ctx, task, m, label)
     local reach = math.max(4, ctx.pilot.reach() * 0.6)
-    local res, why = Move.to(ctx, m.pos, task.key .. ":fight:" .. tostring(m.id), { near = reach })
+    local res, why = Move.to(ctx, m.pos, task.key .. ":fight:" .. tostring(m.id), { near = reach, circle = true })
     if res == "fail" then
         ctx.bot.ignore(m.id)
         return "running", label .. " (unreachable: " .. tostring(why) .. ")"
@@ -1712,11 +1712,7 @@ local function send_once(ctx, key, sig, fn)
 end
 
 function ATTACK.recover(ctx, task, r)
-    local ok, v = pcall(ctx.me.get_vitals, ctx.me)
-    if not ok or type(v) ~= "table" or not v.life or not v.energy_shield then return nil end
-    local max = v.life.max + v.energy_shield.max
-    if max <= 0 then return nil end
-    local part = (v.life.current + v.energy_shield.current) / max
+    local part = pool_share(ctx.me)
     if part < 0.55 and not st.recover then
         st.recover = {}
         core.log(string.format("Bot: Expedition leaving the rune to recover (%d%%)", math.floor(part * 100)))

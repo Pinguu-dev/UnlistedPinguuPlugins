@@ -42,7 +42,7 @@ local TOWN = {
 local LOOKS = {
     story = { picture = "book", icon = "book-open" },
     clear = { picture = "map_node", icon = "swords" }, loot = { picture = "items", icon = "gem" }, device = { picture = "waystone", icon = "map" },
-    stash = { picture = "chest", icon = "archive" }, vendor = { picture = "gold", icon = "coins" }, merchant = { picture = "divine", icon = "store" },
+    stash = { picture = "chest", icon = "box" }, vendor = { picture = "gold", icon = "coins" }, merchant = { picture = "divine", icon = "store" },
     exchange = { picture = "exalted", icon = "arrow-left-right" }, guildrestock = { picture = "wisdom", icon = "boxes" }, reforge = { picture = "waystone", icon = "hammer" },
 }
 local STATES = {

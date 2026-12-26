@@ -36,6 +36,7 @@ local M = {
         breach_tablet_count = 3,
         breach_tablet_for = "Hiveblood",
         breach_tablet_must = false,
+        breach_no_water = true,
         breach_tablet_roll = false,
         breach_tablet_hive = false,
         breach_hives = false,
@@ -1120,8 +1121,8 @@ local function tablet_choices(ctx, mc, slots, with_stash)
     local tabs = Stash.list_of(mc.tablet_tabs)
     if with_stash and #tabs > 0 then stash_list, unloaded = loaded_rows(tabs) end
     local tower = core.inventory.get_items(tower_inv(), { details = true }) or {}
-    local choices = W.tablet_choices(slots, st.usable, tower, main_rows(ctx), stash_list, mc.tablet_exalt)
-    return choices, unloaded, tabs
+    local choices, closed = W.tablet_choices(slots, st.usable, tower, main_rows(ctx), stash_list, mc.tablet_exalt)
+    return choices, unloaded, closed or {}
 end
 
 local function prepare_tablets(ctx, mc)
@@ -1130,21 +1131,26 @@ local function prepare_tablets(ctx, mc)
     st.tablets_in, st.tablets_since, st.tablets_started, st.tablet_why = nil, nil, nil, nil
     if st.node.player_hideout or not any_tablet_slot(slots) or core.endgame.is_tablet_unlocked() ~= true or st.node.simulacrum or st.node.tablet_slots == 0 then return nil end
     st.usable = st.usable or usable_slots(st.node, waystone_row(ctx))
-    local choices, unloaded, tabs = tablet_choices(ctx, mc, slots, not st.tablet_stash_done)
+    local choices, unloaded, closed = tablet_choices(ctx, mc, slots, not st.tablet_stash_done)
+    if next(closed) ~= nil then
+        local open = 0
+        for i = 1, 4 do if st.usable[i] then open += 1 end end
+        ctx.log_once("tablet slots open", "Bot: this waystone opens " .. open .. " tablet slot(s), the others stay empty (more mods on the waystone open more)")
+    end
     local need_stash = false
     for index, slot in ipairs(slots) do
         local c = choices[index]
         if slot.enabled then
-            if c == nil and #unloaded > 0 and not st.tablet_stash_done then need_stash = true end
+            if c == nil and not closed[index] and #unloaded > 0 and not st.tablet_stash_done then need_stash = true end
             if c and c.candidate.source == W.SOURCE_STASH then need_stash = true end
         end
     end
     if need_stash then return "stash" end
+    local absent = W.tablet_absent(slots, choices, closed)
+    if absent then return "fail", "no tablet matches tablet slot " .. absent.number end
     for index, slot in ipairs(slots) do
         local c = choices[index]
-        if c == nil then
-            if slot.enabled and not slot.optional then return "fail", "no tablet matches tablet slot " .. slot.number end
-        elseif c.action ~= nil then
+        if c ~= nil and c.action ~= nil then
             local res, why = apply_actions(ctx, mc, c.candidate.row, "main", { c.action }, W.facts(c.candidate.row).sig)
             if res == "wait" then return "running", "rolling a tablet: " .. tostring(why) end
             if res == "need_stash" and not st.tablet_stash_done then return "stash" end
@@ -1231,7 +1237,17 @@ function M.put_tablets(ctx, s, usable)
     if not s.tablets_started then
         for _, row in ipairs(tower) do
             if not wanted[row.item_id] then
-                if ctx.act.every("device_tablet_return", TABLET_SEND_MS, ctx.now) then core.inventory.transfer("map_device", row, "main") end
+                if ctx.act.every("device_tablet_return", TABLET_SEND_MS, ctx.now) then
+                    local r, why = core.inventory.transfer("map_device", row, "main")
+                    if r then
+                        s.tablet_why = nil
+                    elseif why == "inventory_panel_closed" then
+                        pcall(core.game_ui.open, "inventory", { direct = true })
+                    else
+                        s.tablet_why = "the old " .. tostring(row.name) .. " does not come out (" .. tostring(why) .. ")"
+                        ctx.log_once("tablet out " .. tostring(why), "Bot: map device: " .. s.tablet_why)
+                    end
+                end
                 return "running", "taking an old tablet out"
             end
         end

@@ -220,7 +220,7 @@ return Pickup.module({
             local g = guards(p)
             if g then
                 s.last_action = ctx.now
-                local res = Move.to(ctx, { x = g.x, y = g.y }, task.key .. ":guard:" .. tostring(g.id), { near = math.max(4, ctx.pilot.reach() * 0.6) })
+                local res = Move.to(ctx, { x = g.x, y = g.y }, task.key .. ":guard:" .. tostring(g.id), { near = math.max(4, ctx.pilot.reach() * 0.6), circle = true })
                 return "running", "killing the guards" .. (res == "fail" and " (no path)" or "")
             end
             if ctx.now - s.last_action > IDLE_FINISH_MS then

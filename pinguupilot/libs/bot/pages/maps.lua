@@ -102,6 +102,7 @@ local function breach_goal(dm)
         if (dm.tablet_tabs or "") == "" then kit.callout("info", "Choose the stash tab with your tablets under Tablets. Without it only those in your inventory are used.") end
     end)
     W.number(dm, "breach_minutes", "Time for a map", { min = 5, max = 60, unit = "min", detail = "Counts when it is longer than your normal time limit" })
+    W.toggle(dm, "breach_no_water", "Stay off the water", "Normal maps in Water and Ocean biomes only when no land map is open")
     W.toggle(dm, "breach_hives", "Also run Hives", "Defends Ailith, slower than a normal Breach")
     kit.reveal("breach_hives", dm.breach_hives == true and dm.breach_tablets == true, function()
         W.toggle(dm, "breach_tablet_hive", "Breach tablets there too")

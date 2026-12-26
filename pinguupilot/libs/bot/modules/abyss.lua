@@ -477,6 +477,8 @@ local function run_pit(task, ctx)
         if (best.distance or 0) > reach then
             local res, why = Move.to(ctx, { x = best.x, y = best.y }, task.key .. ":mob:" .. best.id, { near = reach })
             if res == "fail" then return "running", "abyss monster out of reach: " .. tostring(why) end
+        else
+            Move.circle(ctx, { x = best.x, y = best.y }, reach)
         end
         return "running", "killing Abyss monsters"
     end
@@ -538,6 +540,7 @@ function M.run(task, ctx)
             if res == "fail" then return "fail", why end
             return "running", "closing in"
         end
+        Move.circle(ctx, p, reach)
         return "running", "fighting"
     end
     if k == "abyss_chest_wait" then

@@ -30,17 +30,7 @@ local function sane(p)
 end
 
 function Act.pool_share(me)
-    local ok, v = pcall(me.get_vitals, me)
-    if not ok or type(v) ~= "table" then return 1 end
-    local cur, max = 0, 0
-    for _, k in ipairs({ "life", "energy_shield" }) do
-        local x = v[k]
-        if x then
-            cur = cur + (tonumber(x.current) or 0)
-            max = max + (tonumber(x.max) or 0)
-        end
-    end
-    return max > 0 and cur / max or 1
+    return require("bot.vitals").share(me)
 end
 
 function Act.position(e)

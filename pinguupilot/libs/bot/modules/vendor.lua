@@ -37,6 +37,8 @@ local M = {
 
 local SELL_TRIES = 5
 
+local Lock = require("bot.baglock")
+
 local function fresh()
     return { npc_id = nil, skip = {}, tries = {}, wd_tries = {}, wd_skip = {}, eval = {}, stash_done = false, wait = nil, bad_npc = {} }
 end
@@ -47,8 +49,9 @@ local function item_key(row)
     return tostring(row.item_id or (tostring(row.x) .. "_" .. tostring(row.y)))
 end
 
-local function sellable(mc, row)
+local function sellable(mc, row, from_stash)
     if row.locked_in_place == true or row.class == "QuestItem" then return false end
+    if Lock.keeps(Items.base_name(row), row.name) or not from_stash and Lock.is_locked(row) then return false end
     local item = Items.normalize(row, true)
     if item.rarity == "unique" then return false end
     return Rules.decide({ rules = mc.rules, ignore = mc.ignore }, item) == true
@@ -129,7 +132,7 @@ local function stash_sellable(mc, row)
     local k = item_key(row)
     local v = st.eval[k]
     if v == nil then
-        v = sellable(mc, row)
+        v = sellable(mc, row, true)
         st.eval[k] = v
     end
     return v

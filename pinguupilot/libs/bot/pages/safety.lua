@@ -30,6 +30,10 @@ local function dodge_card(e)
                     W.toggle(e, "delayed", "Delayed blasts")
                 end
             end, { min = 240 })
+            W.toggle(e, "strike", "Attack between dodges", "Stops for one attack when it only dodges")
+            kit.reveal("strike", e.strike ~= false, function()
+                W.number(e, "strike_every", "At the latest after", { min = 0.5, max = 8, decimals = 1, step = 0.5, unit = "s" })
+            end)
             if not Bot.dangers.live then kit.text("Slams, cones, novas and beams: " .. Bot.dangers.why, { muted = true }) end
             Parts.more("attacks", "Whose attacks", function()
                 for _, r in ipairs(RARITIES) do W.toggle(e, "attack_" .. r, "From " .. NAMES[r] .. " monsters") end

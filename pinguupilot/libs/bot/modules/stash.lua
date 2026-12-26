@@ -1,12 +1,13 @@
 local Rules = require("bot.rules")
 local Items = require("bot.items")
+local Lock = require("bot.baglock")
 
 local R = Rules.rule
 
 local M = {
     id = "stash",
     name = "Stashing",
-    icon = "archive",
+    icon = "box",
     scope = "town",
     order = 1,
     text = "Identifies items, then puts everything into the stash: into the tabs of every matching rule, currency into the currency tabs, then the dump tabs.",
@@ -20,6 +21,9 @@ local M = {
         keep_tablets = 10,
         keep_text = "Scroll of Wisdom, Portal Scroll",
         ignored = {},
+        locked_ids = {},
+        lock_key = 0,
+        lock_icons = true,
         rules = {
             R({}, { "Aldur's Saga", "Medved's Saga", "Olroth's Saga", "Uhtred's Saga", "Vorana's Saga" }, {}, { tabs = "1, 2" }),
             R({ "Active Skill Gem", "Support Skill Gem", "UncutSkillGemStackable", "UncutReservationGemStackable", "UncutSupportGemStackable" }, {}, {}, { tabs = "Gems" }),
@@ -72,14 +76,7 @@ local function keep_names(mc)
     return out
 end
 
-local function ignored(mc, row)
-    local map = mc.ignored or {}
-    local x0, y0 = tonumber(row.x) or 0, tonumber(row.y) or 0
-    for x = x0, x0 + (row.w or 1) - 1 do
-        for y = y0, y0 + (row.h or 1) - 1 do
-            if map["c" .. tostring(x) .. "_" .. tostring(y)] == true then return true end
-        end
-    end
+local function quest_item(row)
     if row.class == "QuestItem" then return true end
     if tostring(row.id or ""):find("SkillGemUncutQuest", 1, true) then return true end
     return false
@@ -131,9 +128,13 @@ local function split(mc)
         local cls = row.class
         local limit = KEEP_CLASSES[cls] and (mc[KEEP_CLASSES[cls]] or 0) or 0
         local why = nil
-        if st.ignored[item_key(row)] then
+        if Lock.is_locked(row) then
+            why = "you locked it"
+        elseif st.ignored[item_key(row)] then
             why = "it did not fit into a tab"
-        elseif ignored(mc, row) or keep[tostring(base_of(row))] or keep[tostring(row.name)] then
+        elseif quest_item(row) then
+            why = "it is a quest item"
+        elseif keep[tostring(base_of(row))] or keep[tostring(row.name)] then
             why = "it is on your keep list"
         elseif story_keeps(row) then
             why = "you need it for the story"

@@ -6,6 +6,7 @@ local Editor = require("bot.ruleeditor")
 local W = require("bot.widgets")
 local D = require("draw")
 local Parts = require("bot.parts")
+local Lock = require("bot.baglock")
 
 local T = {}
 
@@ -18,7 +19,7 @@ local RARITY_COLORS = {
     normal = { 200, 200, 200, 255 }, magic = { 136, 136, 255, 255 }, rare = { 255, 255, 119, 255 }, unique = { 200, 110, 50, 255 },
 }
 local JOBS = {
-    { id = "stash", title = "Stash", picture = "chest", icon = "archive", text = "Puts everything into your stash" },
+    { id = "stash", title = "Stash", picture = "chest", icon = "box", text = "Puts everything into your stash" },
     { id = "vendor", title = "Sell to NPC", picture = "gold", icon = "coins", text = "Sells junk for gold" },
     { id = "merchant", title = "Merchant's Tab", picture = "divine", icon = "store", text = "Lists items for other players", long = "Takes items from your stash, lists them in your Merchant's Tab, lowers their prices over time and collects what you earned. Only in your own hideout." },
     { id = "exchange", title = "Exchange", picture = "exalted", icon = "arrow-left-right", text = "Trades currency" , long = "Trades your currency on the Currency Exchange." },
@@ -28,7 +29,7 @@ local JOBS = {
 
 local selected = "stash"
 local views = { vendor = 1, merchant = 1 }
-local inv = { at = -math.huge, rows = nil, sel = nil }
+local inv = { at = -math.huge, rows = nil, sel = nil, view = 1 }
 
 local function inventory_rows()
     local now = core.get_update_time()
@@ -49,7 +50,7 @@ local function short_number(v)
     return string.format(v >= 100 and "%.0f" or "%.1f", v)
 end
 
-local function inventory_grid(rows, chosen)
+local function inventory_grid(rows, chosen, locking)
     local th = core.ui.theme()
     local cell = math.max(24, math.min(52, math.floor((kit.width() or 480) / INV_COLS)))
     kit.canvas(cell * INV_COLS, cell * INV_ROWS, function(p)
@@ -58,6 +59,7 @@ local function inventory_grid(rows, chosen)
                 p:rect(x * cell + 1, y * cell + 1, cell - 2, cell - 2, { color = faded(th.raised, 110), rounding = 4, border = faded(th.muted, 45), border_width = 1 })
             end
         end
+        local taken = {}
         for _, row in ipairs(rows) do
             if row.x and row.y then
                 local x, y = row.x * cell + 1, row.y * cell + 1
@@ -76,7 +78,31 @@ local function inventory_grid(rows, chosen)
                 if ex and ex >= 0.1 then
                     p:text(x + w - 3, y + h - 15, short_number(ex) .. " ex", { size = 11, font = "semibold", color = th.text, align = "right", shadow = true })
                 end
-                if clicked then inv.sel = row.item_id end
+                for cx = row.x, row.x + (row.w or 1) - 1 do
+                    for cy = row.y, row.y + (row.h or 1) - 1 do taken[cx .. "," .. cy] = true end
+                end
+                if Lock.is_locked(row) then
+                    p:rect(x, y, w, h, { color = faded(th.ink, 120), rounding = 4, border = th.warning, border_width = 1 })
+                    p:icon(x + w / 2 - 9, y + h / 2 - 9, "lock", { size = 18, color = th.warning })
+                end
+                if clicked and locking then
+                    Lock.toggle(row)
+                elseif clicked then
+                    inv.sel = row.item_id
+                end
+            end
+        end
+        for cy = 0, INV_ROWS - 1 do
+            for cx = 0, INV_COLS - 1 do
+                if not taken[cx .. "," .. cy] then
+                    local x, y = cx * cell + 1, cy * cell + 1
+                    if Lock.cell_locked(cx, cy) then p:icon(x + cell / 2 - 9, y + cell / 2 - 9, "lock", { size = 16, color = faded(th.warning, 190) }) end
+                    if locking then
+                        local over, clicked = p:hit(x, y, cell - 2, cell - 2)
+                        if over then p:rect(x, y, cell - 2, cell - 2, { rounding = 4, border = th.warning, border_width = 1 }) end
+                        if clicked then Lock.toggle({ x = cx, y = cy }) end
+                    end
+                end
             end
         end
     end)
@@ -101,6 +127,16 @@ local function item_details(row, list)
     kit.kv("Because", stays or rule and Editor.title(rule) or "no rule fits")
     local ex = Items.value_ex(row)
     kit.kv("Worth", ex and short_number(ex) .. " ex" or "no price")
+    local locked = Lock.is_locked(row)
+    if kit.button(locked and "Unlock this slot" or "Lock this slot", { kind = "secondary", icon = "lock" }) then Lock.toggle(row) end
+    if item.base then
+        kit.same_line()
+        local kept = Lock.keeps(item.base, row.name)
+        if kit.button(kept and "Stash it again" or "Never stash this item", { kind = "secondary", icon = "box" }) then
+            Lock.set_kept(item.base, not kept)
+            if kept and row.name then Lock.set_kept(tostring(row.name), false) end
+        end
+    end
     if row.class and kit.button("Rule for all of this kind", { kind = "primary", icon = "plus" }) then
         add_item_rule(list, Rules.rule({ row.class }, {}, {}, { tabs = "" }))
     end
@@ -127,10 +163,15 @@ local function item_details(row, list)
 end
 
 local function inventory_card(list)
-    kit.card("Where does it go?", function()
+    kit.card("Your inventory", function()
         core.imgui.push_id("inventory_view")
         local rows = inventory_rows()
-        if not rows then
+        local ch, view = kit.segmented("bag_view", { "Where does it go?", "Lock slots" }, inv.view)
+        if ch then inv.view = view end
+        if inv.view == 2 then
+            kit.text("Click an item or an empty slot. Whatever lies in a locked slot is never stashed, sold or reforged.", { muted = true })
+            inventory_grid(rows or {}, nil, true)
+        elseif not rows then
             kit.text("Your inventory shows up here once you are in the game.", { muted = true })
         elseif #rows == 0 then
             kit.text("Your inventory is empty.", { muted = true })
@@ -174,6 +215,13 @@ local function draw_stash(sm)
             W.number(sm, "keep_waystones", "Waystones", { min = 0, max = 60 })
             W.number(sm, "keep_tablets", "Tablets", { min = 0, max = 60 })
             W.text(sm, "keep_text", "Also keep", "Item names with commas between them")
+        end)
+        kit.card("Locked slots", function()
+            local n = Lock.count()
+            kit.kv("Locked", n == 0 and "none" or n .. " of " .. INV_COLS * INV_ROWS)
+            W.cfg_key(sm, "lock_key", "Lock key", "Locks the slot under the mouse in the open inventory")
+            W.toggle(sm, "lock_icons", "Show locks in the game")
+            if n > 0 and kit.button("Unlock all", { kind = "ghost", icon = "x" }) then Lock.clear() end
         end)
     end)
 end
