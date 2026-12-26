@@ -1,0 +1,10 @@
+id = "rareradar"
+name = "Rare Radar"
+version = "1.1.1"
+author = "Pinguu"
+description = "Every rare monster on your map with its modifiers and buffs. Click one and the way to it is drawn on the map and on the ground."
+icon = "target"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 50
