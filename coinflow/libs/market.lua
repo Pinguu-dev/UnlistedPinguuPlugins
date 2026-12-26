@@ -33,7 +33,7 @@ local function catalog()
     local members = {}
     for _, c in ipairs(list) do
         if not Market.items[c.id] then
-            local it = { id = c.id, name = c.name, group = c.category or "Other", fee = c.fee or 0, low = c.name:lower(), spark = {}, volume = 0, change = 0 }
+            local it = { id = c.id, name = c.name, group = c.category or "Other", fee = c.fee or 0, low = c.name:lower():gsub("['’]", ""), spark = {}, volume = 0, change = 0 }
             Market.items[c.id] = it
             Market.list[#Market.list + 1] = it
             members[it.group] = members[it.group] or {}

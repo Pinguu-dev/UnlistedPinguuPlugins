@@ -1,367 +1,349 @@
-local PANEL = "Atlas Explorer"
-local imgui = core.imgui
+local World = require("world")
+local Route = require("route")
+local Words = require("words")
+local Finds = require("finds")
+local Surface = require("surface")
+local Pen = require("pen")
+local Stars = require("stars")
+local Panels = require("panels")
+local Overlay = require("overlay")
 
-local cfg = {
-    show = core.ui.checkbox({ id = "show", label = "Show the Atlas Explorer window", panel = PANEL, default = true }),
-    only_atlas = core.ui.checkbox({ id = "only_atlas", label = "Only while the Atlas is open", panel = PANEL, default = true }),
-    auto_load = core.ui.checkbox({ id = "auto_load", label = "Load Atlas tiles while the Atlas is open", panel = PANEL, default = true,
-        tooltip = "Asks the game for more Atlas blocks so more nodes get indexed" }),
-    attempted_cost = core.ui.slider_int({ id = "attempted_cost", label = "Jump cost of an attempted map", panel = PANEL, default = 2, min = 1, max = 10 }),
-    max_rows = core.ui.slider_int({ id = "max_rows", label = "Rows shown at most", panel = PANEL, default = 300, min = 50, max = 2000 }),
-}
+local kit = core.ui.kit
+local alpha = Pen.alpha
+local DEFAULT_KEY = 0x23
+local LOOK_MS, SCAN_MS, REST_MS, LOAD_MS, OPEN_MS, FAIL_MS = 400, 2500, 12000, 1200, 6000, 5000
+local MOVED = 6
+local GOLD, INK = { 255, 205, 110, 255 }, { 8, 12, 21, 255 }
+local STOPS = 5
 
-local SORTS = { "Cost", "Value", "Name", "Status", "Favorites" }
-local STATUS_ORDER = { ["Available"] = 1, ["In progress"] = 2, ["Failed"] = 3, ["Attempted"] = 4, ["Unattempted"] = 5, ["Locked"] = 6, ["Completed"] = 7 }
+local cfg = core.storage.get("config") or {}
+if cfg.marks == nil then cfg.marks = true end
+if cfg.group == nil then cfg.group = "citadel" end
+cfg.sort, cfg.track = cfg.sort or "near", cfg.track or {}
+Finds.fav = core.storage.get("fav") or {}
+if cfg.up then Stars.up = cfg.up end
 
-local cache = { rows = {}, count = 0, loaded = false, dirty = false, saved_at = -math.huge, changed_at = 0 }
-local fav = {}
-local ui = { query = "", sort = 1, desc = false, only_reward = false, hide_completed = true, selected = nil, results = {}, sig = nil, total = 0 }
-local timers = { index = -math.huge, load = -math.huge, open_at = -math.huge, open = false }
-local price_cache = {}
-local points_by_row = nil
+World.load()
 
-local function now() return core.get_update_time() end
+local auto = core.ui.checkbox({ id = "auto_load", label = "Discover more maps while the Atlas is open", panel = "Atlas Explorer", default = true, tooltip = "Asks the game for the maps around the place you are looking at" })
+local tried = core.ui.slider_int({ id = "attempted_cost", label = "How many maps a failed attempt counts as", panel = "Atlas Explorer", default = 2, min = 1, max = 10 })
+local key = core.ui.keybind({ id = "open_key", label = "Open the star chart", panel = "Hotkeys", default = DEFAULT_KEY })
 
-local function load_cache()
-    if cache.loaded then return end
-    cache.loaded = true
-    local saved = core.storage.get("cache")
-    if type(saved) == "table" then
-        for k, r in pairs(saved) do
-            if type(r) == "table" then
-                cache.rows[k] = r
-                cache.count = cache.count + 1
-            end
+local bound = { vk = 0 }
+local s = { query = "", group = cfg.group, sort = cfg.sort, selected = nil }
+local playing, shown, atlas, placed = false, false, false, false
+local looked_at, scanned_at, loaded_at, ticket = -math.huge, -math.huge, -math.huge, nil
+local seen, asked, me, trip, note = nil, nil, nil, nil, nil
+local routed, dist, prev, found, preview, preview_for, track = -1, {}, {}, nil, nil, nil, nil
+
+local function save()
+    cfg.group, cfg.sort = s.group, s.sort
+    core.storage.set("config", cfg)
+end
+
+local function say(text)
+    note = { text = text, till = core.get_update_time() + FAIL_MS }
+end
+
+local function close()
+    shown = false
+    Surface.reset()
+end
+
+local function find_me()
+    local n = core.endgame.get_current_node()
+    me = type(n) == "table" and { x = n.x, y = n.y } or nil
+end
+
+local function open()
+    shown = true
+    find_me()
+end
+
+local function pressed()
+    if not playing or core.game_ui.is_open("chat") == true then return end
+    if shown then close() else open() end
+end
+
+local function bind()
+    local vk = tonumber(key:get()) or 0
+    if vk == bound.vk then return end
+    if bound.handle then core.input.remove_key_callback(bound.handle) end
+    bound = { vk = vk, handle = vk ~= 0 and core.input.on_key_press(vk, pressed) or nil }
+end
+
+local function refresh()
+    local cost = tried:get()
+    if routed == World.version and Route.tried_cost == cost then return end
+    Route.tried_cost, routed = cost, World.version
+    dist, prev = Route.spread()
+    Finds.recount()
+    local targets, kept = {}, {}
+    for _, tag in ipairs(cfg.track) do
+        local i = World.by_tag(tag)
+        if i and World.status[i] ~= World.DONE then
+            targets[#targets + 1] = i
+            kept[#kept + 1] = tag
         end
     end
-    local f = core.storage.get("fav")
-    if type(f) == "table" then fav = f end
-    cache.changed_at = now()
-end
-
-local function save_cache(force)
-    if not cache.dirty then return end
-    if not force and now() - cache.saved_at < 30000 then return end
-    cache.saved_at = now()
-    cache.dirty = false
-    pcall(core.storage.set, "cache", cache.rows)
-end
-
-local function points_rows()
-    if points_by_row then return points_by_row end
-    points_by_row = {}
-    for _, r in ipairs(core.endgame.get_static_nodes() or {}) do
-        if r.atlas_row and (r.points or 0) > 0 then points_by_row[r.atlas_row] = r.points end
+    if #kept ~= #cfg.track then
+        cfg.track = kept
+        save()
     end
-    return points_by_row
+    track = #targets > 0 and Route.plan(targets, #targets, dist, prev) or nil
+    found, preview_for = nil, nil
 end
 
-local function status_of(st)
-    st = st or {}
-    if st.in_progress then return "In progress" end
-    if st.completed then return "Completed" end
-    if st.failed then return "Failed" end
-    if st.traversable then return "Available" end
-    if st.attempted then return "Attempted" end
-    if st.unlock_met == false then return "Locked" end
-    return "Unattempted"
-end
-
-local function key_of(x, y)
-    return tostring(math.floor(x)) .. "," .. tostring(math.floor(y))
-end
-
-local function flags_of(n)
-    local st = n.state or {}
-    local out = {}
-    if st.corrupted then out[#out + 1] = "Corrupted" end
-    if st.nexus then out[#out + 1] = "Nexus" end
-    if st.cleansed then out[#out + 1] = "Cleansed" end
-    if st.citadel then out[#out + 1] = "Citadel" end
-    if st.unique then out[#out + 1] = "Unique" end
-    if st.tower then out[#out + 1] = "Tower" end
-    if st.simulacrum then out[#out + 1] = "Simulacrum" end
-    if st.powerful_boss then out[#out + 1] = "Boss" end
-    return out
-end
-
-local function index_nodes()
-    local nodes = core.endgame.get_nodes()
-    if type(nodes) ~= "table" then return end
-    local pts = points_rows()
-    local id_key = {}
-    for _, n in ipairs(nodes) do
-        if n.id and n.x and n.y then id_key[n.id] = key_of(n.x, n.y) end
+local function look()
+    refresh()
+    local id = s.query .. "\n" .. s.group .. "\n" .. s.sort
+    if found ~= id then
+        found = id
+        Finds.search(s.query, s.group, s.sort, dist)
     end
-    local changed = false
-    for _, n in ipairs(nodes) do
-        local k = id_key[n.id]
-        if k then
-            local links = {}
-            for _, c in ipairs(n.connections or {}) do
-                if id_key[c] then links[#links + 1] = id_key[c] end
-            end
-            local content = {}
-            for _, c in ipairs(n.content or {}) do content[#content + 1] = tostring(c) end
-            for _, f in ipairs(flags_of(n)) do content[#content + 1] = f end
-            local sh = n.submitted_hideout or {}
-            local row = {
-                k = k, x = n.x, y = n.y,
-                n = tostring(n.area_name or n.area or "Unknown"),
-                s = status_of(n.state),
-                at = n.state and n.state.attempted and true or nil,
-                c = content,
-                r = sh.reward_text and tostring(sh.reward_text) or nil,
-                o = sh.owner and tostring(sh.owner) or nil,
-                b = n.biome and tostring(n.biome) or nil,
-                t = n.map_type and tostring(n.map_type) or nil,
-                p = n.atlas_row and pts[n.atlas_row] or nil,
-                l = links,
-            }
-            local old = cache.rows[k]
-            if not old then cache.count = cache.count + 1 end
-            if not old or old.s ~= row.s or old.r ~= row.r or old.o ~= row.o or #(old.l or {}) ~= #links then changed = true end
-            cache.rows[k] = row
+    if preview_for ~= s.selected then
+        preview_for = s.selected
+        preview = s.selected and Route.plan({ s.selected }, 1, dist, prev) or nil
+    end
+end
+
+local function follow(ids)
+    cfg.track = {}
+    for k, i in ipairs(ids) do cfg.track[k] = World.tag(i) end
+    track = #ids > 0 and Route.plan(ids, #ids, dist, prev) or nil
+    save()
+end
+
+local function tracked(i)
+    return track ~= nil and track.stop[i] ~= nil
+end
+
+local function travel(i, now)
+    trip = { i = i, till = now + OPEN_MS }
+    if core.endgame.is_open() ~= true then
+        local ok, why = core.game_ui.open("atlas", { direct = true })
+        if not ok then
+            trip = nil
+            return say("Open your Atlas first, then try again. (" .. tostring(why) .. ")")
         end
     end
-    if changed then
-        cache.dirty = true
-        cache.changed_at = now()
+    close()
+end
+
+local function journey(now)
+    if not trip then return end
+    if now > trip.till then
+        trip = nil
+        return
+    end
+    if not atlas then return end
+    local i = trip.i
+    if core.endgame.center_camera({ x = World.x[i], y = World.y[i] }) then
+        Overlay.mark(i, now)
+        trip = nil
     end
 end
 
-local function price_of(name)
-    local t = now()
-    local c = price_cache[name]
-    if c and (c.v > 0 or t - c.at < 15000) then return c.v end
-    local ok, p = pcall(core.economy.get_price, name)
-    local v = ok and type(p) == "table" and tonumber(p.chaos) or 0
-    price_cache[name] = { v = v, at = t }
-    return v
-end
-
-local function reward_value(text)
-    if not text or text == "" then return 0 end
-    local qty, name = text:match("^%s*(%d+)%s*x%s+(.+)$")
-    qty = tonumber(qty) or 1
-    name = name or text
-    name = name:gsub("^%s+", ""):gsub("%s+$", "")
-    return price_of(name) * qty
-end
-
-local function compute_costs()
-    local extra = cfg.attempted_cost:get()
-    local dist, open, done = {}, {}, {}
-    local function cost(r) return r.at and extra or 1 end
-    for k, r in pairs(cache.rows) do
-        if r.s == "Available" or r.s == "Failed" or r.s == "In progress" then
-            dist[k] = cost(r)
-            open[#open + 1] = k
+local function discover(now)
+    if World.work() then found = nil end
+    if ticket then
+        local r, why = core.endgame.poll_tiles(ticket)
+        if r or why ~= "pending" then
+            ticket = nil
+            if r then scanned_at = math.min(scanned_at, now - REST_MS + SCAN_MS) end
         end
     end
-    while #open > 0 do
-        local bi, bd = 1, math.huge
-        for i, k in ipairs(open) do
-            if dist[k] < bd then bi, bd = i, dist[k] end
-        end
-        local k = table.remove(open, bi)
-        if not done[k] then
-            done[k] = true
-            local r = cache.rows[k]
-            if r and r.s ~= "Completed" and r.s ~= "Locked" then
-                for _, nk in ipairs(r.l or {}) do
-                    local m = cache.rows[nk]
-                    if m and not done[nk] and m.s ~= "Completed" then
-                        local nd = dist[k] + cost(m)
-                        if nd < (dist[nk] or math.huge) then
-                            dist[nk] = nd
-                            open[#open + 1] = nk
-                        end
-                    end
-                end
-            end
-        end
+    local cam = core.endgame.get_camera()
+    if type(cam) ~= "table" then return end
+    local moved = not seen or math.abs(cam.x - seen.x) + math.abs(cam.y - seen.y) > MOVED
+    if now - scanned_at >= (moved and SCAN_MS or REST_MS) then
+        scanned_at, seen = now, { x = cam.x, y = cam.y }
+        World.scan()
+        return
     end
-    return dist
-end
-
-local function rebuild()
-    local q = ui.query:lower()
-    local dist = compute_costs()
-    local out = {}
-    for k, r in pairs(cache.rows) do
-        local hay = (r.n .. " " .. (r.o or "") .. " " .. (r.r or "") .. " " .. table.concat(r.c or {}, " ") .. " " .. (r.b or "") .. " " .. (r.t or "") .. " " .. r.s):lower()
-        local ok = q == "" or hay:find(q, 1, true) ~= nil
-        if ok and ui.only_reward and not r.r then ok = false end
-        if ok and ui.hide_completed and r.s == "Completed" and q == "" then ok = false end
-        if ok then
-            out[#out + 1] = { row = r, cost = dist[k], value = reward_value(r.r), fav = fav[k] == true }
-        end
+    local far = not asked or math.abs(cam.x - asked.x) + math.abs(cam.y - asked.y) > MOVED
+    if auto:get() and far and not ticket and now - loaded_at >= LOAD_MS then
+        loaded_at, asked = now, { x = cam.x, y = cam.y }
+        local r = core.endgame.load_tiles({ queued = true })
+        ticket = type(r) == "table" and r.ticket or nil
     end
-    local mode = SORTS[ui.sort]
-    local function cmp(a, b)
-        if mode == "Name" then
-            if a.row.n ~= b.row.n then return a.row.n < b.row.n end
-        elseif mode == "Value" then
-            if a.value ~= b.value then return a.value > b.value end
-        elseif mode == "Status" then
-            local sa, sb = STATUS_ORDER[a.row.s] or 9, STATUS_ORDER[b.row.s] or 9
-            if sa ~= sb then return sa < sb end
-        elseif mode == "Favorites" then
-            if a.fav ~= b.fav then return a.fav end
-        end
-        local ca, cb = a.cost or math.huge, b.cost or math.huge
-        if ca ~= cb then return ca < cb end
-        return a.row.k < b.row.k
-    end
-    table.sort(out, function(a, b)
-        if ui.desc then return cmp(b, a) end
-        return cmp(a, b)
-    end)
-    ui.results = out
-    ui.total = cache.count
-end
-
-local function results_sig()
-    return table.concat({ ui.query, tostring(ui.sort), tostring(ui.desc), tostring(ui.only_reward), tostring(ui.hide_completed),
-        tostring(cache.changed_at), tostring(cfg.attempted_cost:get()) }, "|")
 end
 
 function on_tick(stage)
-    if stage ~= core.stage.IN_GAME then return end
-    load_cache()
-    local t = now()
-    if t - timers.open_at > 500 then
-        timers.open_at = t
-        local ok, o = pcall(core.endgame.is_open)
-        timers.open = ok and o == true
+    bind()
+    playing = stage == core.stage.IN_GAME
+    if not playing then
+        if shown then close() end
+        return
     end
-    if timers.open then
-        if t - timers.index > 2000 then
-            timers.index = t
-            local ok, err = pcall(index_nodes)
-            if not ok then core.log_warning("Atlas Explorer: " .. tostring(err)) end
-        end
-        if cfg.auto_load:get() and t - timers.load > 600 then
-            timers.load = t
-            pcall(core.endgame.load_tiles)
+    local now = core.get_update_time()
+    if now - looked_at >= LOOK_MS or trip then
+        looked_at = now
+        local was = atlas
+        atlas = core.endgame.is_open() == true
+        if was and not atlas then
+            seen, asked = nil, nil
+            World.save(true)
         end
     end
-    save_cache(false)
+    if atlas then discover(now) end
+    if shown or atlas then look() end
+    journey(now)
+    World.save(false)
 end
 
-local function jump(row)
-    ui.selected = row.k
-    local ok, res = pcall(core.endgame.center_camera, { x = row.x, y = row.y })
-    if not ok or not res then
-        ui.note = "Open the Atlas to jump to a node"
-    else
-        ui.note = nil
+local function pick(i, center)
+    s.selected = i
+    if i and center then Stars.fly(World.x[i], World.y[i], math.max(Stars.z, 17)) end
+    look()
+end
+
+local function welcome(pen, th, W, H)
+    pen:text(W / 2, H / 2 - 40, "Your star chart is still empty", 26, th.text, "center", "bold")
+    pen:text(W / 2, H / 2 + 2, "Open your Atlas once and move around. Every map you see is saved here.", 15, th.text2, "center")
+end
+
+local function chart(p, w, h, k, now)
+    local th = core.ui.theme()
+    Pen.theme = th
+    local W, H = w / k, h / k
+    Surface.begin(0, 0, w, h, now)
+    local free = Panels.free(Surface.mx, Surface.my)
+    if not placed and World.n > 0 then
+        placed = true
+        if me then Stars.place(me.x, me.y, 11) else
+            Stars.all(w, h)
+        end
+    end
+    Stars.input(free)
+    local sx, sy = Stars.draw(p, k, now, { group = s.group, selected = s.selected, preview = preview, track = track, gold = GOLD, me = me, free = free })
+    local pen = Pen.new(p, k, 0, 0)
+    Panels.begin()
+    if Panels.head(pen, th, W) then return close() end
+    if World.n == 0 then return welcome(pen, th, W, H) end
+    local query = Panels.search(pen, th, W, s.query)
+    local group = Panels.groups(pen, th, W, s.group)
+    if query ~= s.query or group then
+        if s.query == "" and query ~= "" then s.group = "" end
+        s.query, s.group = query, group or s.group
+        if s.sort == "value" and s.group ~= "reward" then s.sort = "near" end
+        Panels.reset()
+        save()
+    end
+    look()
+    local r = Panels.results(pen, th, W, H, s, dist)
+    if r.sort then
+        s.sort = r.sort
+        Panels.reset()
+        save()
+    end
+    if r.pick then pick(r.pick, true) end
+    if r.tour then
+        local ids = {}
+        local plan = Route.plan(Finds.list, math.min(STOPS, r.tour), dist, prev)
+        for _, leg in ipairs(plan and plan.legs or {}) do ids[#ids + 1] = leg.target end
+        follow(ids)
+        s.selected = nil
+        look()
+        if track then
+            local on = {}
+            for i in pairs(track.on) do on[#on + 1] = i end
+            Stars.fit(on, w, h)
+        end
+    end
+    if s.selected then
+        local d = Panels.details(pen, th, H, s, preview, tracked(s.selected))
+        if d.fav then
+            local tag = World.tag(s.selected)
+            Finds.fav[tag] = not Finds.fav[tag] or nil
+            core.storage.set("fav", Finds.fav)
+            Finds.touch()
+            Finds.recount()
+            found = nil
+        elseif d.track then
+            follow(tracked(s.selected) and {} or { s.selected })
+        elseif d.fly then
+            travel(s.selected, now)
+        elseif d.close then
+            pick(nil)
+        end
+    elseif track then
+        local d = Panels.tour(pen, th, H, track, GOLD)
+        if d.stop then follow({}) elseif d.pick then pick(d.pick, true) elseif d.fit then
+            local on = {}
+            for i in pairs(track.on) do on[#on + 1] = i end
+            Stars.fit(on, w, h)
+        end
+    end
+    local tool = Panels.tools(pen, th, W, H, me)
+    if tool == "in" then Stars.zoom(1.5) elseif tool == "out" then Stars.zoom(1 / 1.5) elseif tool == "all" then Stars.all(w, h) elseif tool == "me" then
+        Stars.fly(me.x, me.y, 18)
+    end
+    if note and now < note.till then
+        local tw = pen:width(note.text, 14, "medium") + 40
+        pen:rect((W - tw) / 2, H - 122, tw, 38, { color = { 30, 22, 14, 250 }, rounding = 19, border = alpha(th.warning, 200), border_width = 1.2 })
+        pen:text(W / 2, H - 112, note.text, 14, th.warning, "center", "medium")
+    end
+    local hover = free and Stars.hover
+    if hover and sx then
+        Panels.tip(pen, th, W, H, hover, sx, sy, dist)
+        local _, click = Surface.hit(0, 0, w, h)
+        if click then pick(hover ~= s.selected and hover or nil) end
     end
 end
 
-local function content_text(r)
-    local list = r.c or {}
-    local out = {}
-    for i = 1, math.min(#list, 3) do out[#out + 1] = list[i] end
-    if #list > 3 then out[#out + 1] = "+" .. (#list - 3) end
-    return table.concat(out, ", ")
+local function pill(p, k, h)
+    local th = core.ui.theme()
+    Pen.theme = th
+    local w = 182
+    local x, y = 18 * k, h * 0.5 - 22 * k
+    local click, over = Surface.pane("pill", x, y, w * k, 44 * k)
+    local pen = Pen.new(p, k, x, y)
+    pen:glow(0, 0, w, 44, alpha(th.accent, over and 120 or 60), 12, 22)
+    pen:rect(0, 0, w, 44, { gradient = { { 22, 32, 56, 250 }, { 11, 16, 30, 250 } }, vertical = true, rounding = 22, border = alpha(th.accent, over and 255 or 170), border_width = 1.4 })
+    pen:icon(17, 12, "compass", 20, th.accent)
+    pen:text(47, 12, "Open star chart", 14.5, th.text, nil, "semibold")
+    if click then open() end
 end
 
 function on_render()
-    if core.get_stage() ~= core.stage.IN_GAME or not cfg.show:get() then return end
-    if cfg.only_atlas:get() and not timers.open then return end
-    local sig = results_sig()
-    if sig ~= ui.sig then
-        ui.sig = sig
-        rebuild()
+    if not playing then return end
+    if not shown and not atlas then return end
+    local p = core.render.painter()
+    local w, h = p:size()
+    if w < 1 or h < 1 then return end
+    local k = math.clamp(math.min(h / 1080, w / 1660), 0.6, 2.5)
+    local now = core.get_update_time()
+    if shown then return chart(p, w, h, k, now) end
+    if core.endgame.is_open() ~= true then return end
+    local up = Overlay.draw(p, k, now, { group = s.group, marks = cfg.marks, track = track, gold = GOLD, oriented = cfg.up ~= nil })
+    if up and up ~= cfg.up then
+        cfg.up, Stars.up = up, up
+        save()
     end
-    imgui.set_next_window_size(980, 600, "first_use")
-    local visible = imgui.begin_window("Atlas Explorer##atlasexplorer", {})
-    if visible then
-        imgui.text_colored({ 110, 170, 255, 255 }, string.format("%d results  /  %d indexed", #ui.results, ui.total))
-        if ui.note then
-            imgui.same_line()
-            imgui.text_colored({ 255, 180, 90, 255 }, ui.note)
+    pill(p, k, h)
+end
+
+function on_workspace()
+    kit.heading("Atlas Explorer", { icon = "compass" })
+    Finds.recount()
+    kit.grid(4, function(i)
+        if i == 1 then kit.stat("Known maps", Words.number(World.n))
+        elseif i == 2 then kit.stat("Finished", Words.number(World.finished))
+        elseif i == 3 then kit.stat("Maps with Atlas points left", Words.number(Finds.count.points or 0))
+        else kit.stat("Citadels left", Words.number(Finds.count.citadel or 0)) end
+    end)
+    kit.card("Star chart", function()
+        kit.text("Press the hotkey anywhere in the game, or use the button on the left edge of your Atlas.")
+        if kit.button("Open the star chart", { kind = "primary", icon = "compass" }) and playing then open() end
+        local changed, on = kit.toggle("Mark your current search on the real Atlas", cfg.marks)
+        if changed then
+            cfg.marks = on
+            save()
         end
-        local ch, q = imgui.input_text("##query", ui.query, { hint = "Map, player, reward, content or biome..." })
-        if ch then ui.query = q end
-        imgui.same_line()
-        if imgui.button("Clear") then ui.query = "" end
-        imgui.same_line()
-        if imgui.button("Refresh") then
-            timers.index = -math.huge
-            cache.changed_at = now()
-        end
-        imgui.same_line()
-        local cs, si = imgui.combo("Sort##sort", ui.sort, SORTS)
-        if cs then ui.sort = si end
-        imgui.same_line()
-        local cd, dv = imgui.checkbox("Descending", ui.desc)
-        if cd then ui.desc = dv end
-        local cr, rv = imgui.checkbox("Only player hideouts with a reward", ui.only_reward)
-        if cr then ui.only_reward = rv end
-        imgui.same_line()
-        local cc, hv = imgui.checkbox("Hide completed", ui.hide_completed)
-        if cc then ui.hide_completed = hv end
-        if imgui.begin_table("atlas_rows", 7, { borders = true, row_bg = true, resizable = true, scroll_y = true, h = -1 }) then
-            imgui.table_setup_column("Map", { width_stretch = true })
-            imgui.table_setup_column("Status", { width = 90 })
-            imgui.table_setup_column("Cost", { width = 45 })
-            imgui.table_setup_column("Content", { width_stretch = true })
-            imgui.table_setup_column("Reward / player", { width_stretch = true })
-            imgui.table_setup_column("Value", { width = 70 })
-            imgui.table_setup_column("", { width = 60 })
-            imgui.table_headers_row()
-            local limit = math.min(#ui.results, cfg.max_rows:get())
-            for i = 1, limit do
-                local e = ui.results[i]
-                local r = e.row
-                imgui.table_next_row()
-                imgui.table_next_column()
-                local clicked = imgui.selectable((e.fav and "* " or "") .. r.n .. "##row" .. r.k, ui.selected == r.k, { allow_double_click = true })
-                if clicked then
-                    ui.selected = r.k
-                    if imgui.is_mouse_double_clicked(0) then jump(r) end
-                end
-                if imgui.is_item_hovered() then
-                    imgui.set_tooltip(string.format("%s\nBiome: %s\nType: %s\nAt %d, %d%s", r.n, r.b or "-", r.t or "-", r.x, r.y, r.p and ("\nAtlas points: " .. r.p) or ""))
-                end
-                imgui.table_next_column()
-                imgui.text(r.s)
-                imgui.table_next_column()
-                imgui.text(e.cost and string.format("%g", e.cost) or "-")
-                imgui.table_next_column()
-                imgui.text(content_text(r))
-                imgui.table_next_column()
-                local ctx = r.r or ""
-                if r.o and r.o ~= "" then ctx = (ctx ~= "" and (ctx .. "  -  ") or "") .. r.o end
-                if ctx == "" and r.p then ctx = r.p .. " atlas points" end
-                imgui.text(ctx)
-                imgui.table_next_column()
-                imgui.text(e.value > 0 and string.format("%.0fc", e.value) or "")
-                imgui.table_next_column()
-                if imgui.button((e.fav and "-" or "+") .. "##fav" .. r.k) then
-                    fav[r.k] = not e.fav or nil
-                    pcall(core.storage.set, "fav", fav)
-                    cache.changed_at = now()
-                end
-                if imgui.is_item_hovered() then imgui.set_tooltip(e.fav and "Remove favourite" or "Add favourite") end
-                imgui.same_line()
-                if imgui.button(">##jump" .. r.k) then jump(r) end
-                if imgui.is_item_hovered() then imgui.set_tooltip("Move the Atlas camera to this map") end
-            end
-            if #ui.results > limit then
-                imgui.table_next_row()
-                imgui.table_next_column()
-                imgui.text_colored({ 160, 160, 160, 255 }, string.format("... %d more, narrow the search", #ui.results - limit))
-            end
-            imgui.end_table()
-        end
-    end
-    imgui.end_window()
+    end)
 end
 
 function on_unload()
-    save_cache(true)
+    World.save(true)
 end

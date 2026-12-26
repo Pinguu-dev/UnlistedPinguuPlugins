@@ -1,0 +1,10 @@
+id = "ringsmith"
+name = "Ringsmith"
+version = "1.0.4"
+author = "Pinguu"
+description = "Crafts the Mnemonic Ring step by step: finds the base, buys what is missing after asking you, and uses every omen and orb in the right order."
+icon = "gem"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 50

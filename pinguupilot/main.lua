@@ -2358,7 +2358,7 @@ local function draw_overlay(theme)
             if reason == "ready" then rcol = theme.success end
         end
         if st then
-            p:icon(x + W - 18, ry + 8, st == "casting" and "loader" or "zap", { size = 14, color = text, align = "right" })
+            p:icon(x + W - 18, ry + 8, st == "casting" and "hourglass" or "zap", { size = 14, color = text, align = "right" })
             p:text(x + W - 38, ry + 9, right, { size = 11, font = "semibold", color = rcol, align = "right", shadow = true })
         else
             p:text(x + W - 16, ry + 9, right, { size = 11, color = rcol, align = "right", shadow = true })
@@ -2372,13 +2372,13 @@ local function draw_overlay(theme)
     if combo then
         local cy = y + HEAD + math.max(#items, 1) * ROW + 6
         p:line(x + 14, cy, x + W - 14, cy, { thickness = 1, color = tint(accent, 60) })
-        p:icon(x + 16, cy + 9, "list-ordered", { size = 13, color = accent })
+        p:icon(x + 16, cy + 9, "list", { size = 13, color = accent })
         p:text(x + 36, cy + 8, (combo.name or "Combo") .. "  " .. run.step .. "/" .. #(combo.steps or {}), { size = 12, font = "bold", color = text, shadow = true })
         for j, step in ipairs(combo.steps or {}) do
             local sy = cy + 30 + (j - 1) * 22
             local done, current = j < run.step, j == run.step
             local col = done and theme.success or (current and accent or tint(muted, 180))
-            p:icon(x + 24, sy, done and "check" or (current and "chevron-right" or "dot"), { size = 13, color = col, align = "center" })
+            p:icon(x + 24, sy, done and "check" or (current and "chevron-right" or "minus"), { size = 13, color = col, align = "center" })
             local nm = step.name or step.id or "?"
             if (step.count or 1) > 1 then nm = nm .. "  x" .. step.count end
             p:text(x + 38, sy - 1, nm, { size = 12, font = current and "bold" or "regular", color = current and text or col, shadow = true })
@@ -2755,7 +2755,7 @@ local function draw_combos()
         dirty = true
     end
     if #config.combos == 0 then
-        kit.empty("list-ordered", "No combos yet", "A combo casts its steps strictly in order. Each step uses its handler and waits for its conditions, e.g. 'I have buff: stealth'")
+        kit.empty("list", "No combos yet", "A combo casts its steps strictly in order. Each step uses its handler and waits for its conditions, e.g. 'I have buff: stealth'")
         return
     end
     local rows = {}

@@ -11,6 +11,7 @@ local STATE_MS, POLL_MS, TAB_MS = 500, 300, 230
 local SETTLE_MS, CALM_MS = 3000, 700
 local BLIND_MS, BLANK_MS = 400, 1200
 local KEEP = 60
+local LEASE_MS = 5000
 
 local aimed_at, sent_at, asked_at, read_at, state_at, poll_at = 0, -math.huge, 0, -math.huge, -math.huge, -math.huge
 local orders_dirty, seen_status = true, nil
@@ -70,6 +71,16 @@ end
 
 function Dealer.book(want, have)
     return want and have and Dealer.books[key(want, have)] or nil
+end
+
+local BUYERS = { "lua.ringsmith.buying", "lua.glovesmith.buying" }
+
+local function lent(now)
+    for _, id in ipairs(BUYERS) do
+        local till = tonumber(core.get_setting(id)) or 0
+        if till > now and till - now <= LEASE_MS then return true end
+    end
+    return false
 end
 
 local function pick(side, id)
@@ -354,7 +365,7 @@ function Dealer.fresh(want, have, now)
 end
 
 function Dealer.tick(now)
-    local open = core.exchange.is_open() == true
+    local open = core.exchange.is_open() == true and not lent(now)
     if open ~= Dealer.open then
         Dealer.open = open
         orders_dirty = true

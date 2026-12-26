@@ -19,7 +19,7 @@ local RARITY_COLORS = {
     normal = { 200, 200, 200, 255 }, magic = { 136, 136, 255, 255 }, rare = { 255, 255, 119, 255 }, unique = { 200, 110, 50, 255 },
 }
 local JOBS = {
-    { id = "stash", title = "Stash", picture = "chest", icon = "box", text = "Puts everything into your stash" },
+    { id = "stash", title = "Stash", picture = "chest", icon = "package", text = "Puts everything into your stash" },
     { id = "vendor", title = "Sell to NPC", picture = "gold", icon = "coins", text = "Sells junk for gold" },
     { id = "merchant", title = "Merchant's Tab", picture = "divine", icon = "store", text = "Lists items for other players", long = "Takes items from your stash, lists them in your Merchant's Tab, lowers their prices over time and collects what you earned. Only in your own hideout." },
     { id = "exchange", title = "Exchange", picture = "exalted", icon = "arrow-left-right", text = "Trades currency" , long = "Trades your currency on the Currency Exchange." },
@@ -132,7 +132,7 @@ local function item_details(row, list)
     if item.base then
         kit.same_line()
         local kept = Lock.keeps(item.base, row.name)
-        if kit.button(kept and "Stash it again" or "Never stash this item", { kind = "secondary", icon = "box" }) then
+        if kit.button(kept and "Stash it again" or "Never stash this item", { kind = "secondary", icon = "package" }) then
             Lock.set_kept(item.base, not kept)
             if kept and row.name then Lock.set_kept(tostring(row.name), false) end
         end

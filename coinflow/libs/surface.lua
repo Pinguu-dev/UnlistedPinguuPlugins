@@ -4,6 +4,10 @@ local PANE = {
     no_title_bar = true, no_resize = true, no_move = true, no_scrollbar = true, no_scroll_with_mouse = true, no_collapse = true,
     no_background = true, no_focus_on_appearing = true, no_bring_to_front_on_focus = true, no_nav = true,
 }
+local FIELD = table.clone(PANE)
+FIELD.no_bring_to_front_on_focus = nil
+local HIDDEN = { "text", "text_disabled", "frame_bg", "frame_bg_hovered", "frame_bg_active", "input_text_cursor", "text_selected_bg", "border" }
+local CLEAR = { 0, 0, 0, 0 }
 local HOLD_MS, EVERY_MS = 380, 60
 
 local clicked, right, down = false, false, false
@@ -25,6 +29,35 @@ function Surface.pane(id, x, y, w, h)
     ui.end_window()
     ui.pop_style_var(3)
     return press, over, active
+end
+
+function Surface.field(id, x, y, w, h, size, value)
+    local ui = core.imgui
+    ui.set_next_window_pos(x, y, "always")
+    ui.set_next_window_size(w, h, "always")
+    ui.push_style_var("window_padding", 0, 0)
+    ui.push_style_var("window_border_size", 0)
+    ui.push_style_var("window_min_size", 1, 1)
+    ui.push_style_var("frame_padding", 0, (h - size) / 2)
+    ui.push_style_var("frame_border_size", 0)
+    for _, name in ipairs(HIDDEN) do ui.push_style_color(name, CLEAR) end
+    ui.push_font_size(size)
+    local text, active, over = value, false, false
+    if ui.begin_window("##coinflow_" .. id, FIELD) then
+        ui.set_next_item_width(w)
+        local changed, typed = ui.input_text("##text", value, { auto_select_all = true })
+        if changed then text = typed end
+        active, over = ui.is_item_active(), ui.is_item_hovered()
+    end
+    ui.end_window()
+    ui.pop_font_size()
+    ui.pop_style_color(#HIDDEN)
+    ui.pop_style_var(5)
+    return text, active, over
+end
+
+function Surface.covered()
+    return pop ~= nil
 end
 
 function Surface.begin(x, y, w, h, now)

@@ -159,7 +159,7 @@ function on_render()
     end
     local main = Pen.new(p, k, x + 24 * k, y + 64 * k)
     Hero.draw(main, th, now)
-    Picker.draw(Pen.new(p, k, x + 24 * k, y + 530 * k), th, dt)
+    Picker.draw(Pen.new(p, k, x + 24 * k, y + 530 * k), th, dt, now)
     Side.draw(Pen.new(p, k, x + 816 * k, y + 64 * k), th, now)
     Hero.keypad(main, th)
 end

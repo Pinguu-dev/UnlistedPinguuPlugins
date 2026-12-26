@@ -3,6 +3,7 @@ local Deal = require("deal")
 local Dealer = require("dealer")
 local Pen = require("pen")
 local Art = require("art")
+local Surface = require("surface")
 
 local Picker = { tab = "mine", query = "" }
 
@@ -13,31 +14,57 @@ local LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 local TABS = { { "mine", "My items", "package" }, { "stars", "Favourites", "sparkles" }, { "again", "Again", "clock" }, { "popular", "Popular", "coins" }, { "rising", "Rising", "chevron-right" } }
 local GOLD = { 255, 206, 92, 255 }
 
-local scroll, glide = 0, 0
+local scroll, glide, typing = 0, 0, false
 local found, letters, found_for, found_rev = {}, {}, nil, -1
+
+local function starts(low, part)
+    if low:sub(1, #part) == part then return true end
+    local at = low:find(part, 2, true)
+    while at do
+        if low:sub(at - 1, at - 1):find("[%s%(]") then return true end
+        at = low:find(part, at + 1, true)
+    end
+    return false
+end
+
+local function matches(low, parts)
+    for _, part in ipairs(parts) do
+        if not starts(low, part) then return false end
+    end
+    return true
+end
+
+local function by_volume(a, b)
+    if a.volume ~= b.volume then return a.volume > b.volume end
+    return a.name < b.name
+end
 
 local function search()
     if found_for == Picker.query and found_rev == Market.rev then return end
     found_for, found_rev = Picker.query, Market.rev
     found, letters = {}, {}
-    local q = Picker.query:lower()
+    local q = Picker.query:lower():gsub("['’]", ""):gsub("^%s+", "")
+    local parts = {}
+    for part in q:gmatch("%S+") do parts[#parts + 1] = part end
     for _, it in ipairs(Market.list) do
-        local at, hit = 1, false
+        local at = 1
         while at do
             if it.low:sub(at, at + #q - 1) == q then
-                hit = true
                 local c = it.low:sub(at + #q, at + #q)
                 if c ~= "" then letters[c:upper()] = true end
             end
             local _, e = it.low:find("[%s%(]+", at)
             at = e and e < #it.low and e + 1 or nil
         end
-        if hit then found[#found + 1] = it end
+        if matches(it.low, parts) then found[#found + 1] = it end
     end
-    table.sort(found, function(a, b)
-        if a.volume ~= b.volume then return a.volume > b.volume end
-        return a.name < b.name
-    end)
+    if #found == 0 then
+        local whole = table.concat(parts, " ")
+        for _, it in ipairs(Market.list) do
+            if it.low:find(whole, 1, true) then found[#found + 1] = it end
+        end
+    end
+    table.sort(found, by_volume)
 end
 
 local function refs(ids)
@@ -47,7 +74,7 @@ local function refs(ids)
 end
 
 local function content()
-    if Picker.query ~= "" then return found, "item" end
+    if Picker.query:find("%S") then return found, "item" end
     if Picker.tab == "mine" then return Market.mine, "mine" end
     if Picker.tab == "stars" then return refs(Deal.favourites), "item" end
     if Picker.tab == "again" then return Deal.again, "pair" end
@@ -61,13 +88,47 @@ local function open(tab)
     Picker.tab, Picker.query, scroll = tab, "", 0
 end
 
-local function tabs(pen, th)
+local function box(pen, x, th, now)
+    local w, h = 780 - x, 30
+    local px, py, k = pen.x + (x + 32) * pen.k, pen.y, pen.k
+    local active, over = false, false
+    if not Surface.covered() then
+        local text
+        text, active, over = Surface.field("search", px, py, (w - 62) * k, h * k, math.floor(14 * k), Picker.query)
+        if text ~= Picker.query then Picker.query, scroll = text, 0 end
+    end
+    if typing and not active and core.imgui.is_key_pressed("enter", false) and Picker.query:find("%S") then
+        search()
+        if found[1] then Deal.pick(found[1].id) end
+    end
+    typing = active
+    pen:rect(x, 0, w, h, { color = { 9, 12, 21, 255 }, rounding = 11, border = alpha((active or over) and th.accent or th.muted, active and 235 or over and 170 or 70), border_width = active and 1.5 or 1 })
+    pen:icon(x + 10, 7.5, "search", 15, active and th.accent or th.text2)
+    local word = Picker.query
+    local limit = w - 68
+    if word == "" and not active then
+        pen:text(x + 32, 6, "Search items", 14, th.muted)
+    else
+        local from = 1
+        while from < #word and pen:width(word:sub(from), 14, "medium") > limit do from = (utf8.offset(word, 2, from) or #word) end
+        local shown = word:sub(from)
+        pen:text(x + 32, 6, shown, 14, th.text, nil, "medium")
+        if active and now % 1000 < 550 then
+            local cx = x + 33 + (shown ~= "" and pen:width(shown, 14, "medium") or 0)
+            pen:line(cx, 7, cx, 23, 1.4, th.accent)
+        end
+    end
+    if word ~= "" and pen:chip(780 - 27, 4, 22, 22, "", { icon = "x", size = 10 }) then Picker.query, scroll = "", 0 end
+end
+
+local function tabs(pen, th, now)
     local x = 0
     for _, t in ipairs(TABS) do
         local w = pen:width(t[2], 13, "medium") + 44
         if pen:chip(x, 0, w, 30, t[2], { on = Picker.tab == t[1] and Picker.query == "", icon = t[3], size = 13 }) then open(t[1]) end
         x += w + 6
     end
+    box(pen, x + 6, th, now)
     local y
     x, y = 0, 38
     for i, g in ipairs(Market.groups) do
@@ -80,9 +141,8 @@ end
 
 local function keys(pen, th)
     local y = 98
-    pen:icon(2, y + 5, "search", 15, th.muted)
     local word = Picker.query
-    local x = 24
+    local x = 2
     for i = 1, #LETTERS do
         local c = LETTERS:sub(i, i)
         local live = letters[c] == true
@@ -93,11 +153,7 @@ local function keys(pen, th)
         x += 21.5
     end
     if pen:chip(x + 4, y + 1, 48, 24, "space", { size = 11, off = not letters[" "] }) then Picker.query = word .. " " end
-    if word ~= "" then
-        pen:text(x + 62, y + 5, pen:fit(word:sub(1, 1) .. word:sub(2):lower(), 78, 14, "semibold"), 14, th.accent, nil, "semibold")
-        if pen:chip(728, y + 1, 24, 24, "", { icon = "chevron-left", size = 11 }) then Picker.query, scroll = word:sub(1, -2), 0 end
-        if pen:chip(756, y + 1, 24, 24, "", { icon = "x", size = 11 }) then Picker.query, scroll = "", 0 end
-    end
+    if word ~= "" and pen:chip(x + 58, y + 1, 30, 24, "", { icon = "chevron-left", size = 11 }) then Picker.query, scroll = word:sub(1, (utf8.offset(word, -1) or 1) - 1), 0 end
 end
 
 local function item(pen, it, kind, x, y, th)
@@ -167,7 +223,7 @@ local function grid(pen, th, dt)
     glide += (scroll - glide) * (th.reduce_motion and 1 or 1 - math.exp(-dt / 45))
     if math.abs(scroll - glide) < 0.02 then glide = scroll end
     if #list == 0 then
-        pen:text(390, GRID_Y + 96, Market.priced and (EMPTY[Picker.tab] or "Nothing here right now.") or "Loading prices", 14, th.muted, "center")
+        pen:text(390, GRID_Y + 96, Picker.query:find("%S") and "Nothing matches your search." or Market.priced and (EMPTY[Picker.tab] or "Nothing here right now.") or "Loading prices", 14, th.muted, "center")
         return
     end
     local first = math.floor(glide + 0.5)
@@ -198,12 +254,13 @@ local function bulk(pen, th)
 end
 
 function Picker.reset()
-    Picker.query, scroll, glide = "", 0, 0
+    Picker.query, scroll, glide, typing = "", 0, 0, false
 end
 
-function Picker.draw(pen, th, dt)
+function Picker.draw(pen, th, dt, now)
     search()
-    tabs(pen, th)
+    tabs(pen, th, now)
+    search()
     keys(pen, th)
     grid(pen, th, dt)
     bulk(pen, th)
