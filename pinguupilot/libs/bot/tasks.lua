@@ -33,6 +33,7 @@ function Tasks.reset()
     Tasks.waiting = {}
     Tasks.path_fails = {}
     Tasks.note = nil
+    Tasks.forget_returns()
 end
 
 function Tasks.path_blocked(note)
@@ -261,6 +262,34 @@ end
 local MIN_HOLD_MS = 4000
 local YIELDS = { cleanup = true, monster = true, chest = true, scout = true, prepare = true, standalone = true }
 
+local RETURN_MS = 60000
+local STAY_MS, STAY_MAX_MS = 15000, 60000
+local STAY_FACTOR = 4
+local STAY_FAR = 60
+local left = {}
+
+function Tasks.forget_returns()
+    left = {}
+end
+
+local function staying(cur, best, now)
+    local l = left[cur.key]
+    return l ~= nil and l.stay_until ~= nil and now < l.stay_until and (cur.straight or 0) > STAY_FAR and best.score < cur.score * STAY_FACTOR
+end
+
+local function switch(cur, best, now)
+    if (cur.straight or 0) > STAY_FAR and (best.straight or 0) > STAY_FAR then
+        local old = left[cur.key]
+        left[cur.key] = { at = now, times = old and now - old.at < RETURN_MS and old.times or 0 }
+        local back = left[best.key]
+        if back and now - back.at < RETURN_MS then
+            back.times += 1
+            back.stay_until = now + math.min(STAY_MAX_MS, STAY_MS * 2 ^ (back.times - 1))
+        end
+    end
+    return take(best, now)
+end
+
 function Tasks.choose(list)
     local now = core.get_update_time()
     local cur = Tasks.current
@@ -275,7 +304,7 @@ function Tasks.choose(list)
     end
     if cur then
         local fresh = find(list, cur.key)
-        if not fresh then return take(best, now) end
+        if not fresh then return best and switch(cur, best, now) or take(best, now) end
         if fresh ~= cur then
             for k, v in pairs(fresh) do
                 if k ~= "state" and k ~= "chosen_at" then cur[k] = v end
@@ -283,7 +312,7 @@ function Tasks.choose(list)
             cur.unreachable = fresh.unreachable
         end
         local held = now - (cur.chosen_at or 0) < MIN_HOLD_MS
-        if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt) or (not held and best.score > cur.score * SWITCH_MARGIN)) then return take(best, now) end
+        if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt) or (not held and best.score > cur.score * SWITCH_MARGIN and not staying(cur, best, now))) then return switch(cur, best, now) end
         return cur
     end
     return take(best, now)

@@ -363,6 +363,59 @@ local function draw_breach(theme, b)
     panel:canvas(40, function(p) draw_numbers(p, theme, cells) end)
 end
 
+local AT_PIT_MS = 2000
+
+function O.abyss_cells(theme, a, clock)
+    local here = a.at ~= nil and clock - a.at < AT_PIT_MS
+    local note = a.boss_waits and "the boss waits" or nil
+    if a.total == 0 then
+        note = "none found yet"
+    elseif a.given_up > 0 then
+        note = a.given_up .. " did not close"
+    end
+    return {
+        { "pits closed", a.closed .. " / " .. a.total, theme.success },
+        { "monsters left", here and tostring(a.left) or "-", here and a.left > 0 and theme.error or nil },
+        { "wave", here and a.wave > 0 and tostring(a.wave) or "-" },
+        { "troves", tostring(a.troves), theme.warning },
+    }, note
+end
+
+local function draw_abyss(theme, a, clock)
+    local cells, note = O.abyss_cells(theme, a, clock)
+    caption(theme, "Abysses", note)
+    panel:canvas(40, function(p) draw_numbers(p, theme, cells) end)
+end
+
+local function plural(n, one, many)
+    return n .. " " .. (n == 1 and one or many)
+end
+
+function O.ritual_cells(theme, r, clock)
+    local note = nil
+    if r.left_at and clock - r.left_at < AT_PIT_MS then
+        note = plural(r.left, "enemy", "enemies") .. " in the circle"
+    elseif r.total == 0 then
+        note = "none found yet"
+    elseif r.left_out > 0 then
+        note = plural(r.left_out, "altar", "altars") .. " left out"
+    elseif r.boss_waits then
+        note = "the boss waits"
+    end
+    return {
+        { "altars done", r.done .. " / " .. r.total, theme.success },
+        { "tribute", r.tribute and short_number(r.tribute) or "-" },
+        { "bought", r.bought > 0 and money(r.value, r.value_ex) or "-", theme.warning },
+        { "deferred", tostring(r.saved or r.deferred) },
+    }, note
+end
+
+local function draw_ritual(theme, r, clock)
+    local cells, note = O.ritual_cells(theme, r, clock)
+    caption(theme, "Rituals", note)
+    panel:canvas(40, function(p) draw_numbers(p, theme, cells) end)
+end
+
 local function draw_session(theme, clock)
     local cells, time = session_cells(theme, clock)
     caption(theme, "Since the start", time)
@@ -400,6 +453,8 @@ function O.render(theme)
         panel:canvas(38, function(p) draw_map(p, theme, m, clear and clear.explored() or 0) end)
         if m.runes and m.runes.count > 0 then draw_runes(theme, m.runes) end
         if m.breach and m.breach.total > 0 then draw_breach(theme, m.breach) end
+        if m.abyss and (m.abyss.goal or m.abyss.total > 0) then draw_abyss(theme, m.abyss, clock) end
+        if m.ritual then draw_ritual(theme, m.ritual, clock) end
         if full then
             update_goals(m, clock)
             local list = checklist(m)

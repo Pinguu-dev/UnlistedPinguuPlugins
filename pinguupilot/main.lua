@@ -563,6 +563,7 @@ local function attackable(row)
     if e:is_alive() == false or e:is_hostile() == false then return false end
     if e:is_targetable() ~= true then return false end
     if e:cannot_be_damaged() == true then return false end
+    if require("bot.immune").skip(row) then return false end
     return true
 end
 

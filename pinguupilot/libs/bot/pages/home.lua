@@ -1,5 +1,6 @@
 local Bot = require("bot.init")
 local Store = require("bot.store")
+local Favours = require("bot.favours")
 local Tasks = require("bot.tasks")
 local W = require("bot.widgets")
 local Parts = require("bot.parts")
@@ -60,7 +61,7 @@ local function leave_card(c, cl)
             W.toggle(cl, "town_when_full", "Stash and come back", "Off = the map is over")
         end)
         kit.separator()
-        W.toggle(c.movement, "continuous", "Start by itself", "In the game and again 3 minutes after an error. The start/stop key turns this off")
+        W.toggle(c.movement, "continuous", "Start by itself", "In the game and again 3 minutes after an error. Maps also run without a tablet when yours are used up. The start/stop key turns this off")
     end)
 end
 
@@ -116,6 +117,7 @@ function H.draw(theme)
     kit.columns({ 1, 1 }, function(col)
         if col == 1 then
             map_card(theme)
+            Favours.card(6)
             overlay_card(c.overlay)
             event_card()
         else

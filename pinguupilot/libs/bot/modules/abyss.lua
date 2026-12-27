@@ -1,4 +1,6 @@
 local Move = require("bot.move")
+local Store = require("bot.store")
+local Act = require("bot.act")
 
 local M = {
     id = "abyss",
@@ -32,8 +34,24 @@ local STATE_ACTIVE, STATE_SPAWNING = 1, 2
 local SPIRE_DESTROYED = 2
 local PIT_REACHED = 50
 local PIT_RANGE = 200
-local PIT_PATROL_RADIUS = 100
-local PIT_PATROL_TIMEOUT = 10000
+local PIT_CLEAR_RANGE = 120
+local PIT_NEAR = 30
+local PIT_OPEN_MS = 15000
+local PATROL_RINGS = { 50, 100 }
+local PATROL_POINTS = 8
+local PIT_PATROL_TIMEOUT = 35000
+local PIT_REST_MS = 30000
+local PIT_RESTS = 2
+local PIT_UNREAD_RANGE = 100
+local MOB_REST_MS = 10000
+local NO_DAMAGE_MS = 4000
+local WAVE_GAP_MS = 1000
+local REACH_KEEP_MS = 20000
+local SEARCH_NEAR = 23
+local SEARCH_KEEP_MS = 45000
+local SEARCH_EVERY_MS = 1500
+local PENDING_MS = 5000
+local BOSS_TIME_MS = 120000
 local CHEST_WAIT_TIMEOUT_MS = 7500
 local TRANSITION_REACHED = 30
 local FINAL_CHEST_LOOT_CAP_MS = 5000
@@ -47,7 +65,7 @@ local pending = nil
 local st = nil
 
 local function fresh()
-    return { ignored_pits = {}, chest_wait = {}, reach = {}, zone = { last_action = nil } }
+    return { searched = {}, search_at = -math.huge, rests = {}, rest_till = {}, pits = {}, chest_wait = {}, reach = {}, zone = { last_action = nil } }
 end
 st = fresh()
 
@@ -133,6 +151,48 @@ local function attackable(e)
     return not (okD and immune == true)
 end
 
+local function farming()
+    return Store.module("device").strategy == "Abyss Farmer" and Store.cfg().strategy ~= "Story"
+end
+
+local function rest_pit(id, now, why)
+    local n = (st.rests[id] or 0) + 1
+    st.rests[id] = n
+    st.rest_till[id] = n > PIT_RESTS and math.huge or now + PIT_REST_MS
+    core.log("Bot: abyss pit " .. tostring(id) .. " does not close (" .. why .. "), " .. (n > PIT_RESTS and "leaving it" or "coming back later"))
+end
+
+local function summary(ctx)
+    local map = ctx.bot.map
+    if not map then return nil end
+    if not map.abyss then map.abyss = { total = 0, closed = 0, given_up = 0, troves = 0, left = 0, wave = 0 } end
+    return map.abyss
+end
+
+local function note_pit(ctx, id, p, s)
+    local known = st.pits[id]
+    if not known then
+        known = {}
+        st.pits[id] = known
+    end
+    known.x, known.y = p.x, p.y
+    if s ~= nil and s ~= known.state then
+        core.log(string.format("Bot: abyss pit %s at %d,%d: state %s -> %s", tostring(id), p.x, p.y, tostring(known.state), tostring(s)))
+        known.state = s
+    end
+    local a = summary(ctx)
+    if not a then return end
+    a.total, a.closed, a.given_up = 0, 0, 0
+    for pit_id, pit in pairs(st.pits) do
+        a.total += 1
+        if pit.state and pit.state ~= STATE_ACTIVE and pit.state ~= STATE_SPAWNING and pit.state ~= 0 then
+            a.closed += 1
+        elseif st.rest_till[pit_id] == math.huge then
+            a.given_up += 1
+        end
+    end
+end
+
 local function objective_open()
     local ok, list = pcall(core.league.get_objectives, { which = "all" })
     if not ok or type(list) ~= "table" then return false end
@@ -142,10 +202,31 @@ local function objective_open()
     return false
 end
 
+local function searched(ctx, cell)
+    if ctx.tasks.blacklist["abyss_search:" .. cell.x .. "," .. cell.y] then return true end
+    for _, p in ipairs(st.searched) do
+        if Move.dist(p, cell) < SEARCH_NEAR then return true end
+    end
+    return false
+end
+
 local function frontier(ctx)
+    local held = st.search
+    if held and ctx.now - held.at < SEARCH_KEEP_MS and not searched(ctx, held) then return held end
+    st.search = nil
+    if ctx.now - st.search_at < SEARCH_EVERY_MS then return nil end
+    st.search_at = ctx.now
     local ok, f = pcall(core.nav.find_frontier, "minimap", { from = { x = ctx.pos.x, y = ctx.pos.y }, links = true })
-    if ok and type(f) == "table" and f.cell then return f end
-    return nil
+    if ok and type(f) == "table" and f.cell and not searched(ctx, f.cell) then
+        st.search = { x = f.cell.x, y = f.cell.y, at = ctx.now }
+        st.search_at = -math.huge
+    end
+    return st.search
+end
+
+local function map_explored_by_clear(ctx)
+    local clear = ctx.bot.by_id and ctx.bot.by_id.clear
+    return clear ~= nil and ctx.bot.enabled(clear) and clear.exploring(ctx)
 end
 
 function M.on_area(area)
@@ -165,23 +246,38 @@ local function add(out, t)
     out[#out + 1] = t
 end
 
+local function pit_reachable(ctx, id, p)
+    local c = st.reach[id]
+    if not c then
+        c = { at = -math.huge, yes_at = -math.huge }
+        st.reach[id] = c
+    end
+    if ctx.now - c.at > 2000 then
+        c.at = ctx.now
+        local okR, r = pcall(core.nav.is_reachable, { x = p.x, y = p.y }, 15)
+        if okR and r == true then c.yes_at = ctx.now end
+    end
+    return ctx.now - c.yes_at < REACH_KEEP_MS
+end
+
 local function propose_pits(ctx, out)
     local any = false
-    for _, e in ipairs(core.object_manager.get_entities({ path_prefix = PIT_PATH }) or {}) do
-        local id, p = e:get_id(), e:get_position()
-        if id and p and not st.ignored_pits[id] then
-            local s = pit_state(e)
-            if s == STATE_ACTIVE or (s == STATE_SPAWNING and not portal_spawned(p)) then
-                local c = st.reach[id]
-                if not c or ctx.now - c.at > 2000 then
-                    local okR, r = pcall(core.nav.is_reachable, { x = p.x, y = p.y }, 15)
-                    c = { at = ctx.now, ok = okR and r == true }
-                    st.reach[id] = c
-                end
-                if c.ok then
+    local farm = farming()
+    for _, e in ipairs(core.object_manager.get_entities({ path_prefix = PIT_PATH, sleeping = true }) or {}) do
+        local id, p = e:get_id(), Act.position(e)
+        local s = id and p and pit_state(e)
+        if id and p then note_pit(ctx, id, p, s) end
+    end
+    for id, p in pairs(st.pits) do
+        if (st.rest_till[id] or 0) <= ctx.now then
+            local s = p.state
+            local unread = s == nil and Move.dist(ctx.pos, p) > PIT_UNREAD_RANGE
+            if unread or s == STATE_ACTIVE or (s == STATE_SPAWNING and not portal_spawned(p)) then
+                if pit_reachable(ctx, id, p) then
                     any = true
                     add(out, {
                         key = "abyss_pit:" .. id, kind = "abyss_pit", label = "Abyss pit", entity_id = id, cell = p,
+                        data = { x = p.x, y = p.y }, repeatable = true, collect = farm,
                         score = ctx.score(100, ctx.priority("abyss"), Move.dist(ctx.pos, p)),
                     })
                 end
@@ -409,7 +505,13 @@ local function propose_zone(ctx, out, mc, zone)
     add(out, { key = "abyss_exit", kind = "abyss_exit", label = "Leaving the Abyss zone", cell = { x = ctx.pos.x, y = ctx.pos.y }, collect = true, repeatable = true, score = 20 })
 end
 
-function M.propose(ctx, out)
+function M.before_boss(ctx)
+    if not farming() or ctx.now - (st.pending_at or -math.huge) > PENDING_MS then return false end
+    local minutes, map = ctx.bot.time_limit(), ctx.bot.map
+    return minutes <= 0 or map == nil or ctx.now - map.started < minutes * 60000 - BOSS_TIME_MS
+end
+
+local function propose(ctx, out)
     local mc = ctx.mcfg(M.id)
     local zone = zone_of(ctx.area)
     local pits = false
@@ -420,41 +522,127 @@ function M.propose(ctx, out)
         propose_zone(ctx, out, mc, zone)
         return
     end
-    if mc.explore and not pits then
+    if (mc.explore or farming()) and not pits then
         st.obj_at = st.obj_at or -math.huge
         if ctx.now - st.obj_at > 2000 then
             st.obj_at = ctx.now
             st.obj_open = objective_open()
         end
-        if st.obj_open then
+        if st.obj_open and map_explored_by_clear(ctx) then
+            st.search, st.pending_at = nil, ctx.now
+        elseif st.obj_open then
             local f = frontier(ctx)
             if f then
                 add(out, {
-                    key = "abyss_search:" .. tostring(f.id), kind = "abyss_move", label = "Exploring for Abyss", cell = f.cell,
-                    data = { near = 23 }, repeatable = true, score = ctx.score(100, ctx.priority("abyss_explore"), Move.dist(ctx.pos, f.cell)),
+                    key = "abyss_search:" .. f.x .. "," .. f.y, kind = "abyss_move", label = "Exploring for Abyss", cell = f, collect = farming(),
+                    data = { near = SEARCH_NEAR, search = true }, repeatable = true, score = ctx.score(100, ctx.priority("abyss_explore"), Move.dist(ctx.pos, f)),
                 })
             end
         end
     end
 end
 
-local function patrol_point(s, center, ctx)
+local function count_wave(ctx, s, left)
+    local a = summary(ctx)
+    if not a then return end
+    if left > 0 and (s.wave or 0) == 0 or left > 0 and s.empty_at and ctx.now - s.empty_at > WAVE_GAP_MS then s.wave = (s.wave or 0) + 1 end
+    if left > 0 then s.empty_at = nil else s.empty_at = s.empty_at or ctx.now end
+    a.left, a.wave, a.at = left, s.wave or 0, ctx.now
+end
+
+function M.propose(ctx, out)
+    local first = #out + 1
+    propose(ctx, out)
+    for i = first, #out do
+        if not ctx.tasks.blacklist[out[i].key] and not ctx.tasks.done[out[i].key] then
+            st.pending_at = ctx.now
+            break
+        end
+    end
+    if farming() and not zone_of(ctx.area) then
+        local a = summary(ctx)
+        if a then a.goal, a.boss_waits = true, M.before_boss(ctx) end
+    end
+end
+
+local function patrol_point(s, center)
     s.patrol_i = s.patrol_i or 0
-    for _ = 1, 8 do
-        local a = (s.patrol_i % 8) * math.pi / 4
-        local x, y = center.x + math.cos(a) * PIT_PATROL_RADIUS, center.y + math.sin(a) * PIT_PATROL_RADIUS
-        local okW, c = pcall(core.nav.find_walkable_cell, x, y, 30, { reachable = true })
+    while s.patrol_i < #PATROL_RINGS * PATROL_POINTS do
+        local radius = PATROL_RINGS[math.floor(s.patrol_i / PATROL_POINTS) + 1]
+        local a = (s.patrol_i % PATROL_POINTS) * 2 * math.pi / PATROL_POINTS
+        local okW, c = pcall(core.nav.find_walkable_cell, center.x + math.cos(a) * radius, center.y + math.sin(a) * radius, 20, { reachable = true })
         if okW and type(c) == "table" and c.x then return { x = c.x, y = c.y } end
-        s.patrol_i = s.patrol_i + 1
+        s.patrol_i += 1
     end
     return nil
+end
+
+local function pit_target(ctx, s, center)
+    local abyss, ad, other, od, left = nil, math.huge, nil, math.huge, 0
+    for _, r in ipairs(require("snapshot").threats({ range = PIT_RANGE + Move.dist(ctx.pos, center), limit = 60 }) or {}) do
+        if r.id and r.entity and (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id)
+            and (s.skip[r.id] or 0) <= ctx.now then
+            local from_pit, d = Move.dist(r, center), Move.dist(r, ctx.pos)
+            local own = path_of(r.entity):sub(1, #MONSTER_PREFIX) == MONSTER_PREFIX
+            if from_pit < (own and PIT_RANGE or PIT_CLEAR_RANGE) then left += 1 end
+            if own and from_pit < PIT_RANGE and d < ad and attackable(r.entity) then
+                abyss, ad = r, d
+            elseif not own and from_pit < PIT_CLEAR_RANGE and d < od and attackable(r.entity) then
+                other, od = r, d
+            end
+        end
+    end
+    if abyss then return abyss, "killing Abyss monsters", left end
+    return other, "clearing around the Abyss", left
+end
+
+local function fight_pit(task, ctx, s, mob, what)
+    local reach = ctx.pilot.reach() * 0.7
+    if s.mob ~= mob.id or not s.mob_hp or (mob.health_percent or 100) < s.mob_hp then
+        s.mob, s.mob_hp, s.mob_at = mob.id, mob.health_percent or 100, ctx.now
+    end
+    if Move.dist(ctx.pos, mob) > reach then
+        s.mob_at = ctx.now
+        local res = Move.to(ctx, { x = mob.x, y = mob.y }, task.key .. ":mob:" .. mob.id, { near = reach })
+        if res == "fail" then s.skip[mob.id] = ctx.now + MOB_REST_MS end
+        return "running", what
+    end
+    if ctx.now - s.mob_at > NO_DAMAGE_MS then
+        s.mob_at = ctx.now
+        if s.closer == mob.id or Move.dist(ctx.pos, mob) <= 10 then
+            s.skip[mob.id], s.closer = ctx.now + MOB_REST_MS, nil
+        else
+            s.closer = mob.id
+        end
+    end
+    if s.closer == mob.id then
+        if Move.to(ctx, { x = mob.x, y = mob.y }, task.key .. ":close:" .. mob.id, { near = 8 }) == "fail" then s.skip[mob.id] = ctx.now + MOB_REST_MS end
+    else
+        Move.circle(ctx, { x = mob.x, y = mob.y }, reach)
+    end
+    return "running", what
 end
 
 local function run_pit(task, ctx)
     local s = task.state
     local pit = core.object_manager.get_entity(task.entity_id)
-    local center = pit and pit:get_position()
-    if not pit or not center or not pit_active(pit) then return "done", "pit closed" end
+    local center = pit and Act.position(pit) or task.data
+    local state = pit and pit_state(pit)
+    if state == nil then
+        if Move.dist(ctx.pos, center) <= PIT_REACHED then
+            if ctx.now - (s.unread_at or ctx.now) > 3000 then
+                rest_pit(task.entity_id, ctx.now, "nothing to read")
+                return "done", "no pit here"
+            end
+            s.unread_at = s.unread_at or ctx.now
+            return "running", "looking at the Abyss"
+        end
+        local res, why = Move.to(ctx, center, task.key, { near = PIT_REACHED - 2 })
+        if res == "fail" then return "fail", why end
+        return "running", "walking to the Abyss"
+    end
+    if not pit_active(pit) then return "done", "pit closed" end
+    s.skip = s.skip or {}
     if not s.reached then
         if Move.dist(ctx.pos, center) > PIT_REACHED then
             local res, why = Move.to(ctx, center, task.key, { near = PIT_REACHED - 2 })
@@ -464,37 +652,31 @@ local function run_pit(task, ctx)
         s.reached = true
         s.last_action = ctx.now
     end
-    local best = nil
-    for _, r in ipairs(require("snapshot").threats({ range = PIT_RANGE + Move.dist(ctx.pos, center), limit = 40 }) or {}) do
-        if r.id and r.entity and (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id)
-            and Move.dist(r, center) < PIT_RANGE and path_of(r.entity):sub(1, #MONSTER_PREFIX) == MONSTER_PREFIX then
-            if not best or (r.distance or 0) < (best.distance or 0) then best = r end
-        end
+    local mob, what, left = pit_target(ctx, s, center)
+    count_wave(ctx, s, left)
+    if mob then
+        s.last_action, s.patrol_i, s.patrol_target, s.opening_at = ctx.now, 0, nil, nil
+        return fight_pit(task, ctx, s, mob, what)
     end
-    if best then
-        s.last_action = ctx.now
-        local reach = ctx.pilot.reach() * 0.7
-        if (best.distance or 0) > reach then
-            local res, why = Move.to(ctx, { x = best.x, y = best.y }, task.key .. ":mob:" .. best.id, { near = reach })
-            if res == "fail" then return "running", "abyss monster out of reach: " .. tostring(why) end
-        else
-            Move.circle(ctx, { x = best.x, y = best.y }, reach)
-        end
-        return "running", "killing Abyss monsters"
-    end
-    if #transitions() == 0 then
-        if ctx.now - (s.last_action or ctx.now) >= PIT_PATROL_TIMEOUT then
-            st.ignored_pits[task.entity_id] = true
-            core.log("Bot: ignoring abyss pit " .. tostring(task.entity_id) .. " (timeout)")
-            return "done", "pit timed out"
+    if not portal_spawned(center) then
+        if state == STATE_SPAWNING then
+            s.opening_at = s.opening_at or ctx.now
+            if ctx.now - s.opening_at < PIT_OPEN_MS then
+                s.last_action = ctx.now
+                Move.to(ctx, center, task.key .. ":open", { near = PIT_NEAR })
+                return "running", "waiting for the pit to open"
+            end
         end
         local target = s.patrol_target
         if not target or Move.dist(ctx.pos, target) <= 6 then
             if target then s.patrol_i = (s.patrol_i or 0) + 1 end
-            target = patrol_point(s, center, ctx)
+            target = patrol_point(s, center)
             s.patrol_target = target
         end
-        if not target then return "running", "waiting at the Abyss" end
+        if not target or ctx.now - (s.last_action or ctx.now) >= PIT_PATROL_TIMEOUT then
+            rest_pit(task.entity_id, ctx.now, "no more monsters around it")
+            return "done", "pit does not close"
+        end
         local res = Move.to(ctx, target, task.key .. ":patrol:" .. tostring(s.patrol_i), { near = 5 })
         if res == "fail" then
             s.patrol_i = (s.patrol_i or 0) + 1
@@ -525,7 +707,10 @@ function M.run(task, ctx)
         local near = task.data and task.data.near or 10
         local res, why = Move.to(ctx, task.cell, task.key, { near = near })
         if res == "fail" then return "fail", why end
-        if res == "arrived" then return "done", "reached" end
+        if res == "arrived" then
+            if task.data and task.data.search then st.searched[#st.searched + 1] = { x = task.cell.x, y = task.cell.y } end
+            return "done", "reached"
+        end
         return "running", "moving"
     end
     local e = core.object_manager.get_entity(task.entity_id)
@@ -552,7 +737,11 @@ function M.run(task, ctx)
         return "running", "waiting for the chest"
     end
     if k == "abyss_chest" then
-        if e:is_opened() == true then return "done", "opened" end
+        if e:is_opened() == true then
+            local a = ctx.bot.map and ctx.bot.map.abyss
+            if a then a.troves += 1 end
+            return "done", "opened"
+        end
         local res, why = ctx.act.interact(ctx, e, task.key)
         if res == "fail" then return "fail", why end
         if res == "sent" then

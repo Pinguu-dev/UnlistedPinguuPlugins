@@ -259,13 +259,18 @@ function Act.interact(ctx, entity, key, opts)
     return "waiting"
 end
 
+local PICK_RANGE = 14
+local PICK_FROM_EDGE = 30
+
 function Act.pickup(ctx, entity, key)
     local p = Act.position(entity)
     if not p then return "fail", "gone" end
-    if Move.dist(ctx.pos, p) > 14 then
+    local d = Move.dist(ctx.pos, p)
+    if d > PICK_RANGE then
         local st, why = Move.to(ctx, p, key, { near = 10 })
         if st == "fail" then return "fail", why end
-        return "moving"
+        if st ~= "arrived" then return "moving" end
+        if d > PICK_FROM_EDGE then return "fail", string.format("no_way, the way ends %.0f cells before it", d) end
     end
     if Act.every("pickup:" .. key, 450, ctx.now) then
         local ok = Act.send_interact(entity)

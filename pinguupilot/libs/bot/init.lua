@@ -297,6 +297,7 @@ Bot.configure_evade = configure_evade
 Bot.dangers = Dangers
 Dangers.on_change = configure_evade
 
+local Immune = require("bot.immune")
 local ignore = { seen = {}, ignored = {} }
 local IGNORE_GAP_MS = 1000
 local IGNORE_NEAR = 40
@@ -320,6 +321,8 @@ local function update_ignore(now)
     local hp = v and v.life and v.life.max and v.life.max > 0 and (v.life.current / v.life.max) or nil
     local es = v and v.energy_shield and v.energy_shield.max and v.energy_shield.max > 0 and (v.energy_shield.current / v.energy_shield.max) or 0
     if not hp then return end
+    local kind = (rarity == "normal" or rarity == "magic") and Immune.kind(e) or nil
+    if hp > 0 and hp < 0.999 then Immune.was_hurt(kind) end
     local total = hp + es
     local s = ignore.seen[id]
     local okD, d = pcall(e.distance, e)
@@ -330,10 +333,12 @@ local function update_ignore(now)
     end
     s.last = now
     local ig = Store.cfg().ignore
-    if now - s.at >= ig.timer * 1000 then
+    local wait = Immune.wait(kind, ig.timer)
+    if now - s.at >= wait * 1000 then
         if (s.total - total) * 100 <= ig.threshold then
             ignore.ignored[id] = true
-            Bot.event("ignoring " .. tostring(e:get_name() or "monster") .. ": no damage for " .. ig.timer .. " s")
+            if s.total <= total then Immune.unhurt(kind) end
+            Bot.event("ignoring " .. tostring(e:get_name() or "monster") .. ": no damage for " .. wait .. " s")
         else
             ignore.seen[id] = { at = now, last = now, total = total }
         end
@@ -345,7 +350,7 @@ function Bot.ignore(id)
 end
 
 function Bot.is_ignored(id)
-    return ignore.ignored[id] == true
+    return ignore.ignored[id] == true or Immune.has(id)
 end
 
 local engage = { pos = nil, still_at = nil, tid = nil, hp = nil, hp_at = nil }
@@ -776,6 +781,7 @@ end
 function Bot.filter(row)
     if not Bot.running or Bot.phase ~= "map" then return true end
     if row.id and ignore.ignored[row.id] then return false end
+    if Immune.skip(row) then return false end
     local s = Bot.shelter
     if s and core.get_update_time() < s.till and row.x and Move.dist(row, s) > s.r then return false end
     if row.boss ~= true and row.rarity ~= "unique" and row.x and row.y and Move.fenced(row) then return false end
@@ -1135,10 +1141,13 @@ local function story_exit(ctx)
     return story.need_town(ctx) and "inventory full" or nil
 end
 
+local GOAL_MINUTES = { ["Breach Farmer"] = "breach_minutes", ["Abyss Farmer"] = "abyss_minutes" }
+
 function Bot.time_limit()
     local minutes = tonumber(Store.cfg().clearing.time_limit) or 0
     local dm = Store.module("device")
-    if minutes > 0 and dm.strategy == "Breach Farmer" and not Bot.story_on() then minutes = math.max(minutes, tonumber(dm.breach_minutes) or 0) end
+    local own = GOAL_MINUTES[dm.strategy]
+    if minutes > 0 and own and not Bot.story_on() then minutes = math.max(minutes, tonumber(dm[own]) or 0) end
     return minutes
 end
 
@@ -1188,6 +1197,7 @@ local function stat(me, key)
     return ok and type(v) == "number" and v or 0
 end
 
+local EXIT_GAP_MS = 3000
 local exit_state = { bad = {}, sealed_since = nil, blocked_since = nil }
 Bot.relogging = nil
 
@@ -1250,6 +1260,12 @@ local function poll_relog(now)
                 whyS = whyS or "with the enter key"
             end
             if okS or whyS ~= "not_focused" then r.picked = false end
+        end
+        if whyS == "not_focused" then
+            r.at = now
+            Bot.status = "cannot enter the game: another window is in front"
+            log_once("relog_focus", "Bot: relog: waiting for the game window to come to the front")
+            return true
         end
         core.log("Bot: relog: " .. (picked and "entering" or "selecting") .. " " .. r.name .. " -> " .. tostring(okS) .. " " .. tostring(whyS))
         Bot.status = "relogging (entering " .. r.name .. ")"
@@ -1462,7 +1478,7 @@ local CLEAR_BEFORE_PORTAL = 60
 local function enemies_near(range)
     local n = 0
     for _, r in ipairs(require("snapshot").threats({ range = range, limit = 20 }) or {}) do
-        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and ignore.ignored[r.id]) then n += 1 end
+        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and Bot.is_ignored(r.id)) then n += 1 end
     end
     return n
 end
@@ -1504,7 +1520,7 @@ local function exit_map(ctx, reason)
         if not tid then
             local best = nil
             for _, r in ipairs(require("snapshot").threats({ range = CLEAR_BEFORE_PORTAL, limit = 20 }) or {}) do
-                if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and ignore.ignored[r.id]) then
+                if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and Bot.is_ignored(r.id)) then
                     if not best or r.distance < best.distance then best = r end
                 end
             end
@@ -1529,7 +1545,10 @@ local function exit_map(ctx, reason)
         Bot.map.resume = false
         finish_map(reason)
     end
-    if exit_state.asked_map ~= Bot.map then exit_state.asked_map, exit_state.asked_since = Bot.map, ctx.now end
+    if exit_state.asked_map ~= Bot.map or ctx.now - (exit_state.asked_at or -math.huge) > EXIT_GAP_MS then
+        exit_state.asked_map, exit_state.asked_since, exit_state.blocked_since = Bot.map, ctx.now, nil
+    end
+    exit_state.asked_at = ctx.now
     if stat(ctx.me, "disable_player_portals") >= 1 or ctx.now - exit_state.asked_since > 20000 then
         Bot.map.resume = false
         finish_map(reason)
@@ -2034,6 +2053,7 @@ end
 
 function Bot.area_change(area)
     Circle.reset()
+    Immune.on_area()
     local keep = Bot.map and Bot.map.resume and area and (area_kind(area) ~= "map" or area:get_id() == Bot.map.id)
     local sub_switch = Bot.map and not Bot.map.finished and area and area_kind(area) == "map" and (sub_area(area) or (Bot.map.sub and area:get_id() == Bot.map.id))
     Bot.map_new = true
@@ -2112,13 +2132,17 @@ local AUTOSTART_MS = 15000
 local RESTART_MS = 180000
 
 local function keep_running(now)
-    if Bot.running or not Store.cfg().movement.continuous or core.get_stage() ~= core.stage.IN_GAME then
+    local stage = core.get_stage()
+    local ready = stage == core.stage.IN_GAME or Bot.stopped_at ~= nil and (stage == core.stage.CHARACTER_SELECT or stage == core.stage.LOGIN)
+    if Bot.running or not Store.cfg().movement.continuous or not ready then
         remote.idle_at = nil
         return
     end
     remote.idle_at = remote.idle_at or now
     if now - remote.idle_at < (Bot.stopped_at and RESTART_MS or AUTOSTART_MS) then return end
     remote.idle_at = nil
+    Bot.relog_failed = nil
+    login.tries = 0
     Bot.start()
     Bot.event("started by itself (continuous run)")
 end

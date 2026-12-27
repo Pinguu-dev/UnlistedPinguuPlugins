@@ -11,11 +11,12 @@ local A = {}
 
 A.STRATEGIES = {
     "Default", "Biome Farmer", "Citadel Rusher", "Cleansed Farmer", "Corrupted Nexus Rusher", "Deliriousness Farmer", "Atlas Points",
-    "Atlas Progression", "Jade Isles Rusher", "Expedition Farmer", "Ritual Farmer", "Breach Farmer", "Hideout Hunter", "Manual Map Clearer",
+    "Atlas Progression", "Jade Isles Rusher", "Expedition Farmer", "Ritual Farmer", "Breach Farmer", "Abyss Farmer", "Hideout Hunter", "Manual Map Clearer",
 }
 
 A.RITUAL_FARMER = "Ritual Farmer"
 A.BREACH_FARMER = "Breach Farmer"
+A.ABYSS_FARMER = "Abyss Farmer"
 A.HIDEOUT_HUNTER = "Hideout Hunter"
 
 A.TEXT = {
@@ -31,6 +32,7 @@ A.TEXT = {
     ["Expedition Farmer"] = "Progresses the Expedition quest line, then farms Expedition Logbook (or boss subarea) nodes, expands the ocean with logbooks from the stash and runs Ocean/Island maps to reveal more.",
     ["Ritual Farmer"] = "Walks the Atlas to maps with Ritual altars and runs them. When none is close, it runs normal maps with a Ritual tablet.",
     ["Breach Farmer"] = "Runs maps with a Breach and turns every other map into one with Breach tablets. Stays until every Breach is closed.",
+    ["Abyss Farmer"] = "Walks the Atlas to maps with Abysses, the ones overrun by them first, and closes every pit before the boss. Maps on the way get Abyss tablets.",
     ["Hideout Hunter"] = "Walks to Player Hideouts with a reward, uses their beacon, runs every modified map and opens the reward chest. Without a hideout it uncovers new parts of the Atlas until one shows up.",
     ["Manual Map Clearer"] = "Never starts maps. You open and juice the map, the bot walks into your portal and clears it.",
 }
@@ -231,6 +233,7 @@ local function route(nodes, mc, tier, blacklist, is_dest, limit, tiebreak, label
     return path_to(target, dist, origin, by_id, label)
 end
 
+local STALL_KEEP_MS = 60000
 local tiles = { loading = nil, attempts = {} }
 local limits = { load_ms = DEFAULT_LOAD_LIMIT_S * 1000, nodes = DEFAULT_NODE_LIMIT }
 
@@ -262,6 +265,7 @@ end
 local function load_pending(count, now)
     local l = tiles.loading
     if l and l.count == count and now - l.at < limits.load_ms then return true end
+    if l and l.count == count then tiles.stalled = { count = count, at = now } end
     tiles.loading = nil
     return false
 end
@@ -278,6 +282,8 @@ end
 
 local function load_more(count, now)
     if count >= limits.nodes then return false end
+    local s = tiles.stalled
+    if s and s.count == count and now - s.at < STALL_KEEP_MS then return false end
     local ok, r = pcall(core.endgame.load_tiles)
     if ok and type(r) == "table" and r.started == true then
         tiles.loading = { count = count, at = now }
@@ -696,14 +702,13 @@ local function ritual_farmer(mc, nodes, tier, blacklist, now)
     local near = best_target(nodes, dist, dest, mc.cost_limit or 5)
     if near then
         local start, why = path_to(near, dist, origin, by_id, "Ritual")
-        return start, why, start.id == near.id and "ritual" or "transit"
+        if start then return start, why, start.id == near.id and "ritual" or "transit" end
     end
-    local count = #nodes
-    if load_pending(count, now) or load_more(count, now) then return nil, "loading the Atlas for Ritual maps", "wait" end
+    if sweep(nodes, now) then return nil, "loading the rest of the Atlas, no Ritual map close by", "wait" end
     local far = best_target(nodes, dist, dest)
     if far then
         local start, why = path_to(far, dist, origin, by_id, "Ritual")
-        return start, why, start.id == far.id and "ritual" or "tablet"
+        if start then return start, why, start.id == far.id and "ritual" or "tablet" end
     end
     local ex = expansion(nodes, mc, tier, blacklist, function(n)
         return n.tablet_slots == 0 or (n.state and n.state.attempted) == true
@@ -784,6 +789,57 @@ local function breach_farmer(mc, nodes, tier, blacklist, now)
     local ex = mc.breach_no_water ~= false and expansion(nodes, mc, tier, blacklist, A.is_water) or expansion(nodes, mc, tier, blacklist)
     if ex then return ex, "Breach Farmer: no Breach map in reach, running a normal map", A.breach_role(ex) end
     return nil, "Breach Farmer: no node fits"
+end
+
+local RICH_ABYSS = { "AbyssOverrun", "AbyssFissure", "AbyssDepths" }
+local RICH_BONUS = 1500
+
+function A.is_rich_abyss(n)
+    for _, id in ipairs(RICH_ABYSS) do
+        if has_content(n, id) then return true end
+    end
+    return has_stat(n, "map_abyss_overrun_extra_pits") or has_stat(n, "map_is_abyss_fissure") or has_stat(n, "map_contains_abyss_depths")
+end
+
+function A.is_abyss(n)
+    return has_content(n, "Abyss") or has_stat(n, "map_spawn_abysses") or has_stat(n, "map_atlas_node_has_abyss") or A.is_rich_abyss(n)
+end
+
+function A.abyss_role(n)
+    return A.is_abyss(n) and "abyss" or "tablet"
+end
+
+local function abyss_bonus(n)
+    return A.is_rich_abyss(n) and RICH_BONUS or 0
+end
+
+local function abyss_farmer(mc, nodes, tier, blacklist, now)
+    if Store.module("abyss").enabled == false then
+        return nil, "Abyss Farmer needs the Abyss module, switch it on", "stop"
+    end
+    local skip_attempted = mc.skip_attempted ~= false
+    local function dest(n)
+        local s = n.state or {}
+        if s.completed or s.in_progress or (skip_attempted and s.attempted) or (n.required_tier or 0) > tier then return false end
+        return A.is_abyss(n) and A.allowed(mc, n)
+    end
+    local dist, origin, by_id = search(nodes, mc, tier, blacklist, dest)
+    local near = best_target(nodes, dist, dest, mc.cost_limit or 5, abyss_bonus)
+    if near then
+        local start, why = path_to(near, dist, origin, by_id, "Abyss")
+        if start then return start, why, A.abyss_role(start) end
+    end
+    if sweep(nodes, now) then return nil, "loading the rest of the Atlas, no Abyss map close by", "wait" end
+    local far = best_target(nodes, dist, dest, nil, abyss_bonus)
+    if far then
+        local start, why = path_to(far, dist, origin, by_id, "Abyss")
+        if start then return start, why, A.abyss_role(start) end
+    end
+    local function unwanted(n) return n.tablet_slots == 0 or (n.state and n.state.attempted) == true end
+    local ex = mc.abyss_no_water ~= false and expansion(nodes, mc, tier, blacklist, function(n) return unwanted(n) or A.is_water(n) end)
+        or expansion(nodes, mc, tier, blacklist, unwanted) or expansion(nodes, mc, tier, blacklist)
+    if ex then return ex, "Abyss Farmer: no Abyss map in reach, running a normal map", A.abyss_role(ex) end
+    return nil, "Abyss Farmer: no node fits"
 end
 
 local HIDEOUT_MAPS = 4
@@ -926,6 +982,7 @@ function A.choose(mc, nodes, tier, blacklist)
     if strategy == "Jade Isles Rusher" then return jade_isles(mc, nodes, tier, blacklist, now) end
     if strategy == A.RITUAL_FARMER then return ritual_farmer(mc, nodes, tier, blacklist, now) end
     if strategy == A.BREACH_FARMER then return breach_farmer(mc, nodes, tier, blacklist, now) end
+    if strategy == A.ABYSS_FARMER then return abyss_farmer(mc, nodes, tier, blacklist, now) end
     if strategy == A.HIDEOUT_HUNTER then return hideout_hunter(mc, nodes, tier, blacklist, now) end
     if strategy == "Expedition Farmer" then
         if not EF then return nil, "Expedition Farmer failed to load", "stop" end

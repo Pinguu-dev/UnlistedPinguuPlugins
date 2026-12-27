@@ -3,83 +3,13 @@ local Slice = require("sort.slice")
 
 local Packer = {}
 
-local function itemClass(item)
-    return item.className or "Unknown"
-end
-
-local function itemName(item)
-    return item.name or ""
-end
-
-local function makeComparator(mode)
+local function bySize(before)
     return function(a, b)
-        if mode == "compact" then
-            local areaA, areaB = a.w * a.h, b.w * b.h
-            if areaA ~= areaB then return areaA > areaB end
-            if a.h ~= b.h then return a.h > b.h end
-            if a.w ~= b.w then return a.w > b.w end
-            local ca, cb = itemClass(a), itemClass(b)
-            if ca ~= cb then return ca < cb end
-            if (a.rarity or 0) ~= (b.rarity or 0) then return (a.rarity or 0) > (b.rarity or 0) end
-        elseif mode == "category" then
-            local ca, cb = itemClass(a), itemClass(b)
-            if ca ~= cb then return ca < cb end
-            if (a.rarity or 0) ~= (b.rarity or 0) then return (a.rarity or 0) > (b.rarity or 0) end
-            local areaA, areaB = a.w * a.h, b.w * b.h
-            if areaA ~= areaB then return areaA > areaB end
-            if a.h ~= b.h then return a.h > b.h end
-        elseif mode == "rarity" then
-            if (a.rarity or 0) ~= (b.rarity or 0) then return (a.rarity or 0) > (b.rarity or 0) end
-            local areaA, areaB = a.w * a.h, b.w * b.h
-            if areaA ~= areaB then return areaA > areaB end
-            local ca, cb = itemClass(a), itemClass(b)
-            if ca ~= cb then return ca < cb end
-            if a.h ~= b.h then return a.h > b.h end
-        elseif mode == "ilvl" then
-            if (a.ilvl or 0) ~= (b.ilvl or 0) then return (a.ilvl or 0) > (b.ilvl or 0) end
-            if (a.rarity or 0) ~= (b.rarity or 0) then return (a.rarity or 0) > (b.rarity or 0) end
-            local areaA, areaB = a.w * a.h, b.w * b.h
-            if areaA ~= areaB then return areaA > areaB end
-            local ca, cb = itemClass(a), itemClass(b)
-            if ca ~= cb then return ca < cb end
-        elseif mode == "name" then
-            local na, nb = itemName(a), itemName(b)
-            if na ~= nb then return na < nb end
-            if (a.rarity or 0) ~= (b.rarity or 0) then return (a.rarity or 0) > (b.rarity or 0) end
-            local areaA, areaB = a.w * a.h, b.w * b.h
-            if areaA ~= areaB then return areaA > areaB end
-        else
-            local ca, cb = itemClass(a), itemClass(b)
-            if ca ~= cb then return ca < cb end
-            if (a.rarity or 0) ~= (b.rarity or 0) then return (a.rarity or 0) > (b.rarity or 0) end
-            local areaA, areaB = a.w * a.h, b.w * b.h
-            if areaA ~= areaB then return areaA > areaB end
-            if a.h ~= b.h then return a.h > b.h end
-            if a.w ~= b.w then return a.w > b.w end
-        end
-
-        local na, nb = itemName(a), itemName(b)
-        if na ~= nb then return na < nb end
-        return tostring(a.id) < tostring(b.id)
+        local areaA, areaB = a.w * a.h, b.w * b.h
+        if areaA ~= areaB then return areaA > areaB end
+        if a.h ~= b.h then return a.h > b.h end
+        return before(a, b)
     end
-end
-
-local function equivalenceKey(mode, item)
-    local sizeKey = tostring(item.w) .. "x" .. tostring(item.h)
-    if mode == "compact" then
-        return sizeKey
-    elseif mode == "smart" then
-        return sizeKey .. "|" .. itemClass(item)
-    elseif mode == "category" then
-        return sizeKey .. "|" .. itemClass(item) .. "|" .. tostring(item.rarity or 0)
-    elseif mode == "rarity" then
-        return sizeKey .. "|" .. tostring(item.rarity or 0)
-    elseif mode == "ilvl" then
-        return sizeKey .. "|" .. tostring(item.ilvl or 0) .. "|" .. tostring(item.rarity or 0)
-    elseif mode == "name" then
-        return sizeKey .. "|" .. itemName(item)
-    end
-    return sizeKey
 end
 
 local function sortedCopy(items, cmp)
@@ -383,11 +313,11 @@ local function orderForStripAlignment(items, cmp, fillDirection)
     return out
 end
 
-local function stabilizePlacements(items, rawPlacements, sortMode)
+function Packer.stabilize(items, rawPlacements, same)
     local byClass = {}
     for i = 1, #items do
         local item = items[i]
-        local key = equivalenceKey(sortMode, item)
+        local key = same(item)
         local group = byClass[key]
         if group == nil then
             group = { items = {}, slots = {} }
@@ -495,17 +425,10 @@ local function countMovedItems(items, placements)
     return moved
 end
 
-local function scoreLayout(grid, items, placements, cmp, sortMode, fillDirection)
+local function scoreLayout(grid, items, placements, cmp, sortWeight, fillDirection)
     local metrics = grid:computeMetrics()
     local movedCount = countMovedItems(items, placements)
     local invRatio = computeSortInversionRatio(items, placements, cmp, fillDirection)
-
-    local sortWeight = 0
-    if sortMode == "category" or sortMode == "rarity" or sortMode == "ilvl" or sortMode == "name" then
-        sortWeight = 600
-    elseif sortMode == "smart" then
-        sortWeight = 220
-    end
 
     local trailingBonus = (fillDirection == "row_major")
         and (metrics.emptyTrailingRows * 55 + metrics.emptyTrailingCols * 20)
@@ -529,9 +452,9 @@ local RESCUE_KEYS = {
 }
 
 function Packer.pack(width, height, items, locked, options)
-    local sortMode = options.sortMode
+    local weight = options.weight
     local fillDirection = options.fillDirection
-    local cmp = makeComparator(sortMode)
+    local cmp = options.before
 
     local base = Grid.new(width, height)
     for _, l in ipairs(locked) do base:lockRect(l.x, l.y, l.w, l.h) end
@@ -544,7 +467,7 @@ function Packer.pack(width, height, items, locked, options)
         end
         currentPlacements[item.id] = { x = item.x, y = item.y }
     end
-    local currentScore, before = scoreLayout(current, items, currentPlacements, cmp, sortMode, fillDirection)
+    local currentScore, before = scoreLayout(current, items, currentPlacements, cmp, weight, fillDirection)
     local unchanged = { ok = true, placements = currentPlacements, before = before, after = before, moved = 0 }
     if #items == 0 then return unchanged end
 
@@ -558,13 +481,13 @@ function Packer.pack(width, height, items, locked, options)
             ok, raw = pack(grid, order, fillDirection)
         end
         if not ok then return end
-        local placements = stabilizePlacements(items, raw, sortMode)
+        local placements = Packer.stabilize(items, raw, options.same)
         local final = base:clone()
         for _, item in ipairs(items) do
             local pos = placements[item.id]
             if not final:place(item.id, pos.x, pos.y, item.w, item.h) then return end
         end
-        local score, metrics, moved = scoreLayout(final, items, placements, cmp, sortMode, fillDirection)
+        local score, metrics, moved = scoreLayout(final, items, placements, cmp, weight, fillDirection)
         if not best or score > best.score then
             best = { score = score, after = metrics, moved = moved, placements = placements }
         end
@@ -572,7 +495,7 @@ function Packer.pack(width, height, items, locked, options)
 
     local byUser = sortedCopy(items, cmp)
     local byStrip = orderForStripAlignment(items, cmp, fillDirection)
-    local byArea = sortedCopy(items, makeComparator("compact"))
+    local byArea = sortedCopy(items, bySize(cmp))
     try(packMaxRects, "bssf", byUser)
     try(packMaxRects, "baf", byUser)
     try(packContactScan, nil, byUser)

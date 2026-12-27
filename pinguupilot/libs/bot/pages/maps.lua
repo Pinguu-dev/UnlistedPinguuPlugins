@@ -1,6 +1,7 @@
 local Bot = require("bot.init")
 local Store = require("bot.store")
 local Atlas = require("bot.atlas")
+local Favours = require("bot.favours")
 local Progression = require("bot.progression")
 local Ways = require("bot.waystones")
 local W = require("bot.widgets")
@@ -28,10 +29,11 @@ local GOALS = {
     ["Expedition Farmer"] = { title = "Expedition", picture = "expedition", text = "Does the quest line, then farms logbooks." },
     ["Ritual Farmer"] = { title = "Ritual", picture = "ritual", text = "Walks to maps with Ritual altars." },
     ["Breach Farmer"] = { title = "Breach", picture = "breach", text = "Opens as many Breaches as it can, with Breach tablets on every map." },
+    ["Abyss Farmer"] = { title = "Abyss", picture = "abyss", text = "Walks to maps with Abysses and closes every pit." },
     ["Hideout Hunter"] = { title = "Player Hideouts", picture = "playerhideout", text = "Walks to Player Hideouts and earns their reward." },
     ["Manual Map Clearer"] = { title = "I open the maps", picture = "portal", text = "Never starts a map, only clears the one you open." },
 }
-local WALK_LIMIT = { ["Biome Farmer"] = true, ["Cleansed Farmer"] = true, [Atlas.RITUAL_FARMER] = true, [Atlas.BREACH_FARMER] = true }
+local WALK_LIMIT = { ["Biome Farmer"] = true, ["Cleansed Farmer"] = true, [Atlas.RITUAL_FARMER] = true, [Atlas.BREACH_FARMER] = true, [Atlas.ABYSS_FARMER] = true }
 local RETRY_COST = { ["Jade Isles Rusher"] = true, ["Atlas Progression"] = true, ["Expedition Farmer"] = true }
 local TABLET_TYPES = { "Any", "Breach", "Ritual", "Delirium", "Expedition", "Abyss", "Overseer", "Irradiated", "Temple" }
 local TABLET_PICTURES = {
@@ -89,6 +91,7 @@ local function ritual_goal(dm)
         W.toggle(dm, "ritual_tablet_natural", "Also on Ritual maps")
         W.toggle(dm, "ritual_tablet_roll", "Improve them first", "Uses crafting currency")
     end)
+    Bot.by_id.ritual.min_value_setting(Store.module("ritual"), W)
 end
 
 local function breach_goal(dm)
@@ -107,6 +110,22 @@ local function breach_goal(dm)
     kit.reveal("breach_hives", dm.breach_hives == true and dm.breach_tablets == true, function()
         W.toggle(dm, "breach_tablet_hive", "Breach tablets there too")
     end)
+end
+
+local function abyss_goal(dm)
+    needs_module("abyss", "Abyss")
+    local am = Store.module("abyss")
+    W.toggle(dm, "abyss_tablets", "Use Abyss tablets", "Each one adds an Abyss to the map")
+    kit.reveal("abyss_tablets", dm.abyss_tablets == true, function()
+        W.number(dm, "abyss_tablet_count", "At most", { min = 1, max = 4, unit = "tablets", detail = "How many fit depends on the mods of the waystone" })
+        W.choice(dm, "abyss_tablet_for", "Best for", Bot.by_id.device.ABYSS_GAINS, "Takes tablets with these mods first, then any Abyss tablet")
+        W.toggle(dm, "abyss_tablet_must", "Never without a tablet", "Off = runs maps without one when they are used up")
+        W.toggle(dm, "abyss_tablet_roll", "Improve them first", "Uses crafting currency")
+        if (dm.tablet_tabs or "") == "" then kit.callout("info", "Choose the stash tab with your tablets under Tablets. Without it only those in your inventory are used.") end
+    end)
+    W.number(dm, "abyss_minutes", "Time for a map", { min = 5, max = 60, unit = "min", detail = "Counts when it is longer than your normal time limit" })
+    W.toggle(dm, "abyss_no_water", "Stay off the water", "Normal maps in Water and Ocean biomes only when no land map is open")
+    W.toggle(am, "enter_depths", "Go into the Abyssal Depths", "Harder, with extra chests at the end")
 end
 
 local function expedition_goal(dm)
@@ -186,6 +205,7 @@ local GOAL_SETTINGS = {
     ["Manual Map Clearer"] = function(dm) W.toggle(dm, "manual_exit", "Leave when the map is done", "Off = waits until you leave yourself") end,
     [Atlas.RITUAL_FARMER] = ritual_goal,
     [Atlas.BREACH_FARMER] = breach_goal,
+    [Atlas.ABYSS_FARMER] = abyss_goal,
     [Atlas.HIDEOUT_HUNTER] = hideout_goal,
 }
 
@@ -217,6 +237,7 @@ local function draw_goals(dm)
             Store.touch()
         end
     end)
+    if dm.strategy == Atlas.RITUAL_FARMER then Favours.card(12, true) end
     kit.columns({ 1, 1 }, function(col)
         if col == 1 then
             goal_settings(dm, GOALS[dm.strategy or "Default"] or { title = tostring(dm.strategy) })

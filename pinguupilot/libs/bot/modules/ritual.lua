@@ -2,6 +2,7 @@ local Move = require("bot.move")
 local Items = require("bot.items")
 local Rules = require("bot.rules")
 local Tasks = require("bot.tasks")
+local Favours = require("bot.favours")
 
 local M = {
     id = "ritual",
@@ -12,7 +13,7 @@ local M = {
     defaults = {
         enabled = true, reroll = true, defer = true, king = true, use_prices = true, priority_rules = {}, ignore_rules = {},
         use_loot_rules = true, defer_filter = "Auto", optimized_defer = true, reroll_after = "Priority Rules",
-        only_buy_after_rerolls = false, explore = true, run_in_acts = true, explore_acts = false,
+        only_buy_after_rerolls = false, explore = true, run_in_acts = true, explore_acts = false, min_value = 5,
     },
     priorities = {
         { key = "ritual", label = "Ritual", default = 1.0 },
@@ -95,11 +96,13 @@ local function altar_info(seen)
     return recs, tonumber(r.completed), tonumber(r.total)
 end
 
+local MAX_CELL = 100000
+
 local function open_altars(recs)
     local r = altar_cache.ok and altar_cache.r
     local out = {}
     for _, a in ipairs(type(r) == "table" and r.altars or {}) do
-        if a.x and a.y and (tonumber(a.state) or 0) < 3 then
+        if a.x and a.y and math.abs(a.x) < MAX_CELL and math.abs(a.y) < MAX_CELL and (tonumber(a.state) or 0) < 3 then
             local known = false
             for _, o in ipairs(out) do known = known or Move.dist(o, a) <= SAME_CELL end
             for _, x in ipairs(recs) do known = known or Move.dist(x, a) <= SAME_CELL and (tonumber(x.state) or 0) >= 3 end
@@ -243,6 +246,34 @@ local function note_pending(ctx, out, first)
     end
 end
 
+local STATE_MS = 1000
+
+local function summary(ctx)
+    local map = ctx.bot.map
+    if not map then return nil end
+    if not map.ritual then map.ritual = { total = 0, done = 0, left_out = 0, bought = 0, value = 0, value_ex = 0, deferred = 0 } end
+    return map.ritual
+end
+
+local function update_summary(ctx)
+    local map = ctx.bot.map
+    if not map then return end
+    local goal = require("bot.store").module("device").strategy == require("bot.atlas").RITUAL_FARMER
+    local _, completed, total = altar_info(true)
+    if not map.ritual and not goal and (total or 0) == 0 then return end
+    local r = summary(ctx)
+    r.goal, r.boss_waits = goal, M.before_boss(ctx)
+    r.total, r.done = math.max(r.total, total or 0), math.max(r.done, completed or 0)
+    r.left_out = st.all_tried and math.max(0, r.total - r.done) or 0
+    if ctx.now - (st.state_at or -math.huge) < STATE_MS then return end
+    st.state_at = ctx.now
+    local okS, s = pcall(core.league.ritual.get_state)
+    if okS and type(s) == "table" and s.tribute then r.tribute = s.tribute end
+    local okD, saved = pcall(core.league.ritual.get_deferred)
+    if okD and type(saved) == "table" then r.saved = #saved end
+    Favours.refresh(ctx.now)
+end
+
 local function propose(ctx, out)
     local mc = ctx.mcfg(M.id)
     local okT, at = pcall(ctx.area.get_area_type, ctx.area)
@@ -345,6 +376,7 @@ local function propose(ctx, out)
         end
     end
 
+    st.all_tried = nothing_left
     if nothing_left and (total or 0) > 0 and not st.shopped then
         local shop = M.spendable_altar(ctx.pos)
         local p = shop and shop:get_position()
@@ -386,6 +418,7 @@ function M.propose(ctx, out)
     local first = #out + 1
     propose(ctx, out)
     note_pending(ctx, out, first)
+    update_summary(ctx)
 end
 
 local function threats_near(ctx, loc, radius)
@@ -471,7 +504,12 @@ local function clear_ritual(task, ctx)
     local radius = cells(rec and rec.radius)
     if not s.mob_at or ctx.now - s.mob_at > 300 then
         s.mob_at = ctx.now
-        s.mob = closest_by_path(threats_near(ctx, loc, radius))
+        local list = threats_near(ctx, loc, radius)
+        if rec and is_running(rec) then
+            local a = summary(ctx)
+            if a then a.left, a.left_at = #list, ctx.now end
+        end
+        s.mob = closest_by_path(list)
     end
     if s.mob then
         s.empty_loops = 0
@@ -532,6 +570,10 @@ local function clear_ritual(task, ctx)
     return "running", "unreachable patrol location, cannot unstuck"
 end
 
+local function Loot()
+    return require("bot.modules.loot")
+end
+
 local function offer_item(o, mc)
     return o.item and Items.normalize(o.item, mc.use_prices) or nil
 end
@@ -550,35 +592,124 @@ local function deferral_cost(o, base, tribute, stats)
     return cost
 end
 
-local function fits(item)
-    if not item then return true end
-    if item.class == "StackableCurrency" then return true end
-    local ok, sp = pcall(core.inventory.find_space, item.width or 1, item.height or 1, "main")
-    return not ok or sp ~= nil
+local function room_for(item)
+    if Loot().fits(item) then return true end
+    local id = item.row and item.row.id
+    if not id or (tonumber(item.row.max_stack) or 1) <= 1 then return false end
+    for _, r in ipairs(core.inventory.get_items("main") or {}) do
+        if r.id == id and (r.stack or 1) + item.stack <= (r.max_stack or 1) then return true end
+    end
+    return false
 end
 
-local function take(task, ctx, o, sig, why_label)
+local RECEIPT_MS = 3000
+local MAX_UNCONFIRMED = 2
+
+local function note_sent(task, ctx, kind, o, answer, label)
+    local item = o.item or {}
+    task.state.sent = {
+        kind = kind, id = o.id, item = o.item, price = tonumber(o.cost), label = label, cost = tonumber(kind == "defer" and answer.fee or o.cost) or 0, at = ctx.now, receipt = answer,
+        loot = {
+            name = tostring(item.unique_name or item.name or o.id), stack = tonumber(item.stack) or 1, visual_id = item.visual_id,
+            value = Items.value(item) or 0, value_ex = Items.value_ex(item) or 0,
+        },
+    }
+end
+
+local function settle(task, ctx)
+    local s = task.state
+    local w = s.sent
+    if not w then return false end
+    local ok, r = pcall(core.league.ritual.get_receipt, w.receipt)
+    r = ok and type(r) == "table" and r or {}
+    local spent = tonumber(r.spent) or 0
+    local confirmed = r.state == "confirmed" or spent > 0 and (w.kind == "defer" or spent >= w.cost)
+    if not confirmed and (r.state == nil or r.state == "pending") and ctx.now - w.at < RECEIPT_MS then return true end
+    s.sent = nil
+    if not confirmed then
+        s.unconfirmed[w.id] = (s.unconfirmed[w.id] or 0) + 1
+        core.log("Bot: ritual " .. w.kind .. " of " .. w.loot.name .. " was not confirmed (" .. tostring(r.state) .. ")")
+        if s.unconfirmed[w.id] >= MAX_UNCONFIRMED then
+            if w.kind == "defer" then s.bad_defer[w.id] = true else s.bad[w.id] = true end
+        end
+        return false
+    end
+    local a = summary(ctx)
+    if w.kind == "defer" then
+        s.deferred[w.id] = true
+        Favours.note_deferred(w.item, w.price)
+        if a then a.deferred += 1 end
+    else
+        s.bad[w.id] = true
+        if a then
+            a.bought += 1
+            a.value += w.loot.value
+            a.value_ex += w.loot.value_ex
+        end
+        ctx.bot.note_loot(w.loot)
+        Favours.note_bought(ctx.bot.map, w.loot, spent > 0 and spent or w.cost)
+    end
+    ctx.event("ritual: " .. w.label .. " " .. w.loot.name .. " for " .. tostring(spent > 0 and spent or w.cost) .. " tribute")
+    return false
+end
+
+local function greedy(list, tribute, before)
+    local order, picks, worth = table.clone(list), {}, 0
+    table.sort(order, before)
+    for _, v in ipairs(order) do
+        if v.price <= tribute then
+            tribute -= v.price
+            picks[v] = true
+            worth += v.ex
+        end
+    end
+    return picks, worth
+end
+
+local function dearer(a, b)
+    if a.ex ~= b.ex then return a.ex > b.ex end
+    if a.base ~= b.base then return a.base > b.base end
+    return a.index < b.index
+end
+
+local function by_cost(a, b)
+    if a.base ~= b.base then return a.base > b.base end
+    return a.index < b.index
+end
+
+local function per_tribute(a, b)
+    local x, y = a.ex * math.max(1, b.price), b.ex * math.max(1, a.price)
+    if x ~= y then return x > y end
+    return dearer(a, b)
+end
+
+local function best_buys(list, tribute, use_prices)
+    if not use_prices then return (greedy(list, tribute, by_cost)) end
+    local dear, dear_worth = greedy(list, tribute, dearer)
+    local dense, dense_worth = greedy(list, tribute, per_tribute)
+    return dense_worth > dear_worth and dense or dear
+end
+
+local function take(task, ctx, o, why_label)
     local s = task.state
     if not ctx.act.every("ritual_take", 400, ctx.now) then return "wait" end
     local r, why = core.league.ritual.take(o.id)
     if r then
-        ctx.event("ritual: " .. why_label .. " " .. tostring(o.item and (o.item.unique_name or o.item.name) or o.id))
-        s.wait_sig, s.wait_at = sig, ctx.now
+        note_sent(task, ctx, "take", o, r, why_label)
         return "ok"
     end
-    if tostring(why):find("full", 1, true) then return "full" end
+    if tostring(why):find("full", 1, true) and not s.no_town then return "full" end
     s.bad[o.id] = true
     core.log("Bot: ritual take refused for " .. tostring(o.id) .. ": " .. tostring(why))
     return "refused"
 end
 
-local function defer(task, ctx, o, sig, label)
+local function defer(task, ctx, o, label)
     local s = task.state
     if not ctx.act.every("ritual_defer", 400, ctx.now) then return "wait" end
     local r, why = core.league.ritual.defer(o.id)
     if r then
-        ctx.event("ritual: " .. label .. " " .. tostring(o.item and (o.item.unique_name or o.item.name) or o.id))
-        s.wait_sig, s.wait_at = sig, ctx.now
+        note_sent(task, ctx, "defer", o, r, label)
         return "ok"
     end
     s.bad_defer[o.id] = true
@@ -586,7 +717,7 @@ local function defer(task, ctx, o, sig, label)
     return "refused"
 end
 
-local function take_loot(task, ctx, fav, sig, pred, buying, can_defer, optimized)
+local function take_loot(task, ctx, fav, pred, buying, can_defer, optimized, min_ex)
     local mc = ctx.mcfg(M.id)
     local s = task.state
     local tribute = fav.tribute or 0
@@ -602,18 +733,27 @@ local function take_loot(task, ctx, fav, sig, pred, buying, can_defer, optimized
         present = {}
         for _, id in ipairs(fav.inventory) do present[id] = true end
     end
+    if min_ex > 0 then
+        local priced = false
+        for _, o in ipairs(fav.offers or {}) do priced = priced or Items.value_ex(o.item) ~= nil end
+        if not priced then
+            ctx.log_once("ritual prices", "Bot: no market prices for the favours, ignoring the minimum value")
+            min_ex = 0
+        end
+    end
     local wanted, total = {}, 0
-    for _, o in ipairs(fav.offers or {}) do
+    for index, o in ipairs(fav.offers or {}) do
         local price = tonumber(o.cost)
-        if price and price ~= 0xffff and not s.bad[o.id] and (not present or present[o.id]) then
+        if price and price ~= 0xffff and not s.bad[o.id] and not s.deferred[o.id] and (not present or present[o.id]) then
             local base = tonumber(o.original) or price
             local discount = base ~= 0xffff and math.ceil(base * 0.06) or 0
             local deferral = s.bad_defer[o.id] and math.huge or deferral_cost(o, base, tribute, stats)
             local item = offer_item(o, mc)
-            if item and not Rules.first(mc.ignore_rules, item) and (price <= tribute or (discount < price and deferral <= budget)) and pred(item) then
+            local ex = item and Items.value_ex(o.item) or 0
+            if item and not Rules.first(mc.ignore_rules, item) and (price <= tribute or (discount < price and deferral <= budget)) and (ex >= min_ex or price <= discount) and pred(item) then
                 total = total + price
                 wanted[#wanted + 1] = {
-                    o = o, item = item, base = base ~= 0xffff and base or price, price = price, discount = discount,
+                    o = o, item = item, index = index, ex = ex, base = base ~= 0xffff and base or price, price = price, discount = discount,
                     deferral = deferral, max_deferred = price <= discount,
                 }
             end
@@ -623,36 +763,76 @@ local function take_loot(task, ctx, fav, sig, pred, buying, can_defer, optimized
         table.sort(wanted, function(a, b) return a.price > b.price end)
         for _, v in ipairs(wanted) do
             if v.max_deferred then
-                if v.price <= tribute then
-                    local r = take(task, ctx, v.o, sig, "optimized deferring - bought max deferred")
+                if v.price <= tribute and (not s.no_town or room_for(v.item)) then
+                    if not room_for(v.item) then return "full" end
+                    local r = take(task, ctx, v.o, "optimized deferring - bought max deferred")
                     if r == "full" then return "full" end
                     return "acted"
                 end
             elseif budget >= v.deferral then
-                defer(task, ctx, v.o, sig, "optimized deferring - deferred")
+                defer(task, ctx, v.o, "optimized deferring - deferred")
                 return "acted"
             end
         end
     end
-    table.sort(wanted, function(a, b)
-        if mc.use_prices then
-            local av, bv = a.item.value or -1, b.item.value or -1
-            if av ~= bv then return av > bv end
-        end
-        return a.base > b.base
-    end)
+    table.sort(wanted, mc.use_prices and dearer or by_cost)
+    local open = {}
     for _, v in ipairs(wanted) do
-        if (buying or v.max_deferred) and tribute >= v.price then
-            if not fits(v.item) then return "full" end
-            local r = take(task, ctx, v.o, sig, "bought")
-            if r == "full" then return "full" end
+        v.room = room_for(v.item)
+        if (buying or v.max_deferred) and v.price <= tribute and (v.room or not s.no_town) then open[#open + 1] = v end
+    end
+    local picks = best_buys(open, tribute, mc.use_prices)
+    for _, v in ipairs(wanted) do
+        if picks[v] then
+            if not v.room then return "full" end
+            if take(task, ctx, v.o, "bought") == "full" then return "full" end
             return "acted"
-        elseif can_defer and budget >= v.deferral then
-            defer(task, ctx, v.o, sig, "deferred")
+        elseif can_defer and budget >= v.deferral and (v.price > tribute or not buying or not v.room) then
+            defer(task, ctx, v.o, "deferred")
             return "acted"
         end
     end
     return nil
+end
+
+local function log_favours(task, fav)
+    local s = task.state
+    local list = table.concat(fav.favours or {}, ",")
+    if s.logged == list then return end
+    s.logged = list
+    Favours.note_prices(fav.offers or {})
+    local names = {}
+    for _, o in ipairs(fav.offers or {}) do
+        if o.item then
+            names[#names + 1] = string.format("%s %s/%s", tostring(o.item.unique_name or o.item.name), tostring(o.cost), string.format("%.1fex", Items.value_ex(o.item) or 0))
+        end
+    end
+    core.log(string.format("Bot: favours: tribute %s, rerolls %s of %s, can reroll %s: %s", tostring(fav.tribute), tostring(fav.rerolls_used), tostring(fav.rerolls_allowed), tostring(fav.can_reroll), table.concat(names, ", ")))
+end
+
+local function bag_full(task, ctx)
+    local s = task.state
+    if not s.no_town and Loot().can_townrun(ctx) then
+        s.town = true
+        return "running", "the inventory is full, going to town first"
+    end
+    if not s.no_town then core.log("Bot: the inventory is full and no trip to town is possible, buying what fits") end
+    s.no_town = true
+    return "running", "the inventory is full, buying what fits"
+end
+
+local function go_to_town(task, ctx, open)
+    if open then
+        ctx.act.close_panels(ctx.now)
+        return "running", "closing the favours for a trip to town"
+    end
+    local res, why = Loot().portal_run(ctx, "the favours do not fit")
+    if res == "fail" then
+        core.log("Bot: no trip to town for the favours: " .. tostring(why))
+        task.state.town, task.state.no_town, task.state.opens = nil, true, 0
+        return "running", "the inventory is full, buying what fits"
+    end
+    return res, why
 end
 
 local function can_reroll(task, fav)
@@ -702,6 +882,9 @@ local function shop(task, ctx)
     local s = task.state
     s.bad = s.bad or {}
     s.bad_defer = s.bad_defer or {}
+    s.deferred = s.deferred or {}
+    s.unconfirmed = s.unconfirmed or {}
+    if settle(task, ctx) then return "running", "waiting for the game to confirm" end
     local altar = M.spendable_altar(ctx.pos)
     if not altar then
         local okF, fav = pcall(core.league.ritual.get_favours)
@@ -723,6 +906,7 @@ local function shop(task, ctx)
         end
     end
     local okF, fav = pcall(core.league.ritual.get_favours)
+    if s.town then return go_to_town(task, ctx, okF and type(fav) == "table") end
     if not okF or type(fav) ~= "table" then
         s.opens = s.opens or 0
         if s.opens > 6 then
@@ -752,6 +936,7 @@ local function shop(task, ctx)
     local sig = table.concat(fav.favours or {}, ",") .. "|" .. table.concat(fav.inventory or {}, ",") .. "|" .. tostring(fav.tribute)
     if s.wait_sig and s.wait_sig == sig and ctx.now - (s.wait_at or 0) < 1000 then return "running", "waiting for the Ritual inventory to update" end
     s.wait_sig = nil
+    log_favours(task, fav)
 
     local full_shop = ctx.area:get_area_type() == 6
     local any_priority = type(mc.priority_rules) == "table" and #mc.priority_rules > 0
@@ -760,8 +945,8 @@ local function shop(task, ctx)
     local filter = mc.defer_filter or "Auto"
 
     local prio_pred = function(item) return Rules.first(mc.priority_rules, item) ~= nil end
-    local r = take_loot(task, ctx, fav, sig, prio_pred, not waiting_reroll, can_defer, mc.optimized_defer ~= false)
-    if r == "full" then return finish_shop(ctx, "inventory full") end
+    local r = take_loot(task, ctx, fav, prio_pred, not waiting_reroll, can_defer, mc.optimized_defer ~= false, 0)
+    if r == "full" then return bag_full(task, ctx) end
     if r then return "running", "spending tribute (priority rules)" end
 
     if full_shop and mc.reroll and any_priority and mc.reroll_after ~= "Loot Rules" and reroll(task, ctx, fav, sig) then
@@ -770,8 +955,8 @@ local function shop(task, ctx)
 
     if mc.use_loot_rules ~= false then
         local defer_loot = can_defer and ((filter == "Auto" and not any_priority) or filter == "All")
-        r = take_loot(task, ctx, fav, sig, loot_pred(ctx), not waiting_reroll, defer_loot, false)
-        if r == "full" then return finish_shop(ctx, "inventory full") end
+        r = take_loot(task, ctx, fav, loot_pred(ctx), not waiting_reroll, defer_loot, false, tonumber(mc.min_value) or 0)
+        if r == "full" then return bag_full(task, ctx) end
         if r then return "running", "spending tribute (loot rules)" end
     end
 
@@ -829,10 +1014,15 @@ function M.click_target(altar, p, skip)
     return best or altar:get_id()
 end
 
+function M.min_value_setting(mc, W)
+    W.number(mc, "min_value", "Buy from a value of", { min = 0, max = 1000, unit = "ex", detail = "Cheaper favours and those without a price stay. Your list \"Buy these first\" is always bought. 0 = no limit" })
+end
+
 function M.settings(mc, W)
     W.toggle(mc, "explore", "Search the map for altars")
     W.toggle(mc, "use_loot_rules", "Buy what my loot rules like", "After the list below")
-    W.toggle(mc, "use_prices", "Most valuable first", "By market price. Off = by tribute cost")
+    core.ui.kit.reveal("ritual_min_value", mc.use_loot_rules == true, function() M.min_value_setting(mc, W) end)
+    W.toggle(mc, "use_prices", "Get the most value", "Picks what brings the most for your tribute. Off = highest tribute cost first")
     W.toggle(mc, "defer", "Defer what is too expensive")
     core.ui.kit.reveal("ritual_defer", mc.defer == true, function()
         W.choice(mc, "defer_filter", "Defer", { "Auto", "All", "Only Priority" }, "Auto = your list below, or your loot rules when it is empty")

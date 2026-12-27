@@ -6,7 +6,6 @@ local Ui = {}
 
 local BAG_W, BAG_H = 12, 5
 local BAG_CELL_MAX = 52
-local GRID_MAX = 520
 local MISSING_ROWS = 5
 local NOTE_MS = 12000
 local ART_PER_FRAME = 8
@@ -17,20 +16,14 @@ local PALETTE = {
     { 94, 172, 255, 255 }, { 120, 220, 150, 255 }, { 255, 183, 77, 255 }, { 206, 147, 255, 255 },
     { 77, 208, 225, 255 }, { 255, 138, 160, 255 }, { 212, 225, 87, 255 }, { 161, 136, 255, 255 },
 }
-local MODES = { "smart", "category", "rarity", "ilvl", "name", "compact" }
-local MODE_NAMES = { "Smart: size and type", "Type", "Rarity", "Item level", "Name", "Tightest fit" }
-local FILLS = { "col_major", "row_major" }
-local FILL_NAMES = { "Columns", "Rows" }
 local STAY = "Leave in the inventory"
 
-local cfg, save = nil, nil
-local page = 1
-local after = 2
+local cfg, save, open = nil, nil, nil
 local open_rule = nil
 local art, art_left = {}, 0
 
-function Ui.setup(config, on_change)
-    cfg, save = config, on_change
+function Ui.setup(config, on_change, on_open)
+    cfg, save, open = config, on_change, on_open
 end
 
 local function alpha(c, a)
@@ -365,107 +358,19 @@ local function stash_page()
     end)
 end
 
-local function draw_tab(preview)
-    local th = core.ui.theme()
-    local grid, result = preview.grid, preview.result
-    local side = math.min(GRID_MAX, (kit.width() or GRID_MAX) - 2)
-    local cell = side / grid.size
-    local moved_to = after == 2 and result and result.ok and result.placements or {}
-    kit.canvas(side, side, function(p)
-        draw_grid(p, grid.size, grid.size, cell, th)
-        local tip = nil
-        for _, item in pairs(grid.by_id) do
-            local pos = moved_to[item.id] or item
-            local x, y, w, h = pos.x * cell, pos.y * cell, item.w * cell, item.h * cell
-            local over = p:hit(x, y, w, h)
-            draw_item(p, item.row, x, y, w, h, RARITY[item.row.rarity] or RARITY.normal, over, false)
-            if over then tip = item_lines(item.row, th) end
-        end
-        if tip then draw_tip(p, tip, th) end
-    end)
-end
-
-local function tidy_page()
-    local tab, preview = Engine.shown, Engine.preview
-    local job = Engine.job
-    if not Engine.open and not job then
-        kit.empty("package", "Your stash is closed", "Open it in game to see the tab here, or let Stasher walk there.")
-        action("Open and tidy", "layers", Engine.start_sort)
-        return
-    end
-    Engine.want_preview()
-    kit.columns({ 3, 2 }, function(i)
-        if i == 1 then
-            kit.card(tab and tab.name or "Stash", function()
-                if tab and tab.layout == "grid" and preview and preview.grid.record == tab.record then
-                    local ch, v = kit.segmented("when", { "Now", "After" }, after)
-                    if ch then after = v end
-                    kit.space(6)
-                    draw_tab(preview)
-                elseif tab and tab.layout ~= "grid" then
-                    kit.empty("package", "This tab keeps its own order", "Pick a normal, premium or quad tab.")
-                else
-                    kit.empty("refresh-cw", "Reading the tab")
-                end
-            end)
-        else
-            kit.card("Order", function()
-                kit.field("Tab", function()
-                    local names, tabs = {}, {}
-                    for _, t in ipairs(Engine.tabs) do
-                        if t.layout == "grid" and not t.remove_only then names[#names + 1], tabs[#tabs + 1] = t.name, t end
-                    end
-                    local ch, n = kit.dropdown("tidy_tab", names, index_of(tabs, tab) or 0, { placeholder = "Pick a tab" })
-                    if ch and tabs[n] and not job then core.stash.show_tab({ record = tabs[n].record }, { queued = true }) end
-                end)
-                kit.field("Sort by", function()
-                    local ch, n = kit.dropdown("mode", MODE_NAMES, index_of(MODES, cfg.sort_mode) or 1)
-                    if ch then
-                        cfg.sort_mode = MODES[n]
-                        save()
-                    end
-                end)
-                kit.field("Fill", function()
-                    local ch, n = kit.segmented("fill", FILL_NAMES, index_of(FILLS, cfg.sort_fill) or 1)
-                    if ch then
-                        cfg.sort_fill = FILLS[n]
-                        save()
-                    end
-                end)
-            end)
-            kit.card("Result", function()
-                local r = tab and preview and preview.grid.record == tab.record and preview.result
-                if r and r.ok then
-                    kit.kv("Items to move", r.moved)
-                    kit.kv("Free cells", r.after.freeCells)
-                    kit.kv("Biggest free block", r.before.largestFreeRectArea .. " to " .. r.after.largestFreeRectArea .. " cells")
-                    kit.kv("Trapped gaps", r.before.isolatedHoles .. " to " .. r.after.isolatedHoles)
-                    kit.space(8)
-                elseif r then
-                    kit.callout("warning", r.message)
-                end
-                if job or r and r.ok and r.moved > 0 then
-                    action("Tidy this tab", "layers", Engine.start_sort)
-                elseif r and r.ok then
-                    kit.pill("In order", { color = core.ui.theme().success })
-                end
-            end)
-        end
-    end)
-end
-
 function Ui.draw()
     art_left = ART_PER_FRAME
     kit.heading("Stasher", { icon = "package" })
-    local ch, i = kit.tabs("pages", { "Stash", "Tidy" }, page)
-    if ch then page = i end
+    if kit.button("Open Stasher in game", { kind = "primary", icon = "layers" }) then open() end
+    kit.same_line()
+    kit.text("Sort tabs into groups, find items and stash everything away.", { muted = true })
     kit.space(6)
     local note = Engine.note
     if note and core.get_update_time() - note.at < NOTE_MS then
         kit.callout(note.kind, note.text)
         kit.space(6)
     end
-    if page == 1 then stash_page() else tidy_page() end
+    stash_page()
 end
 
 return Ui

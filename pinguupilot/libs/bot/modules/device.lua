@@ -41,6 +41,13 @@ local M = {
         breach_tablet_hive = false,
         breach_hives = false,
         breach_minutes = 15,
+        abyss_tablets = true,
+        abyss_tablet_count = 3,
+        abyss_tablet_for = "More Abysses",
+        abyss_tablet_must = false,
+        abyss_tablet_roll = false,
+        abyss_no_water = true,
+        abyss_minutes = 15,
         hideout_min_ex = 0,
         hideout_unknown = true,
         hideout_towers = true,
@@ -335,8 +342,34 @@ local function page_open(tab, row)
     return ok and r ~= nil
 end
 
+local function with_rule_tabs(tabs, class, kind)
+    local known, out = {}, {}
+    for i, name in ipairs(tabs) do
+        out[i] = name
+        known[tostring(name):lower()] = true
+    end
+    local set = Stash.rule_tabs(class)
+    for _, name in ipairs(all_tab_names(function(t)
+        return not t.remove_only and (set[tostring(t.name):lower()] == true or kind ~= nil and tostring(t.type or ""):lower():find(kind, 1, true) ~= nil)
+    end)) do
+        if not known[tostring(name):lower()] then
+            known[tostring(name):lower()] = true
+            out[#out + 1] = name
+        end
+    end
+    return out
+end
+
+local function tablet_tab_names(mc)
+    local tabs = Stash.list_of(mc.tablet_tabs)
+    return #tabs > 0 and with_rule_tabs(tabs, "TowerAugmentation") or tabs
+end
+
+M.tablet_tab_names = tablet_tab_names
+
 local function waystone_tab_names(mc)
     local tabs = Stash.list_of(mc.waystone_tabs)
+    if #tabs > 0 and st.more_ways then return with_rule_tabs(tabs, "Map", "map") end
     if #tabs == 0 then
         tabs = all_tab_names(function(t) return tostring(t.type or ""):lower():find("map", 1, true) ~= nil end)
     end
@@ -350,7 +383,33 @@ local function currency_tab_names(ctx)
     if #tabs == 0 then
         tabs = all_tab_names(function(t) return tostring(t.type or ""):lower():find("currency", 1, true) ~= nil end)
     end
-    if #tabs > 0 or stash_open() then st.cur_tabs = tabs end
+    if not stash_open() then return tabs end
+    local all, closed = Stash.stash_tabs(), #tabs == 0
+    if not all or #all == 0 then return tabs end
+    local there = {}
+    for _, name in ipairs(tabs) do
+        if #Stash.find_tabs(all, name) == 0 then closed = true end
+        for _, t in ipairs(all) do
+            if tostring(t.name):lower() == tostring(name):lower() then
+                there[#there + 1] = name
+                break
+            end
+        end
+    end
+    tabs = there
+    if closed then
+        local known = {}
+        for _, name in ipairs(tabs) do known[tostring(name):lower()] = true end
+        for _, list in ipairs({ all_tab_names(function(t) return tostring(t.type):lower() == "currency" end), Stash.list_of(ctx.mcfg("stash").dump_tabs) }) do
+            for _, name in ipairs(list) do
+                if not known[tostring(name):lower()] then
+                    known[tostring(name):lower()] = true
+                    tabs[#tabs + 1] = name
+                end
+            end
+        end
+    end
+    st.cur_tabs = tabs
     return tabs
 end
 
@@ -403,6 +462,12 @@ end
 
 local function base_of(row)
     return Items.base_name(row) or row.name
+end
+
+M.currency_tab_names = currency_tab_names
+M.waystone_tab_names = function(mc, more)
+    st.more_ways = more
+    return waystone_tab_names(mc)
 end
 
 local function find_currency(ctx, mc, name)
@@ -644,6 +709,14 @@ local function prepare_waystone(ctx, mc)
         if not best then
             local res, why = craft_one(ctx, mc, tabs, global)
             if res then return res, why end
+            if not st.more_ways then
+                st.more_ways = true
+                if #waystone_tab_names(mc) > #tabs then
+                    core.log("Bot: no fitting waystone in the chosen tabs, looking where the stash rules put them: " .. table.concat(waystone_tab_names(mc), ", "))
+                    st.at = ctx.now
+                    return "running", "looking for waystones in more tabs"
+                end
+            end
             local names = {}
             for i, t in ipairs(tabs) do names[i] = tab_label(t) end
             return "fail", "stash tab " .. table.concat(names, ", ") .. ": " .. refused_text(mc, tabs, global)
@@ -1063,24 +1136,42 @@ local BREACH_PREFER = {
     ["Rare monsters"] = { "breachadditionalrares", "breachraremonsterpotency", "breachmonsterquantity" },
 }
 
-function M.breach_slots(mc, slots, role)
-    local wanted = role ~= "hive" or mc.breach_tablet_hive == true
+M.ABYSS_GAINS = { "More Abysses", "Rewards", "Abyssal Depths" }
+local ABYSS_PREFER = {
+    ["More Abysses"] = { "abyss4additionalchance", "abyssadditionalchance", "abyssincreasedrewards" },
+    ["Rewards"] = { "abyssincreasedrewards", "abyssextratickets", "abyssextramodifiers", "abyss4additionalchance" },
+    ["Abyssal Depths"] = { "abyssdepthschance", "abyss4additionalchance", "abyssadditionalchance" },
+}
+
+local function goal_slots(slots, kind, count, must, roll, prefer)
     local own, rest = {}, {}
     for _, s in ipairs(slots) do
-        local breach = (s.type .. " " .. s.contains):lower():find("breach", 1, true) ~= nil
-        if breach then s.enabled = s.enabled and wanted end
-        if not wanted then s.skip_type = "Breach" end
-        if breach and s.enabled then own[#own + 1] = s else rest[#rest + 1] = s end
+        local fits = (s.type .. " " .. s.contains):lower():find(kind:lower(), 1, true) ~= nil
+        if fits and s.enabled then own[#own + 1] = s else rest[#rest + 1] = s end
     end
-    if not wanted then return slots end
-    for i = #own + 1, math.max(1, math.min(4, tonumber(mc.breach_tablet_count) or 3)) do
+    for i = #own + 1, math.max(1, math.min(4, tonumber(count) or 3)) do
         own[i] = {
-            enabled = true, contains = "", type = "Breach", blacklist = "", optional = not (mc.breach_tablet_must == true and i == 1),
-            roll = mc.breach_tablet_roll == true, regal = "off", number = "Breach", prefer = BREACH_PREFER[mc.breach_tablet_for] or BREACH_PREFER["Hiveblood"],
+            enabled = true, contains = "", type = kind, blacklist = "", optional = not (must == true and i == 1),
+            roll = roll == true, regal = "off", number = kind, prefer = prefer,
         }
     end
     for _, s in ipairs(rest) do own[#own + 1] = s end
     return own
+end
+
+function M.breach_slots(mc, slots, role)
+    if role == "hive" and mc.breach_tablet_hive ~= true then
+        for _, s in ipairs(slots) do
+            if (s.type .. " " .. s.contains):lower():find("breach", 1, true) then s.enabled = false end
+            s.skip_type = "Breach"
+        end
+        return slots
+    end
+    return goal_slots(slots, "Breach", mc.breach_tablet_count, mc.breach_tablet_must, mc.breach_tablet_roll, BREACH_PREFER[mc.breach_tablet_for] or BREACH_PREFER["Hiveblood"])
+end
+
+function M.abyss_slots(mc, slots)
+    return goal_slots(slots, "Abyss", mc.abyss_tablet_count, mc.abyss_tablet_must, mc.abyss_tablet_roll, ABYSS_PREFER[mc.abyss_tablet_for] or ABYSS_PREFER["More Abysses"])
 end
 
 function M.tablet_list(mc, role)
@@ -1099,6 +1190,7 @@ local function tablet_slots_cfg(mc)
     end
     if st.node and st.node.ritual and mc.ritual_tablets ~= false then return ritual_slots(mc, out, st.node.ritual) end
     if st.node and st.node.breach and mc.breach_tablets ~= false then return M.breach_slots(mc, out, st.node.breach) end
+    if st.node and st.node.abyss and mc.abyss_tablets ~= false then return M.abyss_slots(mc, out) end
     return out
 end
 
@@ -1118,7 +1210,7 @@ end
 
 local function tablet_choices(ctx, mc, slots, with_stash)
     local stash_list, unloaded = {}, {}
-    local tabs = Stash.list_of(mc.tablet_tabs)
+    local tabs = tablet_tab_names(mc)
     if with_stash and #tabs > 0 then stash_list, unloaded = loaded_rows(tabs) end
     local tower = core.inventory.get_items(tower_inv(), { details = true }) or {}
     local choices, closed = W.tablet_choices(slots, st.usable, tower, main_rows(ctx), stash_list, mc.tablet_exalt)
@@ -1147,14 +1239,15 @@ local function prepare_tablets(ctx, mc)
     end
     if need_stash then return "stash" end
     local absent = W.tablet_absent(slots, choices, closed)
-    if absent then return "fail", "no tablet matches tablet slot " .. absent.number end
+    if absent and Store.cfg().movement.continuous ~= true then return "fail", "no tablet matches tablet slot " .. absent.number end
+    if absent then ctx.log_once("tablets used up " .. tostring(absent.number), "Bot: no tablet matches tablet slot " .. tostring(absent.number) .. ", running the map without it because Start by itself is on") end
     for index, slot in ipairs(slots) do
         local c = choices[index]
         if c ~= nil and c.action ~= nil then
             local res, why = apply_actions(ctx, mc, c.candidate.row, "main", { c.action }, W.facts(c.candidate.row).sig)
             if res == "wait" then return "running", "rolling a tablet: " .. tostring(why) end
             if res == "need_stash" and not st.tablet_stash_done then return "stash" end
-            if not slot.optional then return "fail", "no " .. tostring(c.action.name) .. " left to roll a tablet for slot " .. slot.number end
+            ctx.log_once("tablet unrolled " .. tostring(c.action.name), "Bot: no " .. tostring(c.action.name) .. " left, using the tablet for slot " .. tostring(slot.number) .. " as it is")
         end
     end
     local plan = W.tablet_placement(slots, choices, st.usable)
@@ -1169,7 +1262,7 @@ local function tablet_stash(ctx, mc)
     local open, note = ctx.act.open_stash(ctx)
     if not open then return "running", note end
     local slots = tablet_slots_cfg(mc)
-    local tabs = Stash.list_of(mc.tablet_tabs)
+    local tabs = tablet_tab_names(mc)
     local r, n = ensure_tabs(ctx, tabs, "tablet")
     if r then return r, n end
     local choices = tablet_choices(ctx, mc, slots, true)
@@ -1414,6 +1507,7 @@ function M.run(ctx)
                 area = node.area, player_hideout = Hideouts.is_hideout(node), hideout_mod = Hideouts.is_modded(node), reward = Hideouts.reward(node),
                 ritual = mc.strategy == Atlas.RITUAL_FARMER and (mode or (Atlas.is_ritual(node) and "ritual" or "tablet")) or nil,
                 breach = mc.strategy == Atlas.BREACH_FARMER and Atlas.breach_role(node) or nil,
+                abyss = mc.strategy == Atlas.ABYSS_FARMER and Atlas.abyss_role(node) or nil,
                 expedition = EF ~= nil and mc.strategy == EF.NAME and (EF.is_grand(node) and "grand" or "way") or nil,
             }
             if st.node.expedition then

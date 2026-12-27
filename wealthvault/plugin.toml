@@ -1,6 +1,6 @@
 id = "wealthvault"
 name = "Wealth Vault"
-version = "1.0.1"
+version = "1.0.2"
 author = "Pinguu"
 description = "Shows what your stash is worth, what moved this week and what is worth selling now."
 icon = "coins"

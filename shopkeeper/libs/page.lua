@@ -115,14 +115,15 @@ local function small(p, x, y, icon, th)
     return clicked
 end
 
+local hovered
+
 local function detail(row)
     if row.class == "Map" then
         local b = row.properties or {}
         return (row.corrupted and "Corrupted, " or "") .. "+" .. (b.pack_size or 0) .. " % pack, +" .. (b.item_rarity or 0) .. " % rarity"
     end
     local mods = Goods.mods(row)
-    if row.rarity == "unique" then return "Unique, " .. tostring(row.name) end
-    if #mods == 0 then return "No mods" end
+    if #mods == 0 then return row.rarity == "unique" and "Unique, " .. tostring(row.name) or "No mods" end
     return #mods .. (#mods == 1 and " mod: " or " mods: ") .. mods[1]
 end
 
@@ -131,6 +132,7 @@ local function tile(p, g, x, y, w, th)
     local on = S.picked[g.key] ~= nil
     local ready = price and price.amount
     local over, clicked = p:hit(x, y, w - (ready and 60 or 0), TILE_H)
+    if over then hovered = g end
     Skin.tile(p, x, y, w, TILE_H, on, over, 10)
     image(p, g.row, x + 8, y + 11, 54)
     if on then
@@ -179,10 +181,16 @@ local function goods_card()
             kit.empty("package", S.loading and "Loading this tab" or "Nothing to sell here", "Pick another tab above. Currency and other stacks belong on the Currency Exchange.")
         else
             local shown = math.min(per, #S.goods - goods_page * per)
+            hovered = nil
             kit.canvas(nil, math.ceil(shown / COLS) * (TILE_H + GAP) - GAP, function(p)
                 local w = (p:size() - GAP * (COLS - 1)) / COLS
                 for i = 1, shown do tile(p, S.goods[goods_page * per + i], (i - 1) % COLS * (w + GAP), (i - 1) // COLS * (TILE_H + GAP), w, th) end
             end)
+            local lines = hovered and Goods.mods(hovered.row) or {}
+            if #lines > 0 then
+                local price = S.price(hovered)
+                kit.tooltip(table.concat(lines, "\n") .. (price and "\n\n" .. price.why or ""))
+            end
         end
         kit.space(8)
         if S.busy() then return end
@@ -190,7 +198,7 @@ local function goods_card()
         if Coins.ready() then chosen, worth = S.chosen() end
         if todo > 0 then
             if kit.button("Find prices for " .. todo, { kind = chosen == 0 and "primary" or "secondary", icon = "search" }) then S.find_prices() end
-            kit.tooltip("Opens the market and compares each item with offers like it. Takes about 3 to 8 seconds per item.")
+            kit.tooltip("Opens the market and compares each item with offers like it. Compares every mod. Takes about 3 to 25 seconds per item.")
             kit.same_line()
         elseif #S.goods > 0 then
             if kit.button("Price again", { kind = "secondary", icon = "refresh-cw" }) then S.forget_prices() end

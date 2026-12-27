@@ -204,7 +204,7 @@ end
 
 function S.forget_prices()
     if S.run or Pricer.job then return end
-    table.clear(Pricer.prices)
+    Pricer.forget()
     S.picked = {}
 end
 

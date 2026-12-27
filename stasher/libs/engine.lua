@@ -1,11 +1,14 @@
 local Rules = require("rules")
 local Grid = require("sort.grid")
-local Packer = require("sort.packer")
+local Blocks = require("sort.blocks")
+local Recipe = require("sort.recipe")
+local Prices = require("prices")
+local Groups = require("groups")
 local Planner = require("sort.planner")
 local Slice = require("sort.slice")
 local Walk = require("walk")
 
-local E = { open = false, tabs = {}, items = {}, plan = {}, groups = {}, missing = {}, job = nil, note = nil, preview = nil }
+local E = { open = false, tabs = {}, items = {}, plan = {}, groups = {}, missing = {}, job = nil, note = nil, preview = nil, undo = {} }
 
 local BAG_W, BAG_H = 12, 5
 local OPEN_MS = 60000
@@ -18,6 +21,7 @@ local MAX_TRIES = 3
 local MAX_REPLANS = 3
 local SLICE_MS = 2.5
 local PREVIEW_IDLE_MS = 1000
+local PRICE_WAIT_MS = 4000
 local PAGED = { map = true, breach = true, unique = true }
 local RARITY = { normal = 0, magic = 1, rare = 2, unique = 3 }
 local REASONS = {
@@ -80,6 +84,18 @@ function E.tabs_named(name)
     local out, want = {}, tostring(name):lower()
     for _, t in ipairs(E.tabs) do
         if not t.remove_only and t.name:lower() == want then out[#out + 1] = t end
+    end
+    return out
+end
+
+function E.recipe(record)
+    return record and cfg.recipes["tab" .. record] or cfg.recipe
+end
+
+function E.sortable()
+    local out = {}
+    for _, t in ipairs(E.tabs) do
+        if t.layout == "grid" and not t.remove_only then out[#out + 1] = t end
     end
     return out
 end
@@ -163,8 +179,13 @@ local function decide(row)
     if E.is_locked(row) then return { row = row, stay = true, label = "Locked" } end
     if row.class == "QuestItem" then return { row = row, stay = true, label = "Quest item" } end
     local out = { row = row, names = {} }
-    local rule = Rules.find(cfg.rules, row)
-    if rule then
+    local group = Groups.find(row)
+    local home = group and Groups.tab(group, E.tabs)
+    local rule = not home and Rules.find(cfg.rules, row) or nil
+    if home then
+        out.names[1] = home.name
+        out.by = "Your group " .. Groups.label(group)
+    elseif rule then
         for _, n in ipairs(rule.tabs) do out.names[#out.names + 1] = n end
         out.by = Rules.category(rule.cat).label
     elseif cfg.affinity then
@@ -306,7 +327,7 @@ end
 function E.stop()
     local job = E.job
     if not job then return end
-    if job.phase == "moves" or job.phase == "return" then
+    if job.phase == "moves" or job.phase == "return" or job.phase == "take" or job.phase == "give" then
         job.stopping = true
         job.text = "Stopping"
     else
@@ -328,6 +349,30 @@ end
 function E.start_sort()
     if E.job then return E.stop() end
     start({ kind = "sort", sorted = 0 })
+end
+
+function E.start_sort_all()
+    if E.job then return E.stop() end
+    start({ kind = "sort", sorted = 0, all = true, skipped = {} })
+end
+
+function E.start_gather()
+    if E.job then return E.stop() end
+    start({ kind = "gather", touched = {}, failed = {}, todo = {}, taken = {} })
+end
+
+function E.start_open()
+    if E.job then return E.stop() end
+    start({ kind = "open" })
+end
+
+function E.start_undo()
+    if E.job then return E.stop() end
+    start({ kind = "sort", sorted = 0, undo = true })
+end
+
+function E.can_undo()
+    return E.shown ~= nil and E.undo[E.shown.record] ~= nil
 end
 
 local function run_open(job, now)
@@ -486,13 +531,20 @@ end
 
 local function finish_stash(job)
     if #job.failed == 0 then
-        job.summary = plural(job.done, "item") .. " stashed."
+        job.summary = job.kind == "gather" and (job.done == 0 and "Every group was in its tab already." or plural(job.done, "item") .. " collected.") or plural(job.done, "item") .. " stashed."
     else
         local f = job.failed[1]
-        job.summary = plural(job.done, "item") .. " stashed, " .. #job.failed .. " left: " .. tostring(f.row.unique_name or f.row.name) .. " (" .. tostring(f.why or "no tab has room") .. ")" .. (#job.failed > 1 and " and more." or ".")
+        job.summary = plural(job.done, "item") .. (job.kind == "gather" and " collected, " or " stashed, ") .. #job.failed .. (job.kind == "gather" and " not put away: " or " left: ") .. tostring(f.row.unique_name or f.row.name) .. " (" .. tostring(f.why or "no tab has room") .. ")" .. (#job.failed > 1 and " and more." or ".")
+    end
+    if job.stopping then return finish("info", "Stopped after " .. plural(job.done, "item") .. ".") end
+    if job.kind == "gather" then
+        for _, g in ipairs(Groups.list) do
+            local tab = Groups.tab(g, E.tabs)
+            if tab and tab.layout == "grid" then job.touched[tab.record] = true end
+        end
     end
     local records = {}
-    if cfg.tidy then
+    if cfg.tidy or job.kind == "gather" then
         for _, t in ipairs(E.tabs) do
             if job.touched[t.record] then records[#records + 1] = t.record end
         end
@@ -517,7 +569,11 @@ local function run_stash(job, now)
     if job.sent and not check_sent(job, now) then return end
     if now < job.next_at then return end
     local entry = job.queue[1]
-    if not entry then return finish_stash(job) end
+    if not entry then
+        if job.kind ~= "gather" then return finish_stash(job) end
+        job.phase = "take"
+        return
+    end
     local target = entry.targets[entry.at]
     if not target then
         job.failed[#job.failed + 1] = entry
@@ -552,6 +608,7 @@ local function read_grid(tab)
     local rows = call(core.stash.get_items, { record = tab.record })
     if type(rows) ~= "table" then return nil end
     local size = tab.type:find("quad", 1, true) and 24 or 12
+    local with_value = Recipe.needs_value(E.recipe(tab.record))
     local items, fixed, by_id = {}, {}, {}
     for i, r in ipairs(rows) do
         local w, h = r.w or 1, r.h or 1
@@ -559,6 +616,8 @@ local function read_grid(tab)
         local item = {
             id = i, base = r.id, x = r.x, y = r.y, w = w, h = h, className = tostring(r.class_name or r.class),
             rarity = RARITY[r.rarity] or 0, ilvl = r.ilvl or 0, name = tostring(r.unique_name or r.name), row = r,
+            baseName = tostring(r.name), need = r.required_level or 0, quality = r.quality or 0, stack = r.stack or 1,
+            divine = with_value and Prices.divine(r) or 0,
         }
         by_id[i] = item
         if r.locked_in_place then fixed[#fixed + 1] = item else items[#items + 1] = item end
@@ -567,7 +626,51 @@ local function read_grid(tab)
 end
 
 local function pack(grid)
-    return Packer.pack(grid.size, grid.size, grid.items, grid.fixed, { sortMode = cfg.sort_mode, fillDirection = cfg.sort_fill })
+    local infos, zones = {}, {}
+    for i, g in ipairs(Groups.list) do
+        local tab = Groups.tab(g, E.tabs)
+        local rect = g.rect and tab and tab.record == grid.record and g.rect or nil
+        if rect and (rect.x + rect.w > grid.size or rect.y + rect.h > grid.size) then rect = nil end
+        infos[i] = { uid = g.uid, label = Groups.label(g), place = i, rect = rect }
+        if rect then zones[#zones + 1] = rect end
+    end
+    return Blocks.pack(grid.size, grid.items, grid.fixed, E.recipe(grid.record), function(it)
+        local _, i = Groups.find(it.row)
+        return i and infos[i]
+    end, zones)
+end
+
+local function restore(grid)
+    local saved, placements, moved = E.undo[grid.record], {}, 0
+    for _, item in ipairs(grid.items) do
+        local old = saved and saved.places[item.x .. "," .. item.y]
+        if not old or old.base ~= item.base then
+            E.undo[grid.record] = nil
+            return { ok = false, message = "The tab changed since then, so I cannot put it back." }
+        end
+        placements[item.id] = { x = old.x, y = old.y }
+        if old.x ~= item.x or old.y ~= item.y then moved += 1 end
+    end
+    return { ok = true, placements = placements, moved = moved }
+end
+
+local function remember(job)
+    if job.replans > 0 then
+        E.undo[job.tab.record] = nil
+        return
+    end
+    local places = {}
+    for _, item in ipairs(job.grid.items) do
+        local to = job.placements[item.id]
+        places[to.x .. "," .. to.y] = { base = item.base, x = item.x, y = item.y }
+    end
+    E.undo[job.tab.record] = { places = places }
+end
+
+local function skip(job, text)
+    if not job.all then return finish("error", text) end
+    job.skipped[#job.skipped + 1] = job.tab.name
+    job.phase = "next"
 end
 
 local function bag_obstacles()
@@ -583,24 +686,30 @@ end
 local function next_tab(job)
     local record = table.remove(job.records, 1)
     if not record then
-        local text = job.sorted == 0 and "Everything is in order already." or "Tidied up with " .. plural(job.sorted, "move") .. "."
+        local text = job.undo and "The old order is back." or job.sorted == 0 and "Everything is in order already." or "Tidied up with " .. plural(job.sorted, "move") .. "."
+        if job.skipped and #job.skipped > 0 then return finish("warning", text .. " Skipped: " .. table.concat(job.skipped, ", ") .. ".") end
         return finish("success", text)
     end
     job.tab = tab_of(record)
-    job.replans, job.parked = 0, {}
+    job.replans, job.parked, job.priced = 0, {}, nil
     job.phase = "show"
 end
 
-local function run_plan(job)
+local function run_plan(job, now)
     if not job.co then
         if dirty.items then return end
         local grid = read_grid(job.tab)
         if not grid then return end
+        if not job.undo and Recipe.needs_value(E.recipe(job.tab.record)) and Prices.waiting > 0 then
+            job.priced = job.priced or now
+            job.text = "Looking up prices"
+            if now - job.priced < PRICE_WAIT_MS then return end
+        end
         local bag = bag_obstacles()
         job.grid = grid
         job.text = "Planning " .. job.tab.name
         job.co = coroutine.create(function()
-            local r = pack(grid)
+            local r = job.undo and restore(grid) or pack(grid)
             if not r.ok or r.moved == 0 then return { pack = r } end
             return {
                 pack = r,
@@ -618,12 +727,13 @@ local function run_plan(job)
         core.log_error("Stasher: planning failed: " .. tostring(err))
         return finish("error", "Planning this tab failed. The log has the details.")
     end
-    if not r.pack.ok then return finish("error", r.pack.message) end
+    if not r.pack.ok then return skip(job, r.pack.message) end
     if not r.route then
         job.phase = "next"
         return
     end
-    if not r.route.ok then return finish("warning", r.route.message) end
+    if not r.route.ok then return skip(job, r.route.message) end
+    job.placements = r.pack.placements
     job.moves, job.move, job.step, job.tries = r.route.moves, 1, "lift", 0
     job.done, job.total = 0, #r.route.moves
     job.phase = "moves"
@@ -720,6 +830,7 @@ local function run_moves(job, now)
     if now < job.next_at then return end
     local m = job.moves[job.move]
     if not m then
+        remember(job)
         job.phase = "next"
         return
     end
@@ -787,8 +898,102 @@ local function run_moves(job, now)
     end
 end
 
-local function run_sort(job, now)
+local function scan(job, now)
+    local tab = job.scan[1]
+    if not tab then
+        job.total = #job.todo
+        job.phase = "take"
+        return
+    end
+    job.text = "Looking through " .. tab.name
+    local ready = tab_ready(job, tab, now)
+    if ready == false then return end
+    if ready then
+        local rows = call(core.stash.get_items, { record = tab.record })
+        if type(rows) ~= "table" then return end
+        for _, r in ipairs(rows) do
+            local group = not r.locked_in_place and Groups.find(r)
+            local home = group and Groups.tab(group, E.tabs)
+            if home and home.record ~= tab.record then job.todo[#job.todo + 1] = { row = r, from = tab, to = home } end
+        end
+    end
+    table.remove(job.scan, 1)
+end
+
+local function give(job)
+    job.phase, job.queue, job.sent = "give", {}, nil
+    for _, row in ipairs(rows_of(call(core.inventory.get_items, "main"))) do
+        local to = job.taken[row.id]
+        if to and (not job.before[row.item_id] or not E.is_locked(row)) then
+            job.queue[#job.queue + 1] = { row = row, targets = { { tab = to } }, at = 1, tries = 0 }
+        end
+    end
+    job.taken = {}
+end
+
+local function take(job, now)
+    local t = job.todo[1]
+    if job.stopping or #job.failed > 0 then job.todo, t = {}, nil end
+    if job.pull then
+        local rows = call(core.stash.get_item_rows, { record = job.pull.record })
+        if type(rows) ~= "table" then return end
+        if not row_at(rows, job.pull.x, job.pull.y, job.pull.id) then
+            job.taken[job.pull.id] = job.pull.to
+            job.pull = nil
+            table.remove(job.todo, 1)
+            job.next_at = now + cfg.delay
+        elseif now - job.pull.at > CONFIRM_MS then
+            job.failed[#job.failed + 1] = { row = job.pull.row, why = "the game did not hand it over" }
+            job.pull = nil
+        end
+        return
+    end
+    if now < job.next_at then return end
+    if not t then
+        if next(job.taken) then return give(job) end
+        return finish_stash(job)
+    end
+    if not call(core.inventory.find_space, t.row.w or 1, t.row.h or 1, "main") then
+        if next(job.taken) then return give(job) end
+        return finish("warning", "Your inventory is full, so I cannot carry anything.")
+    end
+    job.text = "Collecting from " .. t.from.name
+    local ready = tab_ready(job, t.from, now)
+    if ready == false then return end
+    if ready == nil then
+        table.remove(job.todo, 1)
+        return
+    end
+    local r, why = call(core.stash.withdraw, t.row, { tab = { record = t.from.record } })
+    if r then
+        job.pull = { at = now, row = t.row, x = t.row.x, y = t.row.y, id = t.row.id, to = t.to, record = t.from.record }
+    elseif why == "no_item" then
+        table.remove(job.todo, 1)
+    else
+        job.failed[#job.failed + 1] = { row = t.row, why = tostring(why) }
+    end
+end
+
+local function run_gather(job, now)
     if job.phase == "begin" then
+        job.before, job.scan = {}, E.sortable()
+        for _, row in ipairs(rows_of(call(core.inventory.get_item_rows, "main"))) do job.before[row.item_id] = true end
+        job.phase = "scan"
+    elseif job.phase == "scan" then
+        scan(job, now)
+    elseif job.phase == "take" then
+        take(job, now)
+    else
+        run_stash(job, now)
+    end
+end
+
+local function run_sort(job, now)
+    if job.phase == "begin" and job.all then
+        job.records = {}
+        for _, t in ipairs(E.sortable()) do job.records[#job.records + 1] = t.record end
+        job.phase = "next"
+    elseif job.phase == "begin" then
         if E.shown.layout ~= "grid" or E.shown.remove_only then
             return finish("info", E.shown.name .. " keeps its own order. Open a normal, premium or quad tab.")
         end
@@ -799,13 +1004,13 @@ local function run_sort(job, now)
     if E.job ~= job then return end
     if job.phase == "show" then
         local ready = tab_ready(job, job.tab, now)
-        if ready == nil then return finish("error", job.tab.name .. " did not open.") end
+        if ready == nil then return skip(job, job.tab.name .. " did not open.") end
         if ready then
             job.phase = "plan"
             dirty.items = true
         end
     elseif job.phase == "plan" then
-        run_plan(job)
+        run_plan(job, now)
     elseif job.phase == "moves" then
         run_moves(job, now)
     elseif job.phase == "return" then
@@ -820,30 +1025,51 @@ end
 local function run_preview(now)
     local tab = E.shown
     if now - wanted_at > PREVIEW_IDLE_MS or not tab or tab.layout ~= "grid" then return end
-    local key = table.concat({ tab.record, versions[tab.record] or 0, cfg.sort_mode, cfg.sort_fill }, "|")
-    local p = E.preview
+    local recipe = E.recipe(tab.record)
+    local key = table.concat({ tab.record, versions[tab.record] or 0, Recipe.sign(recipe), Groups.sign(), Recipe.needs_value(recipe) and Prices.waiting == 0 and Prices.rev or 0 }, "|")
+    local p = E.coming or E.preview
     if not p or p.key ~= key then
         local s = call(core.stash.get_tab_state, { record = tab.record })
         if type(s) ~= "table" or not s.loaded then return end
         local grid = read_grid(tab)
         if not grid then return end
-        E.preview = { key = key, grid = grid, co = coroutine.create(function() return pack(grid) end) }
+        E.coming = { key = key, grid = grid, co = coroutine.create(function() return pack(grid) end) }
         return
     end
     if not p.co then return end
     local done, r, err = Slice.resume(p.co, SLICE_MS)
     if done then
         p.co, p.result = nil, r
+        E.preview, E.coming = p, nil
         if err then core.log_error("Stasher: preview failed: " .. err) end
     end
 end
 
+function E.find(text)
+    local out = {}
+    if text == "" then return out end
+    local rows = rows_of(call(core.stash.get_loaded_items, { light = true }))
+    for _, r in ipairs(rows) do
+        if E.matches(r, text) then out[r.record] = (out[r.record] or 0) + 1 end
+    end
+    return out
+end
+
+function E.matches(row, text)
+    local name = (tostring(row.name) .. " " .. tostring(row.unique_name or "") .. " " .. tostring(row.class_name or row.class) .. " " .. tostring(row.rarity or "")):lower()
+    for word in text:lower():gmatch("%S+") do
+        if not name:find(word, 1, true) then return false end
+    end
+    return true
+end
+
 function E.tick(now)
+    Prices.tick(now)
     local open = call(core.game_ui.is_open, "stash") == true
     if open ~= E.open then
         E.open = open
         tabs_at = -math.huge
-        if open then affinity = {} else E.shown, E.preview = nil, nil end
+        if open then affinity = {} else E.shown, E.preview, E.coming = nil, nil, nil end
         dirty.plan = true
     end
     if open and now - tabs_at > 500 then read_tabs(now) end
@@ -853,10 +1079,13 @@ function E.tick(now)
     if job then
         if job.phase == "open" then
             run_open(job, now)
+            if E.job == job and job.kind == "open" and job.phase == "begin" then E.job = nil end
         elseif not open then
             finish("warning", "The stash was closed.")
         elseif job.kind == "stash" then
             run_stash(job, now)
+        elseif job.kind == "gather" then
+            run_gather(job, now)
         else
             run_sort(job, now)
         end
@@ -874,8 +1103,8 @@ function E.area_changed()
         E.job = nil
         say("warning", "Stopped: you left the area.")
     end
-    E.open, E.shown, E.preview, releasing = false, nil, nil, nil
-    affinity = {}
+    E.open, E.shown, E.preview, E.coming, releasing = false, nil, nil, nil, nil
+    affinity, E.undo = {}, {}
     dirty.items = true
 end
 

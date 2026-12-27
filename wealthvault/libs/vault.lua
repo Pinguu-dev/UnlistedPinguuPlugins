@@ -88,7 +88,11 @@ local function read_states(now, visible)
     for _, s in ipairs(states) do parents[s.record] = s.name end
     for _, s in ipairs(states) do
         seen[s.record] = true
-        names[s.record] = s.parent and parents[s.parent] or s.name
+        local name = s.parent and parents[s.parent] or s.name or "Unnamed tab"
+        if names[s.record] ~= name then
+            names[s.record] = name
+            changed = changed or pages[s.record] ~= nil
+        end
         if s.loaded then
             if not pages[s.record] then dirty[s.record] = true end
         elseif (tries[s.record] or 0) < LOAD_TRIES then
@@ -122,7 +126,7 @@ local function read_page(record)
         local unique = row.rarity == "unique" and row.unique_name or nil
         page[#page + 1] = {
             key = tostring(row.id) .. "|" .. tostring(unique or ""), id = row.id, name = tostring(unique or row.name), stack = row.stack or 1, visual_id = row.visual_id,
-            chaos = p and p.total or nil, group = Groups.of(row, p and p.kind, line), line = line, tab = record == BAG and "Inventory" or names[record],
+            chaos = p and p.total or nil, group = Groups.of(row, p and p.kind, line), line = line,
         }
     end
     pages[record] = page
@@ -158,7 +162,8 @@ local function add_up()
     changed = false
     local by_key, items, by_group = {}, {}, {}
     local total, count, unpriced = 0, 0, 0
-    for _, page in pairs(pages) do
+    for record, page in pairs(pages) do
+        local tab = record == BAG and "Inventory" or names[record] or "Unnamed tab"
         for _, e in ipairs(page) do
             count += 1
             if not e.chaos then
@@ -172,8 +177,8 @@ local function add_up()
                 end
                 it.stack += e.stack
                 it.chaos += e.chaos
-                it.tabs[e.tab] = (it.tabs[e.tab] or 0) + e.chaos
-                if it.tabs[e.tab] > it.best then it.best, it.tab = it.tabs[e.tab], e.tab end
+                it.tabs[tab] = (it.tabs[tab] or 0) + e.chaos
+                if it.tabs[tab] > it.best then it.best, it.tab = it.tabs[tab], tab end
                 total += e.chaos
                 by_group[e.group] = (by_group[e.group] or 0) + e.chaos
             end
@@ -252,6 +257,7 @@ end
 
 function V.stash_changed(record)
     dirty[record] = true
+    if names[record] == nil then states_at = -math.huge end
 end
 
 function V.bag_changed()

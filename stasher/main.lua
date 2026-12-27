@@ -1,8 +1,11 @@
 local Engine = require("engine")
 local Ui = require("ui")
 local Button = require("button")
+local Window = require("window")
+local Recipe = require("sort.recipe")
+local Groups = require("groups")
 
-local DEFAULTS = { affinity = true, rest = "", tidy = false, close = false, delay = 60, sort_mode = "smart", sort_fill = "col_major", next_uid = 1 }
+local DEFAULTS = { affinity = true, rest = "", tidy = false, close = false, delay = 60, next_uid = 1 }
 
 local cfg = core.storage.get("config") or {}
 for k, v in pairs(DEFAULTS) do
@@ -10,6 +13,13 @@ for k, v in pairs(DEFAULTS) do
 end
 cfg.rules = cfg.rules or {}
 cfg.locked = cfg.locked or {}
+cfg.recipes = cfg.recipes or {}
+cfg.groups = cfg.groups or {}
+Groups.list = cfg.groups
+if not cfg.recipe then
+    cfg.recipe = Recipe.from_mode(cfg.sort_mode, cfg.sort_fill)
+    cfg.sort_mode, cfg.sort_fill = nil, nil
+end
 
 local function save()
     core.storage.set("config", cfg)
@@ -17,9 +27,15 @@ local function save()
 end
 
 Engine.setup(cfg, core.storage.get("tabs") or {}, function(tabs) core.storage.set("tabs", tabs) end)
-Ui.setup(cfg, save)
+Ui.setup(cfg, save, Window.toggle)
+Window.setup(cfg, save)
+Button.setup(Window.toggle)
 
 local keys = {
+    {
+        run = Window.toggle,
+        field = core.ui.keybind({ id = "window_key", label = "Open Stasher", panel = "Hotkeys", default = 0, tooltip = "Shows or hides the Stasher window." }),
+    },
     {
         run = Engine.start_stash,
         field = core.ui.keybind({ id = "stash_key", label = "Stash inventory", panel = "Hotkeys", default = 0, tooltip = "Opens the stash if one is near and puts everything away. Press again to stop." }),
@@ -73,11 +89,16 @@ end
 
 function on_area_change()
     Engine.area_changed()
+    Window.close()
 end
 
 local hud = core.hud.panel({ id = "progress", title = "Stasher", x = 24, y = 160, width = 240 })
 
 function on_render()
+    if in_game and Window.shown then
+        Window.render(core.get_update_time())
+        return
+    end
     local shown = Button.render()
     local job = Engine.job
     if not job or shown then return end

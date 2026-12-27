@@ -31,6 +31,13 @@ local function has_stash()
     return area ~= nil and (area:is_town() == true or area:is_hideout() == true)
 end
 
+local on_open = nil
+local tool_hot = false
+
+function Button.setup(open)
+    on_open = open
+end
+
 function Button.update(enabled)
     place = nil
     if not enabled then return end
@@ -117,6 +124,32 @@ local function draw(p, r)
     draw_note(p, r)
 end
 
+local function draw_tool(p, r, x)
+    local h, tone = r.h, tool_hot and BRIGHT or GOLD
+    if tool_hot then p:glow(x, r.y, h, h, { color = alpha(GOLD, 90), size = h * 0.45, rounding = 3 }) end
+    p:rect(x, r.y, h, h, { gradient = tool_hot and { HOT_TOP, HOT_BOTTOM } or { TOP, BOTTOM }, vertical = true, rounding = 2 })
+    p:rect(x, r.y, h, h, { rounding = 2, border = alpha(tone, 230), border_width = 1 })
+    p:rect(x + 3, r.y + 3, h - 6, h - 6, { rounding = 1, border = alpha(tone, tool_hot and 120 or 55), border_width = 1 })
+    p:icon(x + h * 0.27, r.y + h * 0.27, "layers", { size = h * 0.46, color = tone })
+end
+
+local function press_area(id, x, y, w, h)
+    local ui = core.imgui
+    ui.set_next_window_pos(x, y, "always")
+    ui.set_next_window_size(w, h, "always")
+    ui.push_style_var("window_padding", 0, 0)
+    ui.push_style_var("window_border_size", 0)
+    ui.push_style_var("window_min_size", 1, 1)
+    local clicked, hot, active = false, false, false
+    if ui.begin_window("##stasher_" .. id, WINDOW) then
+        clicked = ui.invisible_button("area", w, h)
+        hot, active = ui.is_item_hovered(), ui.is_item_active()
+    end
+    ui.end_window()
+    ui.pop_style_var(3)
+    return clicked, hot, active
+end
+
 function Button.render()
     local r = place
     if not r then
@@ -126,20 +159,12 @@ function Button.render()
     local p = core.render.painter()
     if not p then return false end
     draw(p, r)
-
-    local ui = core.imgui
-    ui.set_next_window_pos(r.x, r.y, "always")
-    ui.set_next_window_size(r.w, r.h, "always")
-    ui.push_style_var("window_padding", 0, 0)
-    ui.push_style_var("window_border_size", 0)
-    ui.push_style_var("window_min_size", 1, 1)
-    local clicked = false
-    if ui.begin_window("##stasher_button", WINDOW) then
-        clicked = ui.invisible_button("stash", r.w, r.h)
-        hovered, held = ui.is_item_hovered(), ui.is_item_active()
-    end
-    ui.end_window()
-    ui.pop_style_var(3)
+    local tool_x = r.x + r.w + r.h * 0.45
+    draw_tool(p, r, tool_x)
+    local clicked, opened
+    clicked, hovered, held = press_area("button", r.x, r.y, r.w, r.h)
+    opened, tool_hot = press_area("tool", tool_x, r.y, r.h, r.h)
+    if opened then on_open() end
     if clicked then Engine.start_stash() end
     return true
 end

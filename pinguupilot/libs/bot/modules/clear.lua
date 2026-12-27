@@ -775,6 +775,7 @@ function M.debug(ctx)
 end
 
 local BOSS_WAIT_CELLS = 60
+local BEFORE_BOSS = { "ritual", "abyss" }
 
 local function score(ctx, key, cell)
     return BASE * ctx.priority(key) * depth_mult(cell)
@@ -816,6 +817,11 @@ local function propose_story(ctx, out)
             repeatable = true, score = score(ctx, "clear_explore", fr.cell),
         }
     end
+end
+
+function M.exploring(ctx)
+    local fr = st.req and st.req.explore
+    return fr ~= nil and fr.cell ~= nil and not st.tiles_done[fr.id] and not ctx.tasks.blacklist["explore:" .. tostring(fr.id)]
 end
 
 function M.propose(ctx, out)
@@ -881,8 +887,11 @@ function M.propose(ctx, out)
             t.interrupt, t.score = true, FREED_SCORE
         end
     end
-    local ritual = ctx.bot.by_id and ctx.bot.by_id.ritual
-    local boss_waits = not bar_fight and ritual ~= nil and ctx.bot.enabled(ritual) and ritual.before_boss(ctx)
+    local boss_waits = false
+    for _, id in ipairs(BEFORE_BOSS) do
+        local m = ctx.bot.by_id and ctx.bot.by_id[id]
+        if not bar_fight and m ~= nil and ctx.bot.enabled(m) and m.before_boss(ctx) then boss_waits = true end
+    end
     for _, r in ipairs(st.req.completion) do
         if not (boss_waits and r.boss and r.cell and Move.dist(ctx.pos, r.cell) > BOSS_WAIT_CELLS) then add(r, "clear_boss") end
     end

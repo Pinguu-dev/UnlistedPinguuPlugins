@@ -168,6 +168,8 @@ local function can_townrun(ctx)
     return type(left) == "number" and left >= 1
 end
 
+M.can_townrun = can_townrun
+
 function M.visible()
     return st.list
 end

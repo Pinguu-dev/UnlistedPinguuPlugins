@@ -6,10 +6,12 @@ local GAP_MS = 2600
 local RESULT_MS = 12000
 local SETTLE_MS = 400
 local LIMIT_MS = 90000
-local ENOUGH, SAMPLE, READ = 5, 5, 10
+local ENOUGH, FEW, SAMPLE, READ = 5, 3, 5, 10
 local JUNK = 0.4
+local KEEP_MS = 1800000
 
 local Pricer = { prices = {}, job = nil }
+local answers = {}
 
 local function call(fn, ...)
     local ok, r, why = pcall(fn, ...)
@@ -22,7 +24,7 @@ local function median(list)
     return n % 2 == 1 and list[(n + 1) // 2] or (list[n // 2] + list[n // 2 + 1]) / 2
 end
 
-local function judge(rows, undercut, name)
+local function judge(rows, name)
     local list = {}
     for _, r in ipairs(rows) do
         local p = r.price
@@ -35,7 +37,7 @@ local function judge(rows, undercut, name)
     while #list > 2 and list[1] < typical * JUNK do table.remove(list, 1) end
     local cheap = {}
     for i = 1, math.min(SAMPLE, #list) do cheap[i] = list[i] end
-    return median(cheap) * (1 - undercut / 100), #list, list[1]
+    return median(cheap), #list, list[1]
 end
 
 function Pricer.start(rows, undercut, on_price, on_done)
@@ -47,7 +49,7 @@ function Pricer.start(rows, undercut, on_price, on_done)
             queue[#queue + 1] = g
         end
     end
-    Pricer.job = { queue = queue, total = #queue, done = 0, at = core.get_update_time(), next_at = 0, step = 1, undercut = undercut, on_price = on_price, on_done = on_done, text = "Opening the market" }
+    Pricer.job = { queue = queue, total = #queue, done = 0, at = core.get_update_time(), next_at = 0, stage = 1, search = 1, undercut = undercut, on_price = on_price, on_done = on_done, text = "Opening the market" }
 end
 
 local function finish(kind, text)
@@ -55,6 +57,11 @@ local function finish(kind, text)
     Pricer.job = nil
     if job.opened then call(core.game_ui.close_panels) end
     job.on_done(kind, text)
+end
+
+function Pricer.forget()
+    table.clear(Pricer.prices)
+    table.clear(answers)
 end
 
 function Pricer.stop()
@@ -65,28 +72,60 @@ local function settle(job, price)
     local g = table.remove(job.queue, 1)
     Pricer.prices[g.sig] = price
     job.done += 1
-    job.step, job.best, job.loose = 1, nil, nil
+    job.plan, job.stage, job.search, job.best, job.solid, job.cap, job.loose, job.refused = nil, 1, 1, nil, nil, nil, nil, nil
     job.on_price(g.sig, price)
 end
 
-local function read(job, st)
-    local rows = call(core.market.results, READ)
-    local chaos, count, low = judge(type(rows) == "table" and rows or {}, job.undercut, job.loose and job.queue[1].row.unique_name or nil)
-    local total = tonumber(st.ids) or type(st.ids) == "table" and #st.ids or count
-    job.sent = nil
-    if chaos and (not job.best or count > job.best.count) then
-        local amount, code = Coins.nice(chaos)
-        job.best = { amount = amount, code = code, count = count, low = low, exact = job.exact, what = job.what, total = total }
+local function key_of(q, loose)
+    local parts = { q.type, tostring(q.name or loose) }
+    for group, body in pairs(q.filters) do
+        for id, f in pairs(body.filters) do parts[#parts + 1] = group .. id .. tostring(f.option) .. tostring(f.min) end
     end
-    if count < ENOUGH and job.step < Goods.STEPS and not job.last then
-        job.step += 1
-        return
+    for _, group in ipairs(q.stats or {}) do
+        for _, f in ipairs(group.filters) do parts[#parts + 1] = f.id .. ":" .. tostring(f.min) .. ":" .. tostring(f.max) .. group.type .. tostring(group.min) end
     end
+    table.sort(parts)
+    return table.concat(parts, "|")
+end
+
+local function conclude(job, solid)
     local best = job.best
-    if not best then return settle(job, { conf = "none", why = "Nobody sells one like it" }) end
-    best.conf = best.exact and best.count >= ENOUGH and "sure" or "rough"
-    best.why = best.count .. (best.count >= READ and "+" or "") .. " offers, " .. best.what
-    settle(job, best)
+    if not best then return settle(job, { conf = "none", why = job.refused and "The market does not know this item" or "Nobody sells one like it" }) end
+    local chaos, what = best.chaos, best.what
+    if job.cap and job.cap < chaos then chaos, what = job.cap, "a better one is cheaper" end
+    local amount, code = Coins.nice(chaos * (1 - job.undercut / 100))
+    settle(job, {
+        amount = amount, code = code, count = best.count, low = best.low,
+        conf = solid and best.exact and best.count >= ENOUGH and "sure" or "rough",
+        why = best.count .. (best.count >= READ and "+" or "") .. " offers, " .. what,
+    })
+end
+
+local function take(job, answer)
+    local stage = job.plan[job.stage]
+    local chaos, count = answer.chaos, answer.count
+    if chaos then
+        local solid = count >= (stage.all and FEW or ENOUGH)
+        if stage.exact and not solid then job.cap = answer.low end
+        local best = job.best
+        if not best or solid and (not job.solid or chaos > best.chaos) then
+            job.best = { chaos = chaos, count = count, low = answer.low, what = stage.what, exact = stage.exact }
+        end
+        job.solid = job.solid or solid
+    end
+    job.search += 1
+    if job.search <= #stage.searches then return end
+    job.search, job.stage = 1, job.stage + 1
+    if job.solid or job.stage > #job.plan then conclude(job, job.solid) end
+end
+
+local function read(job)
+    local rows = call(core.market.results, READ)
+    local chaos, count, low = judge(type(rows) == "table" and rows or {}, job.loose and job.queue[1].row.unique_name or nil)
+    local answer = { chaos = chaos, count = count, low = low, at = core.get_update_time() }
+    job.sent = nil
+    answers[job.key] = answer
+    take(job, answer)
 end
 
 function Pricer.tick(now)
@@ -127,21 +166,28 @@ function Pricer.tick(now)
         local age = now - job.sent
         if age < SETTLE_MS then return end
         local loaded = (tonumber(st.loaded) or 0) > 0 or (tonumber(st.ids) or 0) == 0
-        if not st.searching and not st.loading and (loaded or age > RESULT_MS) then return read(job, st) end
+        if not st.searching and not st.loading and (loaded or age > RESULT_MS) then return read(job) end
         if age > RESULT_MS then
             job.sent = nil
             settle(job, { conf = "none", why = "The market did not answer" })
         end
         return
     end
-    if now < job.next_at or st.searching or st.loading then return end
+    if st.searching or st.loading then return end
     local g = job.queue[1]
-    job.text = "Looking up " .. Goods.name(g.row)
-    local q, exact, what, last = Goods.query(g.row, job.step, job.loose)
+    job.plan = job.plan or Goods.plan(g.row)
+    local stage = job.plan[job.stage]
+    job.text = "Comparing " .. Goods.name(g.row) .. ", " .. stage.what
+    local q = stage.searches[job.search]
+    if job.loose then q.term, q.name = g.row.unique_name, nil end
+    local key = key_of(q, job.loose and g.row.unique_name)
+    local known = answers[key]
+    if known and now - known.at < KEEP_MS then return take(job, known) end
+    if now < job.next_at then return end
     local ok, why = call(core.market.search, q)
     if ok then
         job.sent, job.next_at, job.limited = now, now + GAP_MS, nil
-        job.exact, job.what, job.last = exact, what, last
+        job.key = key
         return
     end
     if why == "rate_limited" or why == "request_pending" or why == "searching" or why == "not_ready" then
@@ -157,7 +203,8 @@ function Pricer.tick(now)
     end
     core.log_warning("Shopkeeper: search refused: " .. tostring(why))
     job.next_at = now + GAP_MS
-    settle(job, { conf = "none", why = "The market does not know this item" })
+    job.refused = true
+    take(job, { count = 0 })
 end
 
 return Pricer

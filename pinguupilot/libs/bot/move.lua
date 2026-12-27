@@ -353,7 +353,52 @@ local function hop_cell(hop)
     return { x = hop.x, y = hop.y, via = true, via_kind = "telepad", lands = hop.lands }
 end
 
+local PACE_MS, PACE_WALKED, PACE_WAYS = 15000, 400, 3
+local PACE_FAR, PACE_CLOSER, PACE_SAME = 60, 15, 40
+local PACE_RATIO, PACE_WINDOW_MS = 3, 30000
+local STRAIGHT_MS = 30000
+local pace = nil
+local straight_until = -math.huge
+
+local function avoiding()
+    return Move.avoid_danger and core.get_update_time() >= straight_until
+end
+
+local function check_pace(now, pos, cell)
+    local far = dist(pos, cell)
+    if not pace or dist(pace, cell) > PACE_SAME or now - pace.seen > PACE_MS or far < PACE_FAR then
+        pace = { x = cell.x, y = cell.y, best = far, at = now, seen = now, walked = 0, ways = 0, px = pos.x, py = pos.y }
+        return nil
+    end
+    local step = dist(pos, { x = pace.px, y = pace.py })
+    pace.seen, pace.px, pace.py = now, pos.x, pos.y
+    pace.walked += step
+    if far < pace.best - PACE_CLOSER then
+        pace.best, pace.at, pace.walked, pace.ways, pace.straight, pace.x1 = far, now, 0, 0, nil, nil
+        return nil
+    end
+    if not pace.x1 then pace.x1, pace.x2, pace.y1, pace.y2 = pos.x, pos.x, pos.y, pos.y end
+    pace.x1, pace.x2 = math.min(pace.x1, pos.x), math.max(pace.x2, pos.x)
+    pace.y1, pace.y2 = math.min(pace.y1, pos.y), math.max(pace.y2, pos.y)
+    if now - pace.at < PACE_MS or pace.walked < PACE_WALKED or pace.ways < PACE_WAYS then return nil end
+    local dx, dy = pace.x2 - pace.x1, pace.y2 - pace.y1
+    if pace.walked < PACE_RATIO * math.sqrt(dx * dx + dy * dy) then
+        if now - pace.at > PACE_WINDOW_MS then pace.at, pace.walked, pace.ways, pace.x1 = now, 0, 0, nil end
+        return nil
+    end
+    core.log(string.format("Bot: back and forth to %.0f,%.0f: at %.0f,%.0f, walked %.0f cells in %.0f s with %d ways, never closer than %.0f, now %d cells of path%s, %s", cell.x, cell.y, pos.x, pos.y,
+        pace.walked, (now - pace.at) / 1000, pace.ways, pace.best, path and #path or 0, goal and goal.hop and ", over a link" or "", pace.straight and "giving up on it" or "going straight through the danger"))
+    if pace.straight then
+        pace = nil
+        return "give_up"
+    end
+    pace.at, pace.walked, pace.ways, pace.straight, pace.x1 = now, 0, 0, true, nil
+    straight_until = now + STRAIGHT_MS
+    return "straight"
+end
+
 local function request_path(from, to, key, plain)
+    if pace then pace.ways += 1 end
     from = core.nav.find_walkable_cell(from.x, from.y, 10) or from
     local dest = Move.spot(to.x, to.y, 20, true)
         or Move.spot(to.x, to.y, 45, true)
@@ -370,7 +415,7 @@ local function request_path(from, to, key, plain)
     if hop then
         local hj = nil
         if dist(from, hop) >= HOP_REACHED then
-            hj = core.nav.find_path_job({ x = from.x, y = from.y }, { x = hop.x, y = hop.y }, { replaces = job, soft_margin = WALL_MARGIN, avoid_danger = Move.avoid_danger and { cost = 3000 } or nil })
+            hj = core.nav.find_path_job({ x = from.x, y = from.y }, { x = hop.x, y = hop.y }, { replaces = job, soft_margin = WALL_MARGIN, avoid_danger = avoiding() and { cost = 3000 } or nil })
             hop = hj and hop
         elseif job then
             pcall(job.cancel, job)
@@ -390,7 +435,7 @@ local function request_path(from, to, key, plain)
     end
     local opts = { replaces = job, soft_margin = WALL_MARGIN, blocked = dead_links() }
     if stuck_level > 0 and not plain then opts.live_blockers = true end
-    if Move.avoid_danger then opts.avoid_danger = { cost = 3000 } end
+    if avoiding() then opts.avoid_danger = { cost = 3000 } end
     local around = not plain and walls_between(from, dest)
     local j, why
     if around then
@@ -948,6 +993,13 @@ function Move.to(ctx, cell, key, opts)
     if goal and goal.key == key and goal.dest and dist(goal, cell) <= REPATH_GOAL_SHIFT and dist(goal.dest, cell) > near and dist(pos, goal.dest) <= math.max(near, 6) then
         Move.status = "arrived (closest walkable spot)"
         return "arrived"
+    end
+    local paced = check_pace(now, pos, cell)
+    if paced == "give_up" then
+        Move.reset()
+        return "fail", "going back and forth"
+    elseif paced == "straight" then
+        goal = nil
     end
     if not opts.urgent and ctx.pilot.casting() then
         if anchor then anchor.at = now end

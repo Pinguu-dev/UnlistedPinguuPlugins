@@ -1,6 +1,7 @@
 local Rules = require("bot.rules")
 local Items = require("bot.items")
 local Lock = require("bot.baglock")
+local Store = require("bot.store")
 
 local R = Rules.rule
 
@@ -184,6 +185,11 @@ local function find_tabs(all, name)
     return out
 end
 M.find_tabs = find_tabs
+function M.targets_of(mc, row, all)
+    local tabs = M.pick_targets(mc, row, all)
+    if mc.any_tab then M.add_free_tabs(tabs, all) end
+    return tabs
+end
 M.stash_tabs = stash_tabs
 
 local function tab_state(t)
@@ -242,6 +248,9 @@ local function fits(row, t)
     return why ~= "not_loaded" and why ~= "loading"
 end
 
+local SEARCHED_IN = { Map = "waystone_tabs", TowerAugmentation = "tablet_tabs" }
+local PLAIN_TABS = { normal = true, premium = true, quad = true }
+
 local function rule_tab_names(mc, row)
     local item = Items.normalize(row, false)
     local names = {}
@@ -253,9 +262,47 @@ local function rule_tab_names(mc, row)
     if row.class == "StackableCurrency" and (mc.currency_tabs or "") ~= "" then
         for _, n in ipairs(list_of(mc.currency_tabs)) do names[#names + 1] = n end
     end
+    local searched = SEARCHED_IN[row.class]
+    if searched then
+        for _, n in ipairs(list_of(Store.module("device")[searched])) do names[#names + 1] = n end
+    end
     for _, n in ipairs(list_of(mc.dump_tabs)) do names[#names + 1] = n end
     return names
 end
+
+function M.rule_tabs(class)
+    local set = {}
+    for _, rule in ipairs(Store.module("stash").rules or {}) do
+        if rule.enabled ~= false and type(rule.classes) == "table" and rule.classes[class] then
+            for _, n in ipairs(list_of(rule.tabs or "")) do set[tostring(n):lower()] = true end
+        end
+    end
+    return set
+end
+
+local function currency_tabs_of(all)
+    local out = {}
+    for _, t in ipairs(all or {}) do
+        if usable(t) and not t.remove_only and tostring(t.type):lower() == "currency" then out[#out + 1] = t end
+    end
+    return out
+end
+
+local function add_free_tabs(tabs, all)
+    local known = {}
+    for _, t in ipairs(tabs) do known[t.record] = true end
+    local dm = Store.module("device")
+    for _, text in ipairs({ dm.waystone_tabs or "", dm.tablet_tabs or "" }) do
+        for _, n in ipairs(list_of(text)) do
+            for _, t in ipairs(find_tabs(all, n)) do known[t.record] = true end
+        end
+    end
+    for _, t in ipairs(all or {}) do
+        if usable(t) and not t.remove_only and not known[t.record] and PLAIN_TABS[tostring(t.type):lower()] then tabs[#tabs + 1] = t end
+    end
+end
+
+M.add_free_tabs = add_free_tabs
 
 local function targets(mc, row, all)
     local out, seen = {}, {}
@@ -267,6 +314,7 @@ local function targets(mc, row, all)
                 st.missing[tostring(name)] = true
                 core.log_warning("Bot: stash tab not found: " .. tostring(name))
             end
+            if row.class == "StackableCurrency" then found = currency_tabs_of(all) end
         end
         for _, t in ipairs(found) do
             if not seen[t.record] then
@@ -277,6 +325,8 @@ local function targets(mc, row, all)
     end
     return out
 end
+
+M.pick_targets = targets
 
 local function count_main(match)
     local n = 0
@@ -623,7 +673,7 @@ local function stash_item(ctx, mc, row, all)
     local k = item_key(row)
     local last = st.last_req[k]
     if last and ctx.now - last < REQUEST_GAP_MS then return "busy", "waiting for the stash" end
-    local tabs = targets(mc, row, all)
+    local tabs = M.targets_of(mc, row, all)
     st.tab_fail[k] = st.tab_fail[k] or {}
     local fails = st.tab_fail[k]
     for _, t in ipairs(tabs) do

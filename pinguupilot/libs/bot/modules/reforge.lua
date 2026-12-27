@@ -67,6 +67,7 @@ end
 local function tablet_kept_by(row)
     local mc = device_cfg()
     if mc.strategy == "Breach Farmer" and mc.breach_tablets ~= false and W.tablet_matches({ contains = "", type = "Breach", blacklist = "" }, row) then return "Breach" end
+    if mc.strategy == "Abyss Farmer" and mc.abyss_tablets ~= false and W.tablet_matches({ contains = "", type = "Abyss", blacklist = "" }, row) then return "Abyss" end
     for _, list in ipairs({ mc.tablets or {}, mc.exp_way_own == true and mc.exp_way_tablets or {}, mc.exp_grand_own == true and mc.exp_grand_tablets or {} }) do
         for index, t in ipairs(list) do
             if t.enabled == true then
