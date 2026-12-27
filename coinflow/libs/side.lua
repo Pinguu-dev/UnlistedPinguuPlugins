@@ -3,16 +3,22 @@ local Deal = require("deal")
 local Dealer = require("dealer")
 local Pen = require("pen")
 local Art = require("art")
+local Surface = require("surface")
 
 local Side = {}
 
 local alpha = Pen.alpha
 local WIDE = 336
 local ASK_MS = 3000
+local CHART, FITS = 202, 6
 local ask = { id = nil, what = nil, at = -math.huge }
 
 local function card(pen, y, h, th)
     pen:rect(0, y, WIDE, h, { gradient = { { 19, 26, 43, 255 }, { 12, 16, 28, 255 } }, vertical = true, rounding = 20, border = alpha(th.muted, 40), border_width = 1 })
+end
+
+local function ratio(v)
+    return v >= 1 and Market.number(v) .. " : 1" or "1 : " .. Market.number(1 / v)
 end
 
 local function ladder(pen, list, y, step, tone, th, most)
@@ -20,8 +26,7 @@ local function ladder(pen, list, y, step, tone, th, most)
         local e = list[i]
         local ry = y + (i - 1) * step
         pen:rect(14, ry, math.max(3, (WIDE - 28) * math.sqrt(e.stock / most)), 19, { color = alpha(tone, i == 1 and 80 or 38), rounding = 5 })
-        local rate = e.rate >= 1 and Market.number(e.rate) .. " : 1" or "1 : " .. Market.number(1 / e.rate)
-        pen:text(22, ry + 2, rate, 12, i == 1 and th.text or th.text2, nil, "semibold")
+        pen:text(22, ry + 2, ratio(e.rate), 12, i == 1 and th.text or th.text2, nil, "semibold")
         pen:text(WIDE - 22, ry + 2, Market.number(e.stock), 12, i == 1 and th.text or th.text2, "right")
     end
 end
@@ -47,6 +52,48 @@ local function market(pen, th)
     pen:text(18, 168, "Waiting next to you", 12, th.accent2, nil, "medium")
     ladder(pen, book.rivals, 187, 23, th.accent2, th, most)
     if #book.rivals == 0 then pen:text(WIDE / 2, 220, "Nobody, you would be the only one", 12, th.muted, "center") end
+end
+
+local plot = {}
+
+local function chart(pen, y, h, th)
+    card(pen, y, h, th)
+    if plot.pay ~= Deal.pay or plot.get ~= Deal.get or plot.rev ~= Market.rev then
+        local main, coin = Deal.pay, Deal.get
+        if Market.is_fiat(main) and (not Market.is_fiat(coin) or (Market.value(main, 1) or 0) < (Market.value(coin, 1) or 0)) then main, coin = coin, main end
+        plot = { pay = Deal.pay, get = Deal.get, rev = Market.rev, main = main, coin = coin, list = Market.history(main, coin) }
+    end
+    local a, b, list = Market.items[plot.main], Market.items[plot.coin], plot.list
+    pen:text(18, y + 13, "Last 7 days", 16, th.text, nil, "semibold")
+    pen:text(18, y + 36, pen:fit(a.name .. " in " .. b.name, WIDE - 36, 12), 12, th.text2)
+    if not list then
+        pen:text(WIDE / 2, y + 104, "No price history for this pair", 13, th.muted, "center")
+        return
+    end
+    local n = #list
+    local change = (list[n] / list[1] - 1) * 100
+    local tone = change >= 0 and th.success or th.error
+    pen:text(WIDE - 18, y + 14, string.format("%+.0f %%", change), 15, tone, "right", "bold")
+    local lo, hi = math.huge, -math.huge
+    for _, v in ipairs(list) do lo, hi = math.min(lo, v), math.max(hi, v) end
+    local x, w, top, tall = 18, WIDE - 36, y + 72, 78
+    local span = hi - lo
+    local line, area = {}, {}
+    for i, v in ipairs(list) do
+        line[i] = { x + (i - 1) / (n - 1) * w, top + (span > hi * 1e-4 and (hi - v) / span or 0.5) * tall }
+        area[i] = line[i]
+    end
+    area[n + 1], area[n + 2] = { x + w, top + tall + 10 }, { x, top + tall + 10 }
+    pen:poly(area, { fill = alpha(tone, 34), color = alpha(tone, 0), closed = true, concave = true })
+    pen:poly(line, { color = alpha(tone, 235), thickness = 2.2 })
+    local at = n
+    if pen:hit(x - 8, top - 12, w + 16, tall + 30) then at = math.clamp(math.floor(((Surface.mx - pen.x) / pen.k - x) / w * (n - 1) + 1.5), 1, n) end
+    local p = line[at]
+    if at < n then pen:line(p[1], top - 4, p[1], top + tall + 10, 1, alpha(th.text2, 90)) end
+    pen:circle(p[1], p[2], 4.5, { color = tone })
+    pen:circle(p[1], p[2], 2, { color = th.text })
+    pen:text(18, y + h - 24, at == n and "today" or n - at == 1 and "1 day ago" or n - at .. " days ago", 11.5, th.muted)
+    pen:text(WIDE - 18, y + h - 25, ratio(list[at]), 13, th.text, "right", "semibold")
 end
 
 local function outbid(o)
@@ -92,7 +139,10 @@ end
 
 local function orders(pen, th, now)
     local y = 308
-    card(pen, y, 572, th)
+    local short = Deal.pay and Deal.get and #Dealer.orders <= FITS
+    local h = short and 572 - CHART or 572
+    card(pen, y, h, th)
+    if short then chart(pen, y + h + 12, CHART - 12, th) end
     pen:text(18, y + 13, "Orders", 16, th.text, nil, "semibold")
     pen:text(78, y + 16, #Dealer.orders .. " / " .. Dealer.slots, 12.5, th.muted)
     local ready = 0
@@ -101,8 +151,8 @@ local function orders(pen, th, now)
     end
     if ready > 0 and pen:chip(WIDE - 142, y + 10, 128, 26, "Collect all  " .. ready, { on = true, size = 12, off = Dealer.busy() }) then Deal.collect_all() end
     if #Dealer.orders == 0 then
-        pen:icon(WIDE / 2 - 17, y + 236, "coins", 34, alpha(th.muted, 120))
-        pen:text(WIDE / 2, y + 282, "No open orders", 13.5, th.muted, "center")
+        pen:icon(WIDE / 2 - 17, y + h / 2 - 34, "coins", 34, alpha(th.muted, 120))
+        pen:text(WIDE / 2, y + h / 2 + 12, "No open orders", 13.5, th.muted, "center")
         return
     end
     for i = 1, math.min(10, #Dealer.orders) do order(pen, Dealer.orders[i], y + 46 + (i - 1) * 52, th, now) end

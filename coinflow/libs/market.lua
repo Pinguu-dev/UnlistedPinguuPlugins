@@ -72,6 +72,11 @@ local function prices(now)
     end
     local chaos = Market.items[CHAOS]
     if chaos then chaos.chaos = 1 end
+    for _, g in ipairs(Market.groups) do
+        for _, it in ipairs(g.list) do
+            if not g.face or it.volume > g.face.volume then g.face = it end
+        end
+    end
     Market.popular, Market.rising = {}, {}
     for _, it in ipairs(Market.list) do
         if it.volume > 0 then Market.popular[#Market.popular + 1] = it end
@@ -155,6 +160,26 @@ function Market.money(chaos)
     if div and chaos >= div then return Market.number(chaos / div) .. " div" end
     if ex and chaos < 1 then return Market.number(chaos / ex) .. " ex" end
     return Market.number(chaos) .. " chaos"
+end
+
+local function index(id, back, depth)
+    if id == DIVINE then return 1 end
+    local it = Market.items[id]
+    local s = it and it.spark
+    if not s or #s <= back or not it.pair or depth > 2 then return nil end
+    local base = index(it.pair, back, depth + 1)
+    return base and base * math.max(1 + s[#s - back] / 100, 0.001) / math.max(1 + s[#s] / 100, 0.001)
+end
+
+function Market.history(pay, get)
+    local a, b = Market.value(pay, 1), Market.value(get, 1)
+    if not a or not b or b <= 0 then return nil end
+    local out = {}
+    for back = 6, 0, -1 do
+        local x, y = index(pay, back, 0), index(get, back, 0)
+        if x and y then out[#out + 1] = a / b * x / y end
+    end
+    return #out > 1 and out or nil
 end
 
 function Market.payout(id, n)

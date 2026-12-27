@@ -15,7 +15,7 @@ local PANEL = 0.617
 local NOTE_MS, TOAST_MS, GROW_MS, GLIDE_MS = 7000, 9000, 220, 55
 
 local cfg = core.storage.get("config") or {}
-for k, v in pairs({ auto = true, toast = true, guard = 15 }) do
+for k, v in pairs({ toast = true, guard = 15 }) do
     if cfg[k] == nil then cfg[k] = v end
 end
 Deal.guard = cfg.guard
@@ -23,7 +23,7 @@ Deal.load()
 Dealer.history = core.storage.get("history") or {}
 
 local left_open, right_open, centre = false, false, nil
-local in_game, shown, was_open = false, cfg.auto, false
+local in_game, shown, was_open = false, false, false
 local opened_at, drawn_at = 0, 0
 local toasts = {}
 
@@ -47,7 +47,7 @@ function on_tick(stage)
     Dealer.tick(now)
     if Dealer.open ~= was_open then
         was_open = Dealer.open
-        shown, opened_at = cfg.auto, now
+        shown = false
         close()
         Picker.reset()
         Market.touch()
@@ -199,7 +199,7 @@ function on_workspace()
             kit.card("Your last trades", function()
                 local list = Dealer.history
                 if #list == 0 then
-                    kit.empty("coins", "No trades yet", "Open the Currency Exchange in game, Coinflow shows up on its own.")
+                    kit.empty("coins", "No trades yet", "Open the Currency Exchange in game and press Open Coinflow at the top.")
                     return
                 end
                 kit.list("trades", #list, function(n)
@@ -210,7 +210,6 @@ function on_workspace()
             end)
         else
             kit.card("Settings", function()
-                setting("Open with the Currency Exchange", "auto")
                 setting("Tell me when an order is finished", "toast")
                 kit.field("Skip bulk sales below the usual price by", function()
                     local changed, value = kit.number("guard", cfg.guard, { min = 1, max = 60, step = 1, unit = "%" })

@@ -15,6 +15,8 @@ local MODES = { { "now", "Right now" }, { "first", "First in line" }, { "best", 
 local NAMES = { "Divine", "Chaos", "Exalted" }
 local SHIFT = 0x10
 local GOLD = { 255, 206, 92, 255 }
+local GRADES = { { -10, "Bad price" }, { -4, "Below usual" }, { 1, "Fair price" }, { 5, "Good price" }, { math.huge, "Very good price" } }
+local BREAKS = { -25, -10, -4, 1, 5, 12 }
 local PAD = { "7", "8", "9", "4", "5", "6", "1", "2", "3", "C", "0", "OK" }
 
 local pad = nil
@@ -53,6 +55,10 @@ local function coin(pen, side, x, th, now)
     end
 end
 
+local function near(pen, x)
+    return (pen:hit(x - 124, 230, 248, 128))
+end
+
 local function amount(pen, side, x, th, now)
     if not Deal[side] then return end
     local n = Deal.shown(side)
@@ -72,18 +78,17 @@ local function amount(pen, side, x, th, now)
     if spin ~= 0 then Deal.nudge(side, (spin > 0 and 1 or -1) * (core.input.is_key_down(SHIFT) and 10 or 1)) end
     local typing = pad and pad.side == side and pad.text ~= "" and pad.text
     pen:text(x, y + 8, typing or n and string.format("%d", n) or "…", 25, over and tone or n and th.text or th.muted, "center", "bold")
-    local list = side == "pay" and { { "1", 1 }, { "10", 10 }, { "Half", 0 }, { "All", 0 } } or { { "1", 1 }, { "10", 10 }, { "100", 100 }, { "Max", 0 } }
     local held = Market.have(Deal[side])
-    list[3][2] = side == "pay" and math.max(1, held // 2) or 100
-    if side == "pay" then list[4][2] = math.max(1, held) end
+    local list = side == "pay" and { { "1", 1 }, { "Half", math.max(1, held // 2) }, { "All", math.max(1, held) }, { "10", 10 } } or { { "10", 10 }, { "1", 1 }, { "Max" }, { "100", 100 } }
+    local all = near(pen, x)
     for i, c in ipairs(list) do
-        if pen:chip(x - w / 2 + (i - 1) * 60, y + 53, 56, 24, c[1], { size = 12 }) then Deal.set(side, c[1] == "Max" and Deal.most() or c[2]) end
+        if (all or i == 2 or i == 3) and pen:chip(x - w / 2 + (i - 1) * 60, y + 53, 56, 24, c[1], { size = 12 }) then Deal.set(side, c[2] or Deal.most()) end
     end
 end
 
 local function coins(pen, side, x, th)
     local other = side == "pay" and "get" or "pay"
-    if not Deal[other] then return end
+    if not Deal[other] or not Market.is_fiat(Deal[side]) and not near(pen, x) then return end
     local plain = not Market.is_fiat(Deal[other])
     local n = plain and (Deal.shown(other) or 1)
     local total = plain and Market.value(Deal[other], n)
@@ -120,20 +125,32 @@ local function stream(pen, th, now)
     end
 end
 
-local function trend(pen, th)
-    local id = Deal.get and not Market.is_fiat(Deal.get) and Deal.get or Deal.pay
-    local it = id and Market.items[id]
-    if not it or #it.spark < 2 then return end
-    local lo, hi = math.huge, -math.huge
-    for _, v in ipairs(it.spark) do lo, hi = math.min(lo, v), math.max(hi, v) end
-    local x, y, w, h = MID - 72, 158, 144, 30
-    local up = it.change >= 0
-    local tone = up and th.success or th.error
-    local line = {}
-    for i, v in ipairs(it.spark) do line[i] = { x + (i - 1) / (#it.spark - 1) * w, y + h - (v - lo) / math.max(hi - lo, 1e-6) * h } end
-    pen:poly(line, { color = alpha(tone, 230), thickness = 2 })
-    pen:circle(line[#line][1], line[#line][2], 3, { color = tone })
-    pen:text(MID, 196, string.format("%s%.0f %% in 7 days", up and "+" or "", it.change), 12, alpha(tone, 255), "center", "medium")
+local function gauge(pen, th)
+    if not Deal.pay or not Deal.get then return end
+    local q = Deal.quote
+    local edge = q and q.edge
+    local x, y, w = MID - 100, 319, 200
+    local step, at = (w + 4) / 5, nil
+    if edge then
+        at = 1
+        while at < 5 and edge >= GRADES[at][1] do at += 1 end
+    end
+    local function tone(i)
+        return i < 3 and mix(th.error, th.warning, (i - 1) / 2) or mix(th.warning, th.success, (i - 2) / 2)
+    end
+    for i = 1, 5 do pen:rect(x + (i - 1) * step, y, step - 4, 7, { color = alpha(at and tone(i) or th.muted, i == at and 255 or 60), rounding = 3.5 }) end
+    pen:text(x, y + 13, "bad", 10.5, th.muted)
+    pen:text(x + w, y + 13, "very good", 10.5, th.muted, "right")
+    if not at then
+        pen:text(MID, y - 23, q and "No usual price known" or "Price check", 13, th.muted, "center", "medium")
+        return
+    end
+    local part = math.clamp((edge - BREAKS[at]) / (BREAKS[at + 1] - BREAKS[at]), 0, 1)
+    local kx = x + (at - 1) * step + 4 + part * (step - 12)
+    pen:circle(kx, y + 3.5, 7, { color = { 9, 12, 21, 255 } })
+    pen:circle(kx, y + 3.5, 5, { color = th.text })
+    local note = math.abs(edge) < 0.5 and "" or string.format("  %+.1f %%", edge)
+    pen:text(MID, y - 23, GRADES[at][2] .. note, 13.5, mix(tone(at), th.text, 0.25), "center", "semibold")
 end
 
 local function rate_line(q)
@@ -150,12 +167,11 @@ local function centre(pen, th, now)
         pen:icon(MID - 9, COIN_Y - 11, "refresh-cw", 18, over and th.text or th.text2)
         if click then Deal.swap() end
     end
-    trend(pen, th)
     if Deal.quote then pen:text(MID, 14, pen:fit(rate_line(Deal.quote), 330, 13, "medium"), 13, th.text2, "center", "medium") end
     if not Deal.pay or not Deal.get then return end
     local best = Deal.quotes and Deal.quotes.best
     for i, m in ipairs(MODES) do
-        local x, y, w, h = MID - 88, 222 + (i - 1) * 44, 176, 39
+        local x, y, w, h = MID - 100, 152 + (i - 1) * 43, 200, 39
         local on = Deal.mode == m[1]
         local q = Deal.quotes and Deal.quotes[m[1]]
         local over, click = pen:hit(x, y, w, h)
@@ -202,10 +218,9 @@ local function button(pen, th, now)
     if not q then return end
     local parts = {}
     parts[1] = q.now >= 1 and "Fills at once" or q.now > 0 and string.format("%.0f %% fills at once, the rest waits", math.max(1, q.now * 100)) or "Waits until someone takes it"
-    if q.edge then parts[2] = math.abs(q.edge) < 0.5 and "usual price" or string.format("%.1f %% %s the usual price", math.abs(q.edge), q.edge > 0 and "above" or "below") end
     parts[#parts + 1] = Market.number(q.fee) .. " gold fee"
     if Deal.drive == "pay" and Deal.amount > q.pay then parts[#parts + 1] = Market.number(Deal.amount - q.pay) .. " stay with you" end
-    pen:text(MID, 427, Deal.warn or table.concat(parts, "   ·   "), 12.5, Deal.warn and th.warning or q.edge and q.edge >= 0.5 and th.success or th.text2, "center", "medium")
+    pen:text(MID, 427, Deal.warn or table.concat(parts, "   ·   "), 12.5, Deal.warn and th.warning or th.text2, "center", "medium")
 end
 
 local function keypad(pen, th)
@@ -254,6 +269,7 @@ function Hero.draw(pen, th, now)
     coins(pen, "pay", LEFT, th)
     coins(pen, "get", RIGHT, th)
     centre(pen, th, now)
+    gauge(pen, th)
     button(pen, th, now)
 end
 

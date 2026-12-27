@@ -1,6 +1,7 @@
 local Move = require("bot.move")
 local Items = require("bot.items")
 local Rules = require("bot.rules")
+local Tasks = require("bot.tasks")
 
 local M = {
     id = "ritual",
@@ -94,6 +95,20 @@ local function altar_info(seen)
     return recs, tonumber(r.completed), tonumber(r.total)
 end
 
+local function open_altars(recs)
+    local r = altar_cache.ok and altar_cache.r
+    local out = {}
+    for _, a in ipairs(type(r) == "table" and r.altars or {}) do
+        if a.x and a.y and (tonumber(a.state) or 0) < 3 then
+            local known = false
+            for _, o in ipairs(out) do known = known or Move.dist(o, a) <= SAME_CELL end
+            for _, x in ipairs(recs) do known = known or Move.dist(x, a) <= SAME_CELL and (tonumber(x.state) or 0) >= 3 end
+            if not known then out[#out + 1] = { x = a.x, y = a.y } end
+        end
+    end
+    return out
+end
+
 local function interactables()
     local out = {}
     for _, path in ipairs(ALTAR_PATHS) do
@@ -178,6 +193,7 @@ local function update_pulse(ctx, recs)
                 core.log("Bot: marking ritual altar " .. k .. " as needing a nav grid update")
                 st.revisit[k] = { x = r.x, y = r.y, radius = r.radius }
             end
+            st.fenced = true
         elseif Move.dist(ctx.pos, r) <= 20 then
             st.revisit[k] = nil
         end
@@ -185,6 +201,16 @@ local function update_pulse(ctx, recs)
             if Move.dist(ip, r) <= SAME_CELL then st.ignored[ik] = nil end
         end
     end
+end
+
+local function circle_gone(recs)
+    if not st.fenced then return end
+    for _, r in ipairs(recs) do
+        if is_running(r) then return end
+    end
+    st.fenced = nil
+    st.reach = {}
+    Tasks.reopen()
 end
 
 local function frontier(ctx)
@@ -196,7 +222,28 @@ local function frontier(ctx)
     return st.frontier
 end
 
-function M.propose(ctx, out)
+local CUT_OFF_MS = 4000
+local PENDING_MS = 5000
+local BOSS_TIME_MS = 120000
+
+function M.before_boss(ctx)
+    if require("bot.store").module("device").strategy ~= require("bot.atlas").RITUAL_FARMER then return false end
+    if ctx.now - (st.pending_at or -math.huge) > PENDING_MS then return false end
+    local minutes = ctx.bot.time_limit()
+    local map = ctx.bot.map
+    return minutes <= 0 or map == nil or ctx.now - map.started < minutes * 60000 - BOSS_TIME_MS
+end
+
+local function note_pending(ctx, out, first)
+    for i = first, #out do
+        if not ctx.tasks.blacklist[out[i].key] then
+            st.pending_at = ctx.now
+            return
+        end
+    end
+end
+
+local function propose(ctx, out)
     local mc = ctx.mcfg(M.id)
     local okT, at = pcall(ctx.area.get_area_type, ctx.area)
     local act_area = okT and at == 2
@@ -204,6 +251,7 @@ function M.propose(ctx, out)
     local actors = interactables()
     local recs, completed, total = altar_info(#actors > 0)
     update_pulse(ctx, recs)
+    circle_gone(recs)
     local prio = ctx.priority("ritual")
 
     if st.shopped then
@@ -254,6 +302,18 @@ function M.propose(ctx, out)
         end
     end
 
+    for _, a in ipairs(open_altars(recs)) do
+        local k = loc_key(a)
+        if not actor_at(actors, a) and not st.ignored[k] and not st.given_up[k] and reachable(ctx, "altar:" .. k, a, 10) then
+            local key = "ritual:" .. k .. ":0"
+            if not ctx.tasks.blacklist[key] then actionable = true end
+            out[#out + 1] = {
+                key = key, kind = "altar", label = "Go to Ritual altar", cell = { x = a.x, y = a.y },
+                data = { loc = { x = a.x, y = a.y } }, repeatable = true, collect = true, score = ctx.score(110, prio, Move.dist(ctx.pos, a)),
+            }
+        end
+    end
+
     local ignored_n = 0
     for _ in pairs(st.ignored) do ignored_n += 1 end
     local nothing_left
@@ -263,13 +323,25 @@ function M.propose(ctx, out)
         nothing_left = not actionable
     end
 
+    local searching = false
     if not nothing_left and not actionable and mc.explore ~= false and (not act_area or mc.explore_acts == true) then
         local f = frontier(ctx)
         if f and not ctx.tasks.blacklist["ritual_explore:" .. tostring(f.id)] then
+            searching = true
             out[#out + 1] = {
                 key = "ritual_explore:" .. tostring(f.id), kind = "goto", label = "Explore for Ritual altars", cell = f.cell,
                 data = { near = 15 }, collect = true, score = 100 * ctx.priority("ritual_explore"),
             }
+        end
+    end
+
+    if nothing_left or actionable or searching or (completed or 0) == 0 then
+        st.cut_off_at = nil
+    else
+        st.cut_off_at = st.cut_off_at or ctx.now
+        if ctx.now - st.cut_off_at > CUT_OFF_MS then
+            nothing_left = true
+            ctx.log_once("ritual cut off", "Bot: no way to the last Ritual altars, buying the favours now")
         end
     end
 
@@ -308,6 +380,12 @@ function M.propose(ctx, out)
             end
         end
     end
+end
+
+function M.propose(ctx, out)
+    local first = #out + 1
+    propose(ctx, out)
+    note_pending(ctx, out, first)
 end
 
 local function threats_near(ctx, loc, radius)

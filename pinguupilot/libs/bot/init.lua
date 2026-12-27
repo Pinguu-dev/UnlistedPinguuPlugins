@@ -1663,6 +1663,7 @@ local function map_tick(ctx)
                 for key in pairs(Tasks.blacklist) do
                     if tostring(key):find("^explore:") or key == "boss_spot" then Tasks.blacklist[key] = nil end
                 end
+                Tasks.reopen()
                 Tasks.failed = {}
                 Move.reset()
                 Bot.event("no way on, looking for doors and retrying (" .. m.retries .. (boss_open and ", boss still alive)" or "/3)"))

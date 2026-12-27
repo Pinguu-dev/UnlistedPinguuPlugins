@@ -774,6 +774,8 @@ function M.debug(ctx)
     return table.concat(lines, "\n")
 end
 
+local BOSS_WAIT_CELLS = 60
+
 local function score(ctx, key, cell)
     return BASE * ctx.priority(key) * depth_mult(cell)
 end
@@ -879,12 +881,16 @@ function M.propose(ctx, out)
             t.interrupt, t.score = true, FREED_SCORE
         end
     end
-    for _, r in ipairs(st.req.completion) do add(r, "clear_boss") end
+    local ritual = ctx.bot.by_id and ctx.bot.by_id.ritual
+    local boss_waits = not bar_fight and ritual ~= nil and ctx.bot.enabled(ritual) and ritual.before_boss(ctx)
+    for _, r in ipairs(st.req.completion) do
+        if not (boss_waits and r.boss and r.cell and Move.dist(ctx.pos, r.cell) > BOSS_WAIT_CELLS) then add(r, "clear_boss") end
+    end
     for _, r in ipairs(st.req.rares) do add(r, "clear_rares") end
     if c.kill_nearby then
         for _, r in ipairs(st.req.nearby) do add(r, "clear_nearby") end
     end
-    for _, h in ipairs(bar_fight and {} or st.req.hints) do
+    for _, h in ipairs((bar_fight or boss_waits) and {} or st.req.hints) do
         if h.spot then
             out[#out + 1] = {
                 key = "boss_spot", kind = "boss", label = "Go to " .. tostring(st.boss and st.boss.names[1] or "the boss"), cell = h.cell, spot = h.spot,

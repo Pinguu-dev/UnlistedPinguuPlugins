@@ -294,13 +294,7 @@ function Tasks.finish(task, status, note)
     if task.module then plans[task.module] = nil end
     if status == "done" then
         if not task.repeatable then Tasks.done[task.key] = true end
-        if task.module and task.module.id == "doors" then
-            for key in pairs(Tasks.no_way) do
-                Tasks.blacklist[key] = nil
-                Tasks.failed[key] = nil
-            end
-            Tasks.no_way = {}
-        end
+        if task.module and task.module.id == "doors" then Tasks.reopen() end
     elseif status == "fail" then
         if tostring(note):find("no_way", 1, true) then Tasks.no_way[task.key] = true end
         local counts, limit = Tasks.failed, task.max_fails or FAILS_TO_BLACKLIST
@@ -315,6 +309,14 @@ function Tasks.finish(task, status, note)
     end
     Tasks.note = note and (task.label .. ": " .. note) or nil
     if Tasks.current == task then Tasks.current = nil end
+end
+
+function Tasks.reopen()
+    for key in pairs(Tasks.no_way) do
+        Tasks.blacklist[key] = nil
+        Tasks.failed[key] = nil
+    end
+    Tasks.no_way = {}
 end
 
 function Tasks.run(task, ctx)
