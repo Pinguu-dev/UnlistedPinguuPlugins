@@ -84,7 +84,7 @@ function on_tick(stage)
     Holo.tick(now, cfg.lane)
 end
 
-function on_render()
+local function draw_pinguu_overlay()
     if home and cfg.on and not blocked then Holo.draw(true) end
 end
 
@@ -136,4 +136,18 @@ function on_workspace()
         kit.text("Click a hologram in your hideout to walk there and open it. They hide while a game window is open.", { muted = true })
         if V.ready and Money.divine then kit.text("Your vault: " .. Money.text(V.total), { muted = true }) end
     end)
+end
+
+-- SDK 36: use the foreground layer for this plugin only. Restore the default
+-- even if drawing returns early or raises an error, so other plugins are unaffected.
+function on_render()
+    local set_depth = core.render.set_depth
+    if type(set_depth) ~= "function" then
+        draw_pinguu_overlay()
+        return
+    end
+    set_depth("top")
+    local ok, err = pcall(draw_pinguu_overlay)
+    set_depth()
+    if not ok then error(err, 0) end
 end
