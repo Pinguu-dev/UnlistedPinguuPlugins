@@ -90,7 +90,8 @@ return Pickup.module({
             local st, note = corrupt_step(e, m, task, ctx)
             if st then return st, note end
         end
-        local res, why = ctx.act.interact(ctx, e, task.key, { force = true, retry_ms = 400, close_after = CLOSE_AFTER })
+        local res, why = ctx.act.interact(ctx, e, task.key, { force = true, retry_ms = 1100, close_after = CLOSE_AFTER })
+        if res == "sent" or res == "waiting" then ctx.bot.encounter_pause(ctx.now, 1100) end
         if res == "fail" then
             if clicks == 0 or Tasks.path_blocked(why) then
                 task.max_fails = FIRST_TRIES
@@ -99,6 +100,7 @@ return Pickup.module({
             task.state.pause = ctx.now + RETRY_PAUSE_MS
         elseif res == "sent" then
             Crystals.clicked(task.entity_id, ctx.now)
+            task.state.pause = ctx.now + 900
             clicks += 1
         end
         return "running", "opening essence (" .. clicks .. " clicks)"

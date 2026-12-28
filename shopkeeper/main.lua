@@ -42,7 +42,7 @@ function on_area_change()
     S.area_changed()
 end
 
-function on_render()
+local function draw_pinguu_overlay()
     if not in_game then return end
     local age = S.sale_age(core.get_update_time())
     if not age then return end
@@ -62,4 +62,18 @@ end
 function on_workspace()
     seen_at = core.get_update_time()
     Page.draw()
+end
+
+-- SDK 36: use the foreground layer for this plugin only. Restore the default
+-- even if drawing returns early or raises an error, so other plugins are unaffected.
+function on_render()
+    local set_depth = core.render.set_depth
+    if type(set_depth) ~= "function" then
+        draw_pinguu_overlay()
+        return
+    end
+    set_depth("top")
+    local ok, err = pcall(draw_pinguu_overlay)
+    set_depth()
+    if not ok then error(err, 0) end
 end

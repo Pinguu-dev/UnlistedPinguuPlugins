@@ -486,7 +486,7 @@ local function draw_legend()
     end
 end
 
-function on_render()
+local function draw_pinguu_overlay()
     if hidden or core.get_stage() ~= core.stage.IN_GAME then return end
     if next(paths) == nil then return end
     if cfg.ground then draw_ground() end
@@ -592,3 +592,17 @@ function on_workspace()
 end
 
 load()
+
+-- SDK 36: use the foreground layer for this plugin only. Restore the default
+-- even if drawing returns early or raises an error, so other plugins are unaffected.
+function on_render()
+    local set_depth = core.render.set_depth
+    if type(set_depth) ~= "function" then
+        draw_pinguu_overlay()
+        return
+    end
+    set_depth("top")
+    local ok, err = pcall(draw_pinguu_overlay)
+    set_depth()
+    if not ok then error(err, 0) end
+end

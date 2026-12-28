@@ -121,7 +121,7 @@ local function toast(p, k, w, th, now)
     end
 end
 
-function on_render()
+local function draw_coinflow()
     if not in_game then return end
     local p, now = core.render.painter(), core.get_update_time()
     local th = core.ui.theme()
@@ -162,6 +162,21 @@ function on_render()
     Picker.draw(Pen.new(p, k, x + 24 * k, y + 530 * k), th, dt, now)
     Side.draw(Pen.new(p, k, x + 816 * k, y + 64 * k), th, now)
     Hero.keypad(main, th)
+end
+
+function on_render()
+    if not in_game then return end
+    -- SDK 36: the exchange is now composed above default-depth game shapes.
+    -- This replacement interface must be in front of native game windows.
+    local set_depth = core.render.set_depth
+    if type(set_depth) ~= "function" then
+        draw_coinflow()
+        return
+    end
+    set_depth("top")
+    local ok, err = pcall(draw_coinflow)
+    set_depth() -- restore default depth even after an early return or error
+    if not ok then error(err, 0) end
 end
 
 function on_exchange_changed(what)
