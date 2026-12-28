@@ -422,9 +422,26 @@ local function draw_session(theme, clock)
     panel:canvas(40, function(p) draw_numbers(p, theme, cells) end)
 end
 
+local WINDOWS = { "stash", "guild_stash", "purchase", "sell", "trade", "merchant_shop", "exchange", "character", "passive_tree", "world_map" }
+local COVER_MS = 100
+local cover = { at = -math.huge, open = false }
+
+function O.covered()
+    local now = core.get_update_time()
+    if now - cover.at < COVER_MS then return cover.open end
+    cover.at, cover.open = now, false
+    for _, name in ipairs(WINDOWS) do
+        if core.game_ui.is_open(name) == true then
+            cover.open = true
+            break
+        end
+    end
+    return cover.open
+end
+
 function O.render(theme)
     local cfg = Store.cfg().overlay
-    if not cfg.enabled then return end
+    if not cfg.enabled or O.covered() then return end
     local clock = core.get_update_time()
     if not Bot.running and not (Bot.stopped_at and clock - Bot.stopped_at < STOPPED_MS) then return end
     panel = panel or core.hud.panel({ id = "copilot_bot", title = "Map Bot", x = 24, y = 120, width = WIDTH })

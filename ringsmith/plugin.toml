@@ -1,6 +1,6 @@
 id = "ringsmith"
 name = "Ringsmith"
-version = "1.0.5"
+version = "1.0.6"
 author = "Pinguu"
 description = "Crafts the Mnemonic Ring step by step: finds the base, buys what is missing after asking you, and uses every omen and orb in the right order."
 icon = "gem"

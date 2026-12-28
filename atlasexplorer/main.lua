@@ -314,13 +314,18 @@ function on_render()
     if w < 1 or h < 1 then return end
     local k = math.clamp(math.min(h / 1080, w / 1660), 0.6, 2.5)
     local now = core.get_update_time()
-    if shown then return chart(p, w, h, k, now) end
+    local depth = core.render.set_depth
+    if shown then
+        if depth then depth("top") end
+        return chart(p, w, h, k, now)
+    end
     if core.endgame.is_open() ~= true then return end
     local up = Overlay.draw(p, k, now, { group = s.group, marks = cfg.marks, track = track, gold = GOLD, oriented = cfg.up ~= nil })
     if up and up ~= cfg.up then
         cfg.up, Stars.up = up, up
         save()
     end
+    if depth then depth("top") end
     pill(p, k, h)
 end
 

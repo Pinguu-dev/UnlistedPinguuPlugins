@@ -85,7 +85,9 @@ function on_tick(stage)
 end
 
 function on_render()
-    if home and cfg.on and not blocked then Holo.draw(true) end
+    if not (home and cfg.on) or blocked then return end
+    if core.render.set_depth then core.render.set_depth("world") end
+    Holo.draw(true)
 end
 
 function on_area_change()

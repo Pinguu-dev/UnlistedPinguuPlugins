@@ -200,6 +200,7 @@ end
 
 function on_render()
     if core.get_stage() ~= core.stage.IN_GAME then return end
+    if core.render.set_depth then core.render.set_depth("world") end
     local p = core.render.painter()
     local theme = core.ui.theme()
     local f = current_filter()

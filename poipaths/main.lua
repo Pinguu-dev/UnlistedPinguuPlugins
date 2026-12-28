@@ -486,10 +486,30 @@ local function draw_legend()
     end
 end
 
+local WINDOWS = { "stash", "guild_stash", "purchase", "sell", "trade", "merchant_shop", "exchange", "character", "passive_tree", "world_map" }
+local COVER_MS = 100
+local cover = { at = -math.huge, open = false }
+
+local function covered()
+    local now = core.get_update_time()
+    if now - cover.at < COVER_MS then return cover.open end
+    cover.at, cover.open = now, false
+    for _, name in ipairs(WINDOWS) do
+        if core.game_ui.is_open(name) == true then
+            cover.open = true
+            break
+        end
+    end
+    return cover.open
+end
+
 function on_render()
     if hidden or core.get_stage() ~= core.stage.IN_GAME then return end
     if next(paths) == nil then return end
+    local depth = core.render.set_depth
+    if depth then depth("world") end
     if cfg.ground then draw_ground() end
+    if depth then depth("auto") end
     if cfg.map then
         local view = core.map.get_view()
         if view then
@@ -497,7 +517,7 @@ function on_render()
             if p then draw_map(p, view) end
         end
     end
-    if cfg.legend then draw_legend() end
+    if cfg.legend and not covered() then draw_legend() end
 end
 
 function on_workspace()

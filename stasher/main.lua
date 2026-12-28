@@ -95,6 +95,7 @@ end
 local hud = core.hud.panel({ id = "progress", title = "Stasher", x = 24, y = 160, width = 240 })
 
 function on_render()
+    if core.render.set_depth then core.render.set_depth("top") end
     if in_game and Window.shown then
         Window.render(core.get_update_time())
         return

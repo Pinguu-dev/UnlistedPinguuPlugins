@@ -1,6 +1,6 @@
 id = "atlasexplorer"
 name = "Atlas Explorer"
-version = "2.0.0"
+version = "2.0.1"
 author = "mariaoffner, Pinguu"
 description = "Your whole Atlas as a living star chart: find Citadels, bosses and rewards, plan the shortest tour and follow it on the real Atlas."
 icon = "compass"

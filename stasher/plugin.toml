@@ -1,6 +1,6 @@
 id = "stasher"
 name = "Stasher"
-version = "2.2.0"
+version = "2.2.1"
 author = "Pinguu"
 description = "Sorts your stash tabs into groups, finds items and puts your inventory into the right tabs."
 icon = "package"

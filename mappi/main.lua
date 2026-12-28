@@ -38,7 +38,9 @@ function on_area_change()
 end
 
 function on_render()
-    if in_game then Overlay.render() end
+    if not in_game then return end
+    if core.render.set_depth then core.render.set_depth("top") end
+    Overlay.render()
 end
 
 function on_workspace()

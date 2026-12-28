@@ -920,6 +920,7 @@ function on_render()
         return
     end
 
+    if core.render.set_depth then core.render.set_depth("world") end
     local p = core.render.painter()
     if not p then return end
 

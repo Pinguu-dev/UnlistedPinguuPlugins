@@ -123,6 +123,7 @@ end
 
 function on_render()
     if not in_game then return end
+    if core.render.set_depth then core.render.set_depth("top") end
     local p, now = core.render.painter(), core.get_update_time()
     local th = core.ui.theme()
     Pen.theme = th

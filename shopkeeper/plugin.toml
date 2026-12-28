@@ -1,6 +1,6 @@
 id = "shopkeeper"
 name = "Shopkeeper"
-version = "1.2.0"
+version = "1.2.1"
 author = "Pinguu"
 description = "Finds market prices for your items, puts them up for sale and lowers what does not sell."
 icon = "store"

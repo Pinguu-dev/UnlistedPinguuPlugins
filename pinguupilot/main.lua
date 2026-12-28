@@ -2389,6 +2389,7 @@ end
 
 function on_render()
     if core.get_stage() ~= core.stage.IN_GAME then return end
+    if core.render.set_depth then core.render.set_depth("world") end
     local theme = core.ui.theme()
     aim.screen = nil
     if state.target_id then
@@ -2415,7 +2416,7 @@ function on_render()
     end
     draw_overlay(theme)
     bot_call("render", BotUI.render, theme)
-    if not s.hud:get() then return end
+    if not s.hud:get() or require("bot.overlay").covered() then return end
     panel:value("Combat", combat_key.on and "ON" or "OFF", { color = combat_key.on and theme.success or theme.error })
     if s.travel_key:get() ~= 0 or s.travel_mode:get() == 2 then
         panel:value("Travel", travel_key.on and "ON" or "OFF", { color = travel_key.on and theme.success or theme.muted })

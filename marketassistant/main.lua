@@ -1266,6 +1266,7 @@ function on_render()
     layout(x, y, W, H, k)
 
     local items = state.collapsed and {} or visible_items(selected_folder())
+    if core.render.set_depth then core.render.set_depth("top") end
     local p = core.render.painter()
     if p then draw_panel(p, theme, st, items, k) end
 

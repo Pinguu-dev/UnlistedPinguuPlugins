@@ -29,8 +29,12 @@ end
 function on_render()
     if not in_game or not Hunt.me then return end
     Route.poll()
+    local depth = core.render.set_depth
+    if depth then depth("world") end
     if cfg.ground then Trace.draw() end
+    if depth then depth("auto") end
     Chart.draw(cfg)
+    if depth then depth("world") end
     if cfg.side then Side.draw(cfg) end
 end
 

@@ -1,6 +1,6 @@
 id = "marketassistant"
 name = "Market Assistant"
-version = "2.0.0"
+version = "2.0.1"
 author = "Pinguu"
 description = "Bookmarks for market searches: one-click searches, folders, trade-link import and a panel right in the market window."
 icon = "store"

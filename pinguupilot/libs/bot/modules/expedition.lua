@@ -2620,6 +2620,7 @@ function M.overlay(theme)
     end
     local okV, view = pcall(core.map.get_view)
     if not okV or not view then return end
+    if core.render.set_depth then core.render.set_depth("auto") end
     local p = core.render.painter()
     if not p then return end
     local function chain(points, color, thickness)
