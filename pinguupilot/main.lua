@@ -710,17 +710,32 @@ local function pick_target(from, range, keep, boss_only)
         end
     end
     local candidates = {}
-    local why = { untargetable = 0, dead = 0, bot = 0, cannot_hit = 0, no_sight = 0 }
+    local why = { untargetable = 0, dead = 0, bot = 0, cannot_hit = 0, no_sight = 0, not_ready = 0 }
     for _, row in ipairs(rows) do
         if row.targetable == false then why.untargetable += 1
         elseif row.health_percent ~= nil and row.health_percent <= 0 then why.dead += 1
         elseif not Bot.filter(row) then why.bot += 1
         elseif not attackable(row) then why.cannot_hit += 1 end
-        if (not boss_only or row.boss == true) and row.targetable ~= false and (row.health_percent == nil or row.health_percent > 0) and Bot.filter(row) and attackable(row) then
+        -- A boss-room marker also covers walkable map tiles. Never discard actual packs just because the marker overlaps.
+        if row.targetable ~= false and (row.health_percent == nil or row.health_percent > 0) and Bot.filter(row) and attackable(row) then
             local value = score(row)
-            if pack_bonus then value = value + pack_bonus(row) end
-            if keep and row.id == keep then value = value + 500 end
-            candidates[#candidates + 1] = { row = row, value = value }
+            if row.boss == true and (boss_only or s.boss_ready:get()) then
+                if boss_ready(row) then
+                    if boss_only then value = value + 100000 end
+                else
+                    -- Prefer hittable packs while keeping the dormant boss as a wait-only fallback.
+                    value = value - 100000
+                    why.not_ready += 1
+                end
+            elseif boss_only and (not row.entity or row.entity:is_alive() ~= true or row.entity:is_hostile() ~= true or row.entity:is_targetable() ~= true or row.entity:cannot_be_damaged() == true) then
+                value = nil
+                why.cannot_hit += 1
+            end
+            if value ~= nil then
+                if pack_bonus then value = value + pack_bonus(row) end
+                if keep and row.id == keep then value = value + 500 end
+                candidates[#candidates + 1] = { row = row, value = value }
+            end
         end
     end
     table.sort(candidates, function(a, b) return a.value > b.value end)
@@ -2106,7 +2121,7 @@ local function do_skills(me, now)
     tick.seq, tick.action_name, tick.target_row, tick.busy = seq, action_name, target, busy
     local eff = effective_rotation(target)
     local waiting_boss = combat_key.on and target and target.boss == true and s.boss_ready:get() and not boss_ready(target)
-    local waiting_target = combat_key.on and inside and not boss_ready(target)
+    local waiting_target = combat_key.on and inside and (not target or (target.boss == true and not boss_ready(target)))
     if target and target.boss == true and boss_ready(target) then
         boss_room_cache.last_id, boss_room_cache.last_room = target.id, room_key
     end
