@@ -49,6 +49,7 @@ local SAY = {
     ["Enemy distance <="] = function(v) return "enemy is within " .. num(v) .. " cells" end,
     ["Enemy distance >="] = function(v) return "enemy is at least " .. num(v) .. " cells away" end,
     ["Enemy life <= %"] = function(v) return "enemy life is at most " .. num(v) .. "%" end,
+    ["Target is hittable boss"] = function() return "target is a hittable boss" end,
     ["Enemies around enemy >="] = function(v) return num(v) .. "+ enemies around the target" end,
     ["Enemies around me >="] = function(v) return num(v) .. "+ enemies around me" end,
     ["I have buff with stacks >="] = function(v, n) return "I have at least " .. n .. "x " .. v end,
@@ -149,6 +150,22 @@ local function rotation_settings(ctx, cur)
                 ctx.touch()
             end
         end)
+        if cur.auto == 1 then
+            kit.field("Impale boss sequence", function()
+                local c, v = kit.switch("boss_impale" .. cur.uid, cur.boss_impale_sequence == true)
+                if c then cur.boss_impale_sequence = v; ctx.touch() end
+            end, { detail = "Boss-only; uses the selected skills in fixed Impale / burst phases instead of their normal priority conditions" })
+            if cur.boss_impale_sequence then
+                kit.field("Burst at boss life %", function()
+                    local c, v = kit.number("boss_hp" .. cur.uid, cur.boss_hp_goal or 95, { min = 1, max = 100 })
+                    if c then cur.boss_hp_goal = v; ctx.touch() end
+                end)
+                kit.field("Blade Vortex stacks for burst", function()
+                    local c, v = kit.number("boss_blades" .. cur.uid, cur.boss_blade_goal or 40, { min = 1, max = 100 })
+                    if c then cur.boss_blade_goal = v; ctx.touch() end
+                end)
+            end
+        end
         kit.field("Weapon set", function()
             local c, v = kit.segmented("rot_set" .. cur.uid, { "Keep", "I", "II" }, (tonumber(cur.set) or 0) + 1)
             if c then

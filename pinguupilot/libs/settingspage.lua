@@ -11,7 +11,7 @@ local PACKS = { "Only when the rarity is equal", "Can beat a higher rarity" }
 local KEYLESS_MODE = 2
 local RESET = {
     "combat_key", "combat_mode", "travel_key", "travel_mode", "rotation_key",
-    "target_mode", "range", "sticky", "los", "attackable", "pack", "pack_radius", "pack_mode", "pack_beats",
+    "target_mode", "range", "sticky", "los", "attackable", "boss_ready", "pause_no_target", "pack", "pack_radius", "pack_mode", "pack_beats",
     "rotation_mode", "auto_swap", "hideout", "background", "key_fallback", "use_combos", "debug_log",
     "overlay", "overlay_combat", "overlay_x", "overlay_y", "overlay_width", "hud", "range_circle", "target_circle",
 }
@@ -58,6 +58,8 @@ local function target_card(s)
         W.setting_toggle(s.sticky, "Stay on the target", "Until it dies or gets out of reach")
         W.setting_toggle(s.los, "Only what I can see", "Nothing behind walls")
         W.setting_toggle(s.attackable, "Skip what cannot be hurt")
+        W.setting_toggle(s.boss_ready, "Wait for a hittable boss", "Requires a visible boss life bar and a damageable target")
+        W.setting_toggle(s.pause_no_target, "Wait inside boss rooms", "Pauses Combat and Always on Travel in recognized boss rooms until a hittable boss appears; explicit travel still works")
         W.setting_toggle(s.pack, "Prefer big packs")
         kit.reveal("pack_options", s.pack:get() == true, function()
             number(s.pack_radius, "Pack size", 5, 50, "cells", "Monsters this close together count as one pack")
