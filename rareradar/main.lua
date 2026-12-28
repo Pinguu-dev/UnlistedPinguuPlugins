@@ -26,7 +26,7 @@ function on_tick(stage)
     Chart.tick(now)
 end
 
-function on_render()
+local function draw_pinguu_overlay()
     if not in_game or not Hunt.me then return end
     Route.poll()
     if cfg.ground then Trace.draw() end
@@ -112,4 +112,18 @@ function on_workspace()
             end)
         end
     end)
+end
+
+-- SDK 36: use the foreground layer for this plugin only. Restore the default
+-- even if drawing returns early or raises an error, so other plugins are unaffected.
+function on_render()
+    local set_depth = core.render.set_depth
+    if type(set_depth) ~= "function" then
+        draw_pinguu_overlay()
+        return
+    end
+    set_depth("top")
+    local ok, err = pcall(draw_pinguu_overlay)
+    set_depth()
+    if not ok then error(err, 0) end
 end
