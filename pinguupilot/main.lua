@@ -2119,6 +2119,15 @@ local function do_skills(me, now)
 
     local seq, action_name, busy = current_action(me)
     tick.seq, tick.action_name, tick.target_row, tick.busy = seq, action_name, target, busy
+    if Bot.running and Bot.phase == "map" and not target and now < (Bot.encounter_wait_until or 0) then
+        local _, old_inst = channeling(active_items())
+        if old_inst then safe(old_inst, "stopAttacking") end
+        if next(held) ~= nil then release_all_held() end
+        if cast.waiting then release_key(cast.waiting.key); cast.waiting = nil end
+        reset_run()
+        state.status = "Waiting for encounter to activate"
+        return
+    end
     local eff = effective_rotation(target)
     local waiting_boss = combat_key.on and target and target.boss == true and s.boss_ready:get() and not boss_ready(target)
     local waiting_target = combat_key.on and inside and (not target or (target.boss == true and not boss_ready(target)))
