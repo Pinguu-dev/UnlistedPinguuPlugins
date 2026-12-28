@@ -11,7 +11,7 @@ function M.next(s, f)
     local phase = s.phase
     if phase == "channel" then
         if f.impales > 0 then return "blade_vortex", "Resume Blade Vortex until Impale is depleted" end
-        if f.hp ~= nil and f.hp <= f.hp_goal and f.blades >= f.blade_goal then
+        if f.hp ~= nil and f.hp <= f.hp_goal and f.blades >= f.blade_goal and f.decay_ready ~= false then
             s.phase = "whispers"
         else
             s.phase = "shroud"
@@ -44,6 +44,7 @@ function M.next(s, f)
         phase = "herald"
     end
     if phase == "herald" then
+        if f.decay_ready == false then s.phase = "shroud"; return nil, "Decay below burst goal: rebuild" end
         if f.despair ~= true then return nil, "Burst: waiting for Despair" end
         if not f.stealth then s.phase = "stealth"; return "shroud", "Burst: restore stealth" end
         if f.blades < f.blade_goal then s.phase = "shroud"; return nil, "Blade stacks dropped: rebuild before bursting" end
