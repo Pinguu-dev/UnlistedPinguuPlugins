@@ -15,7 +15,7 @@ local PANEL = 0.617
 local NOTE_MS, TOAST_MS, GROW_MS, GLIDE_MS = 7000, 9000, 220, 55
 
 local cfg = core.storage.get("config") or {}
-for k, v in pairs({ toast = true, guard = 15, original_overlay = false }) do
+for k, v in pairs({ toast = true, guard = 15 }) do
     if cfg[k] == nil then cfg[k] = v end
 end
 Deal.guard = cfg.guard
@@ -121,7 +121,7 @@ local function toast(p, k, w, th, now)
     end
 end
 
-function on_render()
+local function draw_coinflow()
     if not in_game then return end
     local p, now = core.render.painter(), core.get_update_time()
     local th = core.ui.theme()
@@ -129,9 +129,6 @@ function on_render()
     local w, h = p:size()
     if #toasts > 0 then toast(p, h / 1080, w, th, now) end
     if not Dealer.open then return end
-    -- Native game panels are composited above game painters on some clients.
-    -- The Unlisted workspace is drawn after them, so use it by default.
-    if not cfg.original_overlay then return end
     local from, to = left_open and h * PANEL or 0, right_open and w - h * PANEL or w
     if left_open and right_open then from, to = 0, w end
     local k = math.min(h / 1080, (to - from) / (WIDE + 24))
@@ -167,6 +164,21 @@ function on_render()
     Hero.keypad(main, th)
 end
 
+function on_render()
+    if not in_game then return end
+    -- SDK 36: the exchange is now composed above default-depth game shapes.
+    -- This replacement interface must be in front of native game windows.
+    local set_depth = core.render.set_depth
+    if type(set_depth) ~= "function" then
+        draw_coinflow()
+        return
+    end
+    set_depth("top")
+    local ok, err = pcall(draw_coinflow)
+    set_depth() -- restore default depth even after an early return or error
+    if not ok then error(err, 0) end
+end
+
 function on_exchange_changed(what)
     if what == "orders" then Dealer.changed() end
 end
@@ -192,144 +204,17 @@ end
 
 local function setting(label, id)
     local changed, value = kit.toggle(label, cfg[id])
-    if changed then
-        set(id, value)
-        if id == "original_overlay" then shown = false close() end
-    end
-end
-
--- Workspace controls use the very same Deal/Dealer instances as the original
--- overlay; no new order-placement, cancellation or packet paths are added.
-local choices, names, choice_at = {}, {}, -1
-local order_id, order_confirm, order_confirm_at = nil, nil, 0
-local function item_name(id)
-    local item = id and Market.items[id]
-    return item and item.name or id or "Select currency"
-end
-
-local function currency_choices()
-    if #Market.list == choice_at then return end
-    choice_at = #Market.list
-    choices, names = table.clone(Market.list), {}
-    table.sort(choices, function(a, b)
-        if a.name == b.name then return a.id < b.id end
-        return a.name < b.name
-    end)
-    for i, it in ipairs(choices) do names[i] = it.name end
-end
-
-local function currency_field(side, label)
-    local current = 0
-    for i, it in ipairs(choices) do if it.id == Deal[side] then current = i break end end
-    kit.field(label, function()
-        local changed, idx = kit.dropdown("coinflow_" .. side, names, current, { search = true, placeholder = "Select currency" })
-        if changed and choices[idx] and not Dealer.busy() then Deal.coin(side, choices[idx].id) end
-    end)
-end
-
-local function workspace_trade(now)
-    currency_choices()
-    kit.columns({ 3, 2 }, function(i)
-        if i == 1 then
-            kit.card("Trade", function()
-                currency_field("pay", "You pay")
-                currency_field("get", "You receive")
-                if kit.button("Swap currencies", { icon = "refresh-cw" }) and not Dealer.busy() then Deal.swap() end
-                kit.field("Amount to set", function()
-                    local changed, idx = kit.dropdown("coinflow_drive", { "You pay", "You receive" }, Deal.drive == "pay" and 1 or 2)
-                    if changed and not Dealer.busy() then
-                        local side = idx == 1 and "pay" or "get"
-                        Deal.set(side, Deal.shown(side) or 1)
-                    end
-                end)
-                kit.field("Quantity", function()
-                    local changed, n = kit.number("coinflow_amount", Deal.amount, { min = 1, max = 999999, step = 1 })
-                    if changed and not Dealer.busy() then Deal.set(Deal.drive, n) end
-                end)
-                if Deal.pay and kit.button("Use all available", { icon = "package" }) and not Dealer.busy() then Deal.set("pay", math.max(1, Market.have(Deal.pay))) end
-                kit.field("Price mode", function()
-                    local modes = { "now", "first", "best" }
-                    local changed, idx = kit.dropdown("coinflow_mode", { "Right now", "First in line", "Top price" }, table.find(modes, Deal.mode) or 1)
-                    if changed and modes[idx] and not Dealer.busy() then Deal.choose(modes[idx]) end
-                end)
-                Deal.update(now)
-                local q = Deal.quote
-                if q then
-                    kit.text(Market.number(q.pay) .. " " .. item_name(Deal.pay) .. " for " .. Market.number(q.get) .. " " .. item_name(Deal.get))
-                    kit.text(Market.number(q.fee or 0) .. " gold fee", { muted = true })
-                end
-                if Dealer.note then kit.text(Dealer.note.text, { muted = true }) end
-                if Dealer.busy() then
-                    kit.text("Working")
-                    if Dealer.stoppable() and kit.button("Stop", { kind = "danger" }) then Dealer.stop() end
-                elseif Deal.block then
-                    kit.text(Deal.block, { muted = true })
-                    if Dealer.stuck and kit.button("Retry market") then Deal.go(now) end
-                elseif q then
-                    if Deal.warn then kit.text(Deal.warn) end
-                    local label = Deal.warn and Deal.armed > 0 and now - Deal.armed < 3500 and "Confirm trade" or "Place order"
-                    if kit.button(label, { kind = "primary" }) then Deal.go(now) end
-                end
-            end)
-        else
-            kit.card("Your items", function()
-                kit.text("Tradable value: " .. Market.money(Market.wealth) .. " | Gold: " .. Market.number(Dealer.gold))
-                if kit.button("Load stash", { icon = "package" }) and not Dealer.busy() then Dealer.push({ { kind = "stash" } }) end
-                local selected = kit.list("coinflow_owned", #Market.mine, function(n)
-                    local it = Market.mine[n]
-                    return { title = it.name, detail = Market.number(Market.have(it.id)), image = Art.base(it.id) }
-                end, { rows = 7, row_height = 32 })
-                if selected and Market.mine[selected] and not Dealer.busy() then Deal.sell(Market.mine[selected].id) end
-            end)
-            kit.card("Orders (" .. tostring(#Dealer.orders) .. "/" .. tostring(Dealer.slots) .. ")", function()
-                if #Dealer.orders == 0 then kit.text("No open orders", { muted = true }) return end
-                local current
-                for n, o in ipairs(Dealer.orders) do if o.id == order_id then current = n break end end
-                local picked = kit.list("coinflow_orders", #Dealer.orders, function(n)
-                    local o = Dealer.orders[n]
-                    return { title = item_name(o.have and o.have.id) .. " → " .. item_name(o.want and o.want.id), detail = o.status, icon = "coins" }
-                end, { rows = 4, selected = current, row_height = 32 })
-                if picked and Dealer.orders[picked] then order_id, order_confirm = Dealer.orders[picked].id, nil end
-                local o
-                for _, row in ipairs(Dealer.orders) do if row.id == order_id then o = row break end end
-                if o and not Dealer.busy() then
-                    if o.can_collect_bought or o.can_collect_unsold then
-                        if kit.button("Collect selected order") then Dealer.push({ { kind = "collect", id = o.id } }) end
-                    elseif o.can_cancel then
-                        local armed = order_confirm == o.id and now - order_confirm_at < 3500
-                        if kit.button(armed and "Confirm cancel (no gold refund)" or "Cancel selected order", { kind = "danger" }) then
-                            if armed then
-                                Dealer.push({ { kind = "cancel", id = o.id, chain = o.id }, { kind = "collect", id = o.id, chain = o.id } })
-                                order_confirm = nil
-                            else order_confirm, order_confirm_at = o.id, now end
-                        end
-                    end
-                end
-                if not Dealer.busy() then
-                    local ready = false
-                    for _, row in ipairs(Dealer.orders) do if row.can_collect_bought or row.can_collect_unsold then ready = true break end end
-                    if ready and kit.button("Collect all finished orders") then Deal.collect_all() end
-                end
-            end)
-        end
-    end)
+    if changed then set(id, value) end
 end
 
 function on_workspace()
     kit.heading("Coinflow", { icon = "coins" })
-    if Dealer.open and Market.ready then
-        workspace_trade(core.get_update_time())
-    elseif Dealer.open then
-        kit.text("Reading the currency exchange…")
-    else
-        kit.text("Open the Currency Exchange in game, then open this Coinflow page with Insert.", { muted = true })
-    end
     kit.columns({ 2, 1 }, function(i)
         if i == 1 then
             kit.card("Your last trades", function()
                 local list = Dealer.history
                 if #list == 0 then
-                    kit.empty("coins", "No trades yet", "Your trades will appear here.")
+                    kit.empty("coins", "No trades yet", "Open the Currency Exchange in game and press Open Coinflow at the top.")
                     return
                 end
                 kit.list("trades", #list, function(n)
@@ -340,7 +225,6 @@ function on_workspace()
             end)
         else
             kit.card("Settings", function()
-                setting("Use original in-game overlay (may be covered)", "original_overlay")
                 setting("Tell me when an order is finished", "toast")
                 kit.field("Skip bulk sales below the usual price by", function()
                     local changed, value = kit.number("guard", cfg.guard, { min = 1, max = 60, step = 1, unit = "%" })
