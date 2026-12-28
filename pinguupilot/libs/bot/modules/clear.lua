@@ -1011,6 +1011,19 @@ local function run_fight(task, ctx)
     local okT, targetable = pcall(e.is_targetable, e)
     local dormant = okT and targetable == false
     local bossish = task.boss or e:get_rarity() == "unique" or (st.boss and st.boss.ids[id])
+    if bossish and ctx.pilot.boss_contact and ctx.pilot.boss_contact(id) and ctx.pilot.target_id()==id and not dormant
+        and ctx.now >= (task.state.zar_retry or 0) then
+        local hp=e:get_health()
+        local contact=task.state.zar_contact
+        if not contact then Move.stop_moving(); contact={at=ctx.now,hp=hp}; task.state.zar_contact=contact end
+        if type(hp)=="number" and type(contact.hp)=="number" and hp<contact.hp then contact.at,contact.hp=ctx.now,hp end
+        if ctx.now-contact.at<=4500 then
+            task.state.idle_since=nil
+            return "running", "fighting Zar Vali at reachable edge"
+        end
+        task.state.zar_retry=ctx.now+2000
+    end
+    task.state.zar_contact=nil
     local rare = not bossish and st.rares[id]
     if rare and d < IMMUNE_CELLS and e:cannot_be_damaged() == true then
         task.state.immune_at = task.state.immune_at or ctx.now

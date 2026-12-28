@@ -2,7 +2,7 @@ local Pickup = require("bot.pickup")
 local Move = require("bot.move")
 
 local KNOWN_RADIUS = 25
-local QUIET_MS = 10000
+local QUIET_MS = 15000
 
 local known = { spots = {}, last = -math.huge }
 local logged_arena = {}
@@ -72,7 +72,7 @@ local M = Pickup.module({
                     if ex and (not ex.sublevels(ctx) or ex.holding()) then t = nil end
                 end
                 if arena and t and p and not Move.spot(p.x, p.y, 20) then t = nil end
-                if t and p and (arena or (not quiet and not floor_open and not t.lands and not near_known(p))) and not way_out(path) then
+                if t and p and not Move.crossing_blocked(p, ctx.now) and (arena or (not quiet and not floor_open and not t.lands and not near_known(p))) and not way_out(path) then
                     local row = Pickup.entity_row(e, "Take " .. (name ~= "" and name or "Stairs"), arena and 300 or 120)
                     if row and arena then row.interrupt = true end
                     out[#out + 1] = row
@@ -95,6 +95,19 @@ local M = Pickup.module({
     end,
     finish_after_send = true,
     max_sends = 4,
+    run = function(e, task, ctx, st)
+        local p = e:get_position()
+        if p and Move.crossing_blocked(p,ctx.now) then return "done", "recent crossing; rerouting" end
+        task.state.sends = task.state.sends or 0
+        local res, why = ctx.act.interact(ctx,e,task.key,{force=task.data and task.data.force})
+        if res == "sent" then
+            Move.note_crossing(p,ctx.now)
+            task.state.sends += 1
+            if task.state.sends >= 4 then st.used[task.entity_id]=true; return "done", "used" end
+        end
+        if res == "fail" then return "fail",why end
+        return "running",res
+    end,
     settings = function(mc, W)
         W.number(mc, "radius", "Search radius", { min = 20, max = 300, unit = "cells" })
     end,
