@@ -913,7 +913,7 @@ function on_tick(stage)
     end
 end
 
-function on_render()
+local function draw_pinguu_overlay()
     if not cfg.enabled then return end
     if #tracked == 0 then
         stats.drawn = 0
@@ -1136,3 +1136,17 @@ function on_workspace()
 end
 
 load()
+
+-- SDK 36: use the foreground layer for this plugin only. Restore the default
+-- even if drawing returns early or raises an error, so other plugins are unaffected.
+function on_render()
+    local set_depth = core.render.set_depth
+    if type(set_depth) ~= "function" then
+        draw_pinguu_overlay()
+        return
+    end
+    set_depth("top")
+    local ok, err = pcall(draw_pinguu_overlay)
+    set_depth()
+    if not ok then error(err, 0) end
+end
