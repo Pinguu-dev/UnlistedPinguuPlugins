@@ -92,7 +92,9 @@ function UI.render(theme)
         overlay_error = tostring(err)
         core.log_warning("Bot: overlay: " .. overlay_error)
     end
+    if core.render.set_depth then core.render.set_depth("top") end
     Lock.render(theme)
+    if core.render.set_depth then core.render.set_depth() end
     if not Bot.running then return end
     local cur = Tasks.current
     local way = Store.cfg().overlay.way

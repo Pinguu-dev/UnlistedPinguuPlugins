@@ -2413,7 +2413,9 @@ function on_render()
             if p then world:ring(p.x, p.y, 60, { width = 6, glow = 10, gradient = { theme.accent, theme.accent2 } }) end
         end
     end
+    if core.render.set_depth then core.render.set_depth("top") end
     draw_overlay(theme)
+    if core.render.set_depth then core.render.set_depth() end
     bot_call("render", BotUI.render, theme)
     if not s.hud:get() then return end
     panel:value("Combat", combat_key.on and "ON" or "OFF", { color = combat_key.on and theme.success or theme.error })

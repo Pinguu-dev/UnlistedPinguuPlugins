@@ -139,6 +139,7 @@ end
 function on_render()
     if not in_game then return end
     if not shown and not (bag_open and #Smith.rings > 0) then return end
+    if core.render.set_depth then core.render.set_depth("top") end
     local p, now, th = core.render.painter(), core.get_update_time(), core.ui.theme()
     Pen.theme = th
     local w, h = p:size()
