@@ -1568,6 +1568,145 @@ local function exit_map(ctx, reason)
     Bot.status = "opening a portal (" .. reason .. ")"
 end
 
+-- Independent progress watchdog: runs BEFORE dodge/survival/task early-return paths.
+-- Never uses a changing status string or an accepted command as proof of progress.
+function Bot.idle_reset()
+    Bot.idle_watch_state = nil
+end
+
+function Bot.idle_stage(w, now, dodge_stall)
+    local elapsed = now - w.since
+    if w.exiting then return now - w.exit_at >= 45000 and "stop" or "exit" end
+    if elapsed >= 90000 then return "stop" end
+    if elapsed >= 60000 then return "exit" end
+    if now - (w.tried_at or -math.huge) < 10000 then return nil end
+    if elapsed >= (dodge_stall and 5000 or 20000) or (w.tries or 0) > 0 then
+        return (w.tries or 0) == 0 and "reset" or "roll"
+    end
+    return nil
+end
+
+function Bot.idle_watch(ctx)
+    if Bot.map_new or not Bot.map or Bot.phase ~= "map" or Bot.story_on() or Bot.holding_still
+        or Bot.pilot.casting() or Bot.shelter and ctx.now < Bot.shelter.till
+        or tostring(Bot.status):find("waiting for manual exit", 1, true) then
+        Bot.idle_reset(); return false
+    end
+    local now, pos, map = ctx.now, ctx.pos, Bot.map
+    local w = Bot.idle_watch_state
+    if w and w.pause_until and now < w.pause_until then return true end
+    if w and now - w.seen > 2000 then w = nil end
+    if w and w.area == ctx.area:get_id() and w.map == map and now - w.sample_at < 500 then
+        w.seen = now
+        return w.exiting == true and w.exit_safe == true
+    end
+    local okA, arena = pcall(ctx.me.get_stat, ctx.me, "in_active_boss_arena")
+    local okB, bar = pcall(core.game_ui.get_boss_bar)
+    local task = Tasks.current
+    -- Explicit encounter waits and active boss phases must not be mistaken for hangs.
+    if (okA and (arena == true or type(arena) == "number" and arena > 0))
+        or (okB and bar and bar.visible == true)
+        or (task and tostring(task.label):find("^Fight "))
+        or ritual_running() then
+        Bot.idle_reset(); return false
+    end
+    local tid = Bot.pilot.target_id()
+    local target = tid and core.object_manager.get_entity(tid)
+    local okH, hp = false, nil
+    if target then okH, hp = pcall(target.get_health, target) end
+    hp = okH and tonumber(hp) or nil
+    local completed = 0
+    for _ in pairs(Tasks.done) do completed += 1 end
+    local changed = not w or w.area ~= ctx.area:get_id() or w.map ~= map
+    local progressed = not changed and (Move.dist(pos, w.anchor) >= 4 or map.kills ~= w.kills or map.loot ~= w.loot
+        or completed > w.completed or (tid and w.tid == tid and hp and w.hp and hp < w.hp))
+    if changed or (progressed and not w.exiting) then
+        w = { area = ctx.area:get_id(), map = map, anchor = {x=pos.x,y=pos.y}, since = now, tries = 0 }
+        Bot.idle_watch_state = w
+    end
+    w.seen, w.sample_at, w.tid, w.hp = now, now, tid, hp
+    w.kills, w.loot, w.completed = map.kills, map.loot, completed
+    local status = tostring(Bot.status)
+    local dodge_stall = status:find("dodging", 1, true) or status:find("evading", 1, true)
+        or status:find("waiting for the attack to end", 1, true)
+    local action = Bot.idle_stage(w, now, dodge_stall ~= nil)
+    if not action then return false end
+
+    local okD, danger = pcall(core.nav.get_danger, pos)
+    local safe_here = okD and type(danger) == "table" and danger.in_danger == false and not Dangers.due
+    local clear_here = not tid
+    for _, row in ipairs(require("snapshot").threats({range=80, limit=30}) or {}) do
+        if row.health_percent == nil or row.health_percent > 0 then clear_here = false; break end
+    end
+    -- Exiting an abandoned map must use the normal portal/exit machinery, never
+    -- bypass a visible boss, ritual, sub-area, active danger or manual exit policy.
+    if action == "exit" then
+        local device = Store.module("device")
+        w.exit_safe = clear_here and safe_here and not map.sub
+            and not (device.strategy == "Manual Map Clearer" and device.manual_exit == false)
+        if w.exit_safe then
+            if not w.exiting then
+                w.exiting, w.exit_at = true, now
+                Bot.event("idle watchdog: no progress for 60 s; recovering via normal map exit")
+            end
+            exit_map(ctx, "idle watchdog")
+            return true
+        end
+        -- Cannot safely exit yet; continue escape attempts, but respect their cooldown.
+        if w.exiting then return false end
+        if now - (w.tried_at or -math.huge) < 10000 then return false end
+        action = "roll"
+    end
+    if action == "stop" then
+        -- A bounded failure is preferable to infinite idling or a continuous restart loop.
+        Bot.stop("idle watchdog")
+        return true
+    end
+    w.tried_at, w.tries = now, (w.tries or 0) + 1
+    Bot.event(string.format("idle watchdog: %.1f s no progress, attempt %d (%s)", (now-w.since)/1000, w.tries, action))
+    -- Refresh movement planning without discarding completed tasks or clearing real danger shapes.
+    Move.sprint_stop("idle watchdog")
+    Move.stop_moving()
+    Move.stop_roll()
+    Move.reset()
+    Tasks.current = nil
+    Tasks.reset_costs()
+    Tasks.reopen()
+    Bot.door_search = true
+    if safe_here then
+        evading = { cell=nil, until_at=0, wait_until=0, boss_at=-math.huge, logged=-math.huge, starts={}, calm_until=-math.huge }
+        Bot.dodge_until, Bot.dodge_must = nil, nil
+        survive.dest, survive.flee_cell = nil, nil
+    end
+    if action == "reset" and safe_here then
+        Bot.status = "idle recovery: refreshing objectives"
+        return false
+    end
+    -- Try safe, reachable landings in several directions; never blindly roll into a wall or hazard.
+    for _, deg in ipairs({0,90,180,270,45,135,225,315}) do
+        local angle = math.rad(deg + (w.tries % 4) * 45)
+        local wanted = {x=pos.x+20*math.cos(angle),y=pos.y+20*math.sin(angle)}
+        local okC, cell = pcall(core.nav.find_walkable_cell, wanted.x, wanted.y, 4, {reachable=true})
+        if okC and cell and Move.dist(pos,cell) >= 10 and not Move.fenced(cell) then
+            local okR, ray = pcall(core.nav.raycast,pos,cell,{layer="walk"})
+            local okG, g = pcall(core.nav.get_danger,cell)
+            if okR and ray and ray.blocked == false and okG and g and g.in_danger == false then
+                local roll, level = roll_spot(pos,cell)
+                local dr = core.movement.get_dodge_roll()
+                local sent = dr and dr.ready and roll and level == 0 and not Move.fenced(roll) and Move.roll(ctx,roll,nil,true)
+                if not sent then sent = Move.urgent(ctx,cell) end
+                if sent then
+                    w.pause_until = now+900
+                    Bot.hold_combat_until = now+900
+                    Bot.status = "idle recovery: moving to a safe cell"
+                    return true
+                end
+            end
+        end
+    end
+    Bot.status = "idle recovery: no verified safe cell, replanning"
+    return false
+end
 local function dodge(ctx)
     if Patterns then
         local okU, errU = pcall(Patterns.update, ctx, ctx.cfg.evade)
@@ -1816,6 +1955,7 @@ Bot.hub_tick = hub_tick
 
 function Bot.start()
     if Bot.running then return end
+    Bot.idle_reset()
     Trace.arm(0)
     configure_evade()
     Bot.running = true
@@ -1878,10 +2018,11 @@ local function poll_login(now)
     return true
 end
 
-local MANUAL_STOPS = { hotkey = true, harness = true, ["scheduled stop"] = true }
+local MANUAL_STOPS = { hotkey = true, harness = true, ["scheduled stop"] = true, ["idle watchdog"] = true }
 
 function Bot.stop(reason)
     if not Bot.running then return end
+    Bot.idle_reset()
     if MANUAL_STOPS[reason] and Store.cfg().movement.continuous then
         Store.cfg().movement.continuous = false
         Store.touch()
@@ -1942,10 +2083,12 @@ function Bot.tick(now)
     if poll_relog(now) then return end
     local input = core.input.get_state()
     if not input.game_focused and not Store.cfg().movement.background then
+        Bot.idle_reset()
         Bot.status = "paused: game not in focus"
         return
     end
     if input.paused then
+        Bot.idle_reset()
         Bot.status = "paused: panic key"
         return
     end
@@ -1964,6 +2107,7 @@ function Bot.tick(now)
         end
     end
     if input.game_paused and not shopping then
+        Bot.idle_reset()
         if core.game_ui.is_open("expedition_remnant") == true then
             if Act.every("close_remnant", 500, now) then core.game_ui.close("expedition_remnant", { queued = true }) end
             Bot.status = "closing the rune window"
@@ -2024,6 +2168,7 @@ function Bot.tick(now)
     end
     if Bot.phase == "map" then
         survive.sense(ctx)
+        if Bot.idle_watch(ctx) then return end
         if Bot.dodge_first(ctx) then return end
     end
     if Bot.phase == "map" and Bot.survive_watch(ctx) then return end
@@ -2052,6 +2197,10 @@ function Bot.tick(now)
 end
 
 function Bot.area_change(area)
+    Bot.idle_reset()
+    evading = { cell=nil, until_at=0, wait_until=0, boss_at=-math.huge, logged=-math.huge, starts={}, calm_until=-math.huge }
+    Bot.dodge_until, Bot.dodge_must, Bot.hold_combat_until = nil, nil, nil
+    Bot.holding_still = false
     Move.crossing_area_changed(area)
     Circle.reset()
     Immune.on_area()
