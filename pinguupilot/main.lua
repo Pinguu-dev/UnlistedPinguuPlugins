@@ -947,6 +947,8 @@ local CONDITIONS = {
     { label = "My life >= %", kind = "num", default = 50, eval = function(v, c) return c.life >= v end },
     { label = "My mana <= %", kind = "num", default = 50, eval = function(v, c) return c.mana <= v end },
     { label = "My mana >= %", kind = "num", default = 50, eval = function(v, c) return c.mana >= v end },
+    { label = "My energy shield <= %", kind = "num", default = 50, max = 100, eval = function(v, c) return c.es ~= nil and c.es <= v end },
+    { label = "My energy shield >= %", kind = "num", default = 50, max = 100, eval = function(v, c) return c.es ~= nil and c.es >= v end },
     { label = "I have buff", kind = "text", default = "", eval = function(v, c) return c.me:has_buff(v) == true end },
     { label = "I don't have buff", kind = "text", default = "", eval = function(v, c) return c.me:has_buff(v) ~= true end },
     { label = "Enemy has buff", enemy = true, kind = "text", default = "", eval = function(v, c) return c.target.entity ~= nil and c.target.entity:has_buff(v) == true end },
@@ -976,6 +978,11 @@ local function make_context(me, target, vitals)
     if vitals then
         c.life = percent(vitals.life)
         c.mana = percent(vitals.mana)
+        local es = vitals.energy_shield
+        if es and type(es.current) == "number" and type(es.max) == "number"
+            and es.max - (es.reserved or 0) > 0 then
+            c.es = percent(es)
+        end
     end
     local around_target, around_me = nil, nil
     c.enemies_around_target = function()
@@ -2450,7 +2457,7 @@ local function draw_conditions(prefix, list)
             end
             kit.same_line()
             if def.kind == "num" then
-                local c2, v = kit.number(prefix .. "v" .. i, tonumber(cond.value) or def.default, { min = 0, max = 500, width = 120 })
+                local c2, v = kit.number(prefix .. "v" .. i, tonumber(cond.value) or def.default, { min = 0, max = def.max or 500, width = 120 })
                 if c2 then
                     cond.value = v
                     dirty = true
@@ -2496,7 +2503,7 @@ local function draw_conditions(prefix, list)
         end
     end
     if kit.button("Add condition", { kind = "ghost", icon = "plus" }) then
-        list[#list + 1] = { label = CONDITIONS[5].label, value = "" }
+        list[#list + 1] = { label = "I have buff", value = "" }
         dirty = true
     end
 end
