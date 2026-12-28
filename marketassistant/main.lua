@@ -1267,7 +1267,10 @@ function on_render()
 
     local items = state.collapsed and {} or visible_items(selected_folder())
     local p = core.render.painter()
-    if p then draw_panel(p, theme, st, items, k) end
+    if p then
+        if core.render.set_depth then core.render.set_depth("top") end
+        draw_panel(p, theme, st, items, k)
+    end
 
     core.imgui.set_next_window_pos(x, y, "always")
     core.imgui.set_next_window_size(W, H, "always")

@@ -258,6 +258,7 @@ function Overlay.render()
     end
     local p = core.render.painter()
     if not p then return end
+    if core.render.set_depth then core.render.set_depth("top") end
     local k = scale()
     local sw, sh = core.render.screen_size()
     local w = WIDTH * k

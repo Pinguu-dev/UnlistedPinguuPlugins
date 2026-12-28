@@ -54,6 +54,7 @@ function Side.draw(cfg)
         Side.reset()
         return
     end
+    if core.render.set_depth then core.render.set_depth("top") end
     local p, th, now = core.render.painter(), core.ui.theme(), core.get_update_time()
     local _, h = p:size()
     local k = math.clamp(h / 1080, 0.75, 2)

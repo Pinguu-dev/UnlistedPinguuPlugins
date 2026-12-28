@@ -836,11 +836,12 @@ end
 function on_render()
     local p = core.render.painter()
     if not p then return end
+    draw_ground(p)
+    if core.render.set_depth then core.render.set_depth("top") end
     for _, grid in ipairs(GRIDS) do
         local g = view.grids[grid.inv]
         if g and core.game_ui.is_open(grid.panel) then draw_grid(p, grid, g) end
     end
-    draw_ground(p)
     draw_hover(p)
 end
 

@@ -46,6 +46,7 @@ function on_render()
     if not in_game then return end
     local age = S.sale_age(core.get_update_time())
     if not age then return end
+    if core.render.set_depth then core.render.set_depth("top") end
     local th = core.ui.theme()
     local p = core.render.painter()
     local w = p:size()

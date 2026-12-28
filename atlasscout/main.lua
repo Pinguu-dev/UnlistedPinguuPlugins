@@ -722,6 +722,7 @@ function on_render()
             core.log_warning("Atlas Scout hidden: " .. ui.hidden_error)
         end
     end
+    if core.render.set_depth then core.render.set_depth("top") end
     local ok2, err2 = pcall(draw_overlay, p, theme)
     if not ok2 and not ui.overlay_error then
         ui.overlay_error = tostring(err2)
