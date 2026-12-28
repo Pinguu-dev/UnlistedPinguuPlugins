@@ -16,11 +16,15 @@ local SCAN_MS = 500
 local RANGE = 150
 local SEND_LIMIT = 6
 local LEVER_SAFETY_RADIUS = 150
+local LEVER_CLOSE_RADIUS = 50
+local LEVER_COMMIT_MS = 4000
+local STALL_MS = 10000
+local STALL_SKIP_MS = 30000
+local STALL_GAP_MS = 3000
 local SIM_PATROL_RADIUS = 300
 local SIM_PORTAL_RANGE = 50
 
 local INTERACT = {
-    { path = "Maps/Augury/Objects/DoorLever" },
     { path = "Crypt/Objects/CryptSecretDoorSwitch" },
     { path = "PrisonBossDoorLever" },
     { path = "Objects/PrisonLever" },
@@ -405,6 +409,54 @@ local function has_quest(e)
     return okN and type(n) == "table" and n.has_quest == true and not reward_left_at(n.id)
 end
 
+local function live_mob(ctx, out, key, r, label, extra)
+    local t = { foe = r.id, mob = r.id }
+    for k, v in pairs(extra or {}) do t[k] = v end
+    live(out, key, { x = r.x, y = r.y }, label, math.max(6, ctx.pilot.reach() * 0.6), t)
+end
+
+local function foe_near(ctx, x)
+    local near = x.near or 6
+    if not x.foe or Move.dist(ctx.pos, x) > near + 4 then return near end
+    local e = core.object_manager.get_entity(x.foe)
+    local okS, body = pcall(function() return e:get_object_size() end)
+    local size = okS and type(body) == "table" and (body.footprint or body.size) or 0
+    local tx, ty = x.x, x.y
+    if size >= 8 then tx, ty = require("poe").edge(ctx.pos.x, ctx.pos.y, x.x, x.y, size) end
+    local okR, ray = pcall(core.nav.raycast, { x = ctx.pos.x, y = ctx.pos.y }, { x = tx, y = ty }, { layer = "projectile" })
+    if okR and type(ray) == "table" and ray.blocked == true then
+        return math.min(near, 3 + (size >= 8 and size or 0)), true
+    end
+    return near
+end
+
+local function stalled(ctx, x)
+    if not x.mob then return false end
+    st.engaged = st.engaged or {}
+    local e = core.object_manager.get_entity(x.mob)
+    local okH, hp = pcall(function() return e:get_health_percent() end)
+    hp = okH and tonumber(hp) or 100
+    local d = Move.dist(ctx.pos, x)
+    local w = st.engaged[x.mob]
+    local other = ctx.pilot.target_id()
+    if not w or ctx.now - w.seen > STALL_GAP_MS or (other and other ~= x.mob) then
+        st.engaged[x.mob] = { hp = hp, d = d, at = ctx.now, seen = ctx.now }
+        return false
+    end
+    w.seen = ctx.now
+    if hp < w.hp or d < w.d - 4 then
+        w.hp, w.d, w.at = math.min(hp, w.hp), math.min(d, w.d), ctx.now
+        return false
+    end
+    if ctx.now - w.at < STALL_MS then return false end
+    st.engaged[x.mob] = nil
+    st.skip = st.skip or {}
+    st.skip[x.mob] = ctx.now + STALL_SKIP_MS
+    st.at = -math.huge
+    core.log(string.format("Bot: %s: monster %s at %.0f,%.0f cannot be hit, going on without it", tostring(x.label), tostring(x.mob), x.x, x.y))
+    return true
+end
+
 local function use(out, e, label, extra)
     local p = e:get_position()
     if not p then return end
@@ -414,7 +466,9 @@ local function use(out, e, label, extra)
 end
 
 local function fight(ctx, out, key, e, label, extra, near)
-    live(out, key, e:get_position(), label, near or math.max(6, ctx.pilot.reach() * 0.6), extra)
+    local t = { foe = e:get_id() }
+    for k, v in pairs(extra or {}) do t[k] = v end
+    live(out, key, e:get_position(), label, near or math.max(6, ctx.pilot.reach() * 0.6), t)
 end
 
 local function hold(ctx, out, key, label, extra)
@@ -422,6 +476,7 @@ local function hold(ctx, out, key, label, extra)
 end
 
 local function threat_ok(ctx, r)
+    if st.skip and (st.skip[r.id] or 0) > ctx.now then return false end
     return (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id)
 end
 
@@ -459,17 +514,22 @@ local function boss_alive(b)
     return b ~= nil and b:is_alive() and state_num(b, "dead") ~= 1
 end
 
-local function safe_lever(ctx, out, lever, label)
-    local lp = lever:get_position()
+local function safe_lever(ctx, out, lever, label, extra)
+    local lp, id = lever:get_position(), lever:get_id()
     if not lp then return end
+    st.pulling = st.pulling or {}
+    local committed = st.pulling[id] and ctx.now - st.pulling[id] < LEVER_COMMIT_MS
+    local radius = committed and LEVER_CLOSE_RADIUS or LEVER_SAFETY_RADIUS
     local mob = nearest_threat(ctx, 300, function(r)
         local dx, dy = r.x - lp.x, r.y - lp.y
-        return dx * dx + dy * dy < LEVER_SAFETY_RADIUS * LEVER_SAFETY_RADIUS and reachable(r, 3)
+        return dx * dx + dy * dy < radius * radius and reachable(r, 3)
     end)
     if mob then
-        live(out, "lever_mob" .. tostring(lever:get_id()), { x = mob.x, y = mob.y }, "Clearing mobs around the lever", math.max(4, ctx.pilot.reach() * 0.6))
+        st.pulling[id] = nil
+        live_mob(ctx, out, "lever_mob" .. tostring(id), mob, "Clearing mobs around the lever", extra)
     else
-        use(out, lever, label)
+        st.pulling[id] = ctx.now
+        use(out, lever, label, extra)
     end
 end
 
@@ -1131,7 +1191,7 @@ function MAP.TwistedDomain(ctx, out)
     if d.state == 1 then
         local mob = nearest_threat(ctx, 400, function(r) return reachable(r, 0) end)
         if mob then
-            live(out, "domain_mob", { x = mob.x, y = mob.y }, "Fighting mob", math.max(6, ctx.pilot.reach() * 0.6), { urgent = true })
+            live_mob(ctx, out, "domain_mob", mob, "Fighting mob", { urgent = true })
             return
         end
         local cell = circle_edge(ctx, d)
@@ -1438,7 +1498,7 @@ end
 
 function MAP.Simulacrum(ctx, out)
     local mob = nearest_threat(ctx, 400, function(r) return sim_inside(r, 8) end) or nearest_threat(ctx, 400)
-    if mob then live(out, "sim_mob", { x = mob.x, y = mob.y }, "Killing monster", math.max(6, ctx.pilot.reach() * 0.6)) end
+    if mob then live_mob(ctx, out, "sim_mob", mob, "Killing monster") end
     local okS, s = pcall(core.league.simulacrum.get_state)
     if not okS or type(s) ~= "table" or not s.possible then return end
     local init_id = s.initiator and s.initiator:get_id()
@@ -1637,20 +1697,8 @@ local function map_scripts(ctx, out)
 
     for _, lv in ipairs(core.object_manager.get_entities({ path_contains = "Maps/Augury/Objects/DoorLever" }) or {}) do
         local okT, targ = pcall(lv.is_targetable, lv)
-        local lp = lv:get_position()
-        if okT and targ == true and lp then
-            local mob = nil
-            for _, r in ipairs(require("snapshot").threats({ range = 200, limit = 30 }) or {}) do
-                if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) then
-                    local dx, dy = r.x - lp.x, r.y - lp.y
-                    if dx * dx + dy * dy < 150 * 150 and (not mob or r.distance < mob.distance) then mob = r end
-                end
-            end
-            if mob then
-                live(out, "lever_mob", { x = mob.x, y = mob.y }, "Clearing mobs around the lever", math.max(4, ctx.pilot.reach() * 0.6), { urgent = true })
-            else
-                out[#out + 1] = { id = lv:get_id(), x = lp.x, y = lp.y, kind = "interact", label = "Pull the arena lever", urgent = true }
-            end
+        if okT and targ == true and not st.used[lv:get_id()] and lv:get_position() then
+            safe_lever(ctx, out, lv, "Pull the arena lever", { urgent = true })
             break
         end
     end
@@ -1676,7 +1724,7 @@ local function map_scripts(ctx, out)
     if balbala and not seal_open then
         local okH, h = pcall(balbala.get_health_percent, balbala)
         if okH and type(h) == "number" and h < 100 then
-            live(out, "balbala", balbala:get_position(), "Fight Balbala", math.max(6, ctx.pilot.reach() * 0.6), { urgent = true })
+            fight(ctx, out, "balbala", balbala, "Fight Balbala", { urgent = true })
         end
     end
 
@@ -2032,8 +2080,11 @@ function M.run(task, ctx)
         local x = listed(t.id)
         if not x then return "done", "no longer needed" end
         task.cell = { x = x.x, y = x.y }
-        local res, why = Move.to(ctx, task.cell, task.key, { near = t.near or 6, urgent = t.urgent })
+        if stalled(ctx, x) then return "done", "it cannot be hit" end
+        local near, hidden = foe_near(ctx, x)
+        local res, why = Move.to(ctx, task.cell, task.key, { near = near, urgent = t.urgent })
         if res == "fail" then return "fail", why end
+        if hidden then return "running", "moving into line of sight" end
         if x.at_target and Move.dist(ctx.pos, task.cell) <= (t.near or 6) + 4 then x.at_target(ctx) end
         return "running", t.label
     end

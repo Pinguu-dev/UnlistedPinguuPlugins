@@ -333,13 +333,104 @@ local function update_paths(pos)
     jobs_last_tick = submitted
 end
 
+local scene = { layers = {}, looks = false, broken = false, filled = false }
+
+local function scene_looks()
+    local color = { value = "color" }
+    local looks = {
+        way = { { "path", width = 2.2, color = color, border = { 0, 0, 0, 150 }, border_width = 0.9 } },
+        goal = {
+            { "circle", r = 7, fill = { 0, 0, 0, 170 } },
+            { "circle", r = 5, fill = color },
+            { "text", text = { value = "name" }, x = 9, y = -8, size = 13, font = "semibold", align = "left", color = color, outline = { 0, 0, 0, 220 } },
+        },
+        ground = { { "path", width = 6, glow = 7, color = color, flow = 300, unit = "world" } },
+    }
+    for name, parts in pairs(looks) do
+        local ok, why = core.scene.look(name, parts)
+        if not ok then return why end
+    end
+    for name, opts in pairs({ ground = { depth = "world" }, map = { depth = "auto", clip = "map" } }) do
+        local layer, why = core.scene.layer(name, opts)
+        if not layer then return why end
+        scene.layers[name] = layer
+    end
+    scene.looks = true
+    return nil
+end
+
+local function scene_items()
+    local ground, map = {}, {}
+    for key, e in pairs(paths) do
+        local color = CAT_BY_ID[e.poi.cat].color
+        if cfg.ground and e.ground and #e.ground > 1 then
+            if e.ground_of ~= e.ground then
+                local at = {}
+                for i, c in ipairs(e.ground) do at[i] = { cell = { x = c.x, y = c.y } } end
+                e.ground_of = e.ground
+                e.ground_item = { at = at, look = "ground", values = { color = { color[1], color[2], color[3], 190 } } }
+            end
+            ground[key] = e.ground_item
+        end
+        if cfg.map and e.world and #e.world > 1 then
+            local name = cfg.labels and e.poi.name or nil
+            if e.world_of ~= e.world or e.label_of ~= name then
+                e.world_of, e.label_of = e.world, name
+                e.way_item = { at = e.world, look = "way", space = "map", values = { color = color }, order = 0 }
+                e.goal_item = { at = e.world[#e.world], look = "goal", space = "map", values = { color = color, name = name }, when = { inside = "center" }, order = 1 }
+            end
+            map["way:" .. key], map["goal:" .. key] = e.way_item, e.goal_item
+        end
+    end
+    return ground, map
+end
+
+local function scene_fill()
+    if not scene.looks then
+        local why = scene_looks()
+        if why then return why end
+    end
+    local ground, map = scene_items()
+    local did, why = scene.layers.ground:sync(ground)
+    if not did then return why end
+    did, why = scene.layers.map:sync(map)
+    if not did then return why end
+    scene.filled = true
+    return nil
+end
+
+local function scene_clear()
+    if not scene.filled then return end
+    scene.filled = false
+    for _, layer in pairs(scene.layers) do layer:clear() end
+end
+
+local function scene_sync()
+    if scene.broken or not core.scene then return end
+    if hidden then
+        scene_clear()
+        return
+    end
+    local ok, why = pcall(scene_fill)
+    if ok and not why then return end
+    scene.broken, scene.filled = true, false
+    for _, layer in pairs(scene.layers) do layer:clear() end
+    core.log_warning("PoI Paths: the paths are drawn the old way, " .. tostring(why))
+end
+
+local function scene_drawn()
+    return scene.filled and core.scene.is_active() == true
+end
+
 function on_tick(stage)
     if stage ~= core.stage.IN_GAME then
         hidden, hidden_by = true, "menu"
+        scene_sync()
         return
     end
     hidden_by = menu_open()
     hidden = hidden_by ~= nil
+    if hidden then scene_sync() end
     local area = core.object_manager.get_current_area()
     local me = core.object_manager.get_local_player()
     if not area or not me then return end
@@ -368,9 +459,11 @@ function on_tick(stage)
         rescan(pos)
     end
     update_paths(pos)
+    scene_sync()
 end
 
 function on_area_change()
+    scene_clear()
     area_id = nil
 end
 
@@ -508,9 +601,10 @@ function on_render()
     if next(paths) == nil then return end
     local depth = core.render.set_depth
     if depth then depth("world") end
-    if cfg.ground then draw_ground() end
+    local by_scene = scene_drawn()
+    if cfg.ground and not by_scene then draw_ground() end
     if depth then depth("auto") end
-    if cfg.map then
+    if cfg.map and not by_scene then
         local view = core.map.get_view()
         if view then
             local p = core.render.painter()

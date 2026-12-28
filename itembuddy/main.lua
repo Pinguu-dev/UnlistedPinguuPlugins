@@ -48,6 +48,11 @@ local BAD = { 222, 98, 86, 255 }
 local LOCKED = { 150, 140, 128, 255 }
 
 local TICK_BUDGET = 0.003
+local MEASURE_BUDGET = 0.0015
+local OPENING_MS, PROBE_MS, MISS_MS = 1000, 250, 1000
+local LIST_READ_MS, PAGE_MS, REST = 250, 300, 3
+local SETTLED_MS = 500
+local READ_MS = { main = 2000, stash = 5000, vendor = 500 }
 local LABEL_FORMATS = { "Name · price", "[price] Name" }
 local RENAME_PER_TICK = 8
 local LABEL_TRIES = 30
@@ -382,8 +387,7 @@ local function find_page()
     return page, paged or page ~= nil
 end
 
-local function page_items(items)
-    local tab = core.inventory.get_stash_tab()
+local function page_items(items, tab)
     if not tab or not PAGED_LAYOUTS[tab.layout] then
         page_path = nil
         return items, nil
@@ -506,30 +510,76 @@ local function favour_items()
     return items, page
 end
 
+local reads = {}
+
+local pages = { at = -math.huge, key = nil, page = "" }
+
+local function shown_tab(now)
+    local parts, tab = {}, nil
+    for _, s in ipairs(core.stash.get_tab_state() or {}) do
+        if s.shown then
+            parts[#parts + 1] = tostring(s.record) .. ":" .. tostring(s.inventory_id) .. ":" .. tostring(s.loaded)
+            if not s.hidden then tab = s end
+        end
+    end
+    local key = table.concat(parts, "|")
+    if tab and tab.layout ~= "grid" and tab.layout ~= "list" then
+        if pages.key ~= key or now - pages.at > PAGE_MS then
+            local t = core.inventory.get_stash_tab()
+            pages = { at = now, key = key, page = t and table.concat({ tostring(t.page), tostring(t.page_key), tostring(t.tier), tostring(t.label) }, "|") or "" }
+        end
+        key = key .. "|" .. pages.page
+    end
+    return tab, key
+end
+
+local function read_items(grid, key, now)
+    local r = reads[grid.inv]
+    if r and r.key == key and not r.dirty and now - r.at < READ_MS[grid.kind] then return r end
+    if r and r.key == key and r.scrolled and now - r.at < LIST_READ_MS then return r end
+    local items = core.inventory.get_items(grid.inv)
+    if type(items) ~= "table" then
+        reads[grid.inv] = nil
+        return nil
+    end
+    r = { key = key, items = items, at = now, fresh = true, opened = r and r.key == key and r.opened or now, extent = r and r.key == key and r.extent or nil }
+    reads[grid.inv] = r
+    return r
+end
+
 local function collect_grid(grid)
     local show_price = cfg.price_enabled and grid_wanted(grid.kind)
     local show_marks = cfg.compare_enabled and cfg.compare_markers
     if not (show_price or show_marks) or not core.game_ui.is_open(grid.panel) then
         view.grids[grid.inv] = nil
+        reads[grid.inv] = nil
         return
     end
+    local now = core.get_update_time()
     local anchor, card, page = nil, nil, nil
-    local items
+    local items, tab, read
+    local key = grid.inv
     if grid.kind == "ritual" then
         items, page = favour_items()
     else
-        items = core.inventory.get_items(grid.inv)
+        if grid.kind == "stash" then
+            tab, key = shown_tab(now)
+        end
+        read = read_items(grid, key, now)
+        items = read and read.items
     end
     if type(items) ~= "table" then
         view.grids[grid.inv] = nil
         return
     end
+    if read and not read.fresh and view.grids[grid.inv] and read.built == price_revision and read.settled and now - read.opened > OPENING_MS and now - read.built_at < SETTLED_MS then return end
     if grid.kind == "stash" then
         local r = stash_panel_rect()
         if r then anchor = { x = r.x + r.w, y = r.y + r.h } end
-        items, page = page_items(items)
+        items, page = page_items(items, tab)
         card = card_offset(items)
     end
+    local settled = true
     local rows = {}
     local total = 0
     for _, item in ipairs(items) do
@@ -540,13 +590,17 @@ local function collect_grid(grid)
                 if tag then
                     total = total + tag.chaos
                     if tag_visible(tag) then row.tag = tag end
+                elseif price_cache[item_key(item)] == nil then
+                    settled = false
                 end
             end
             if show_marks then
-                local r = evaluate(item)
+                local r, why = evaluate(item)
                 if r then
                     local glyph, color = verdict(r)
                     row.mark = { icon = glyph, color = color }
+                elseif why == "pending" or why == "waiting" and not build_broken then
+                    settled = false
                 end
             end
             if row.tag or row.mark then rows[#rows + 1] = row end
@@ -554,7 +608,10 @@ local function collect_grid(grid)
     end
     local total_tag = (show_price and cfg.show_total and total > 0 and grid.kind ~= "ritual") and make_tag(total) or nil
     local last_row, last_col = 0, 0
-    if total_tag and not anchor then
+    if read then read.settled, read.built, read.built_at, read.fresh = settled, price_revision, now, nil end
+    if total_tag and not anchor and read and read.extent then
+        last_row, last_col = read.extent[1], read.extent[2]
+    elseif total_tag and not anchor then
         for y = 1, 30 do
             if not core.inventory.get_cell_rect(grid.inv, 0, y) then break end
             last_row = y
@@ -563,8 +620,12 @@ local function collect_grid(grid)
             if not core.inventory.get_cell_rect(grid.inv, x, last_row) then break end
             last_col = x
         end
+        if read and last_row > 0 then read.extent = { last_row, last_col } end
     end
     view.grids[grid.inv] = {
+        key = key,
+        plain = grid.pitch or (tab ~= nil and tab.layout == "grid"),
+        list = tab ~= nil and tab.layout == "list",
         rows = rows,
         total = total_tag,
         last_row = last_row,
@@ -706,27 +767,93 @@ local function draw_total(p, x, y, tag, size, right)
     p:text(x + w - pad, by + 4, tag.text, { size = size + 1, font = "semibold", color = tag.color, align = "right" })
 end
 
-local function draw_grid(p, grid, g)
-    local size = cfg.text_size
-    local page = g.page
-    local r0 = page or core.inventory.get_cell_rect(grid.inv, 0, 0)
-    if not r0 then return end
-    local px, py
-    if page then px, py = page.w, page.h end
-    if grid.pitch then
-        local r1 = core.inventory.get_cell_rect(grid.inv, 1, 1)
-        if r1 and r1.x > r0.x and r1.y > r0.y then
-            px, py = r1.x - r0.x, r1.y - r0.y
+local boards = {}
+local measure_until, rest_until = 0, 0
+
+local function measure_cell(inv, x, y)
+    local from = os.clock()
+    local r = core.inventory.get_cell_rect(inv, x, y)
+    local took = os.clock() - from
+    if took > MEASURE_BUDGET then rest_until = from + took * (1 + REST) end
+    return r
+end
+
+local function anchor_of(grid, g, b)
+    if g.list then
+        local row = b.row
+        local r = row and measure_cell(grid.inv, row.x, row.y)
+        if not r then
+            row = g.rows[1]
+            r = row and measure_cell(grid.inv, row.x, row.y)
+            b.row, b.cells = row, {}
+        end
+        return r
+    end
+    if grid.kind == "stash" and stash_path then
+        local e = core.game_ui.get_element(stash_path)
+        return e and e.on_screen and e.rect or nil
+    end
+    return core.inventory.get_cell_rect(grid.inv, 0, 0)
+end
+
+local function board_of(grid, g, now)
+    local b = boards[grid.inv]
+    if not b or b.key ~= g.key then
+        b = { key = g.key, cells = {}, opened = now, probed = -math.huge }
+        boards[grid.inv] = b
+    end
+    local wait = g.list and PROBE_MS or now - b.opened < OPENING_MS and 0 or PROBE_MS
+    if now - b.probed >= wait then
+        b.probed = now
+        local r, old = anchor_of(grid, g, b), b.first
+        if r and old and (math.abs(r.w - old.w) > 0.01 or math.abs(r.h - old.h) > 0.01) then b.cells, b.px = {}, nil end
+        local read = g.list and reads[grid.inv]
+        local moved = old and (not r or math.abs(r.x - old.x) > 1 or math.abs(r.y - old.y) > 1)
+        if read and (moved or not r and now - read.at > MISS_MS) then read.dirty, read.scrolled = true, true end
+        b.first = r
+    end
+    if b.first and g.plain and not b.px then
+        local o = core.inventory.get_cell_rect(grid.inv, 0, 0)
+        local n = o and core.inventory.get_cell_rect(grid.inv, 1, 1)
+        if n and n.x > o.x and n.y > o.y then
+            b.px, b.py, b.ox, b.oy, b.w, b.h = n.x - o.x, n.y - o.y, o.x - b.first.x, o.y - b.first.y, o.w, o.h
         end
     end
-    local right, bottom = r0.x + r0.w, r0.y + r0.h
+    return b.first and b or nil
+end
+
+local function cell_at(grid, b, x, y, now)
+    local first = b.first
+    if b.px then return { x = first.x + b.ox + x * b.px, y = first.y + b.oy + y * b.py, w = b.w, h = b.h } end
+    local id = y * 1000 + x
+    local c = b.cells[id]
+    if not c or c.miss and now - c.miss > MISS_MS then
+        local clock = os.clock()
+        if clock >= measure_until or clock < rest_until then return nil end
+        local r = measure_cell(grid.inv, x, y)
+        c = r and { dx = r.x - first.x, dy = r.y - first.y, w = r.w, h = r.h } or { miss = now }
+        b.cells[id] = c
+    end
+    if c.miss then return nil end
+    return { x = first.x + c.dx, y = first.y + c.dy, w = c.w, h = c.h }
+end
+
+local function draw_grid(p, grid, g, now)
+    local size = cfg.text_size
+    local page = g.page
+    local board = not page and board_of(grid, g, now) or nil
+    if not page and not board then return end
+    local r0 = page or board.px and cell_at(grid, board, 0, 0, now)
+    local px, py
+    if page then px, py = page.w, page.h elseif board.px then px, py = board.px, board.py end
+    local right, bottom = r0 and r0.x + r0.w or -math.huge, r0 and r0.y + r0.h or -math.huge
     for _, row in ipairs(g.rows) do
         local x, y, w, h
         if px then
             x, y = r0.x + row.x * px, r0.y + row.y * py
             w, h = (row.w - 1) * px + r0.w, (row.h - 1) * py + r0.h
         else
-            local rc = core.inventory.get_cell_rect(grid.inv, row.x, row.y)
+            local rc = cell_at(grid, board, row.x, row.y, now)
             if rc and g.card then
                 x, y, w, h = rc.x + g.card.dx, rc.y + g.card.dy, g.card.w, g.card.h
             elseif rc then
@@ -741,8 +868,8 @@ local function draw_grid(p, grid, g)
     end
     if g.total and g.anchor then
         draw_total(p, g.anchor.x, g.anchor.y, g.total, size, true)
-    elseif g.total then
-        local rb = core.inventory.get_cell_rect(grid.inv, g.last_col or 0, g.last_row or 0)
+    elseif g.total and right > -math.huge then
+        local rb = board and cell_at(grid, board, g.last_col or 0, g.last_row or 0, now)
         if rb then right, bottom = math.max(right, rb.x + rb.w), math.max(bottom, rb.y + rb.h) end
         draw_total(p, right, bottom, g.total, size, true)
     end
@@ -840,9 +967,11 @@ function on_render()
     if depth then depth("world") end
     draw_ground(p)
     if depth then depth("top") end
+    local now = core.get_update_time()
+    measure_until = os.clock() + MEASURE_BUDGET
     for _, grid in ipairs(GRIDS) do
         local g = view.grids[grid.inv]
-        if g and core.game_ui.is_open(grid.panel) then draw_grid(p, grid, g) end
+        if g and core.game_ui.is_open(grid.panel) then draw_grid(p, grid, g, now) else boards[grid.inv] = nil end
     end
     draw_hover(p)
 end
@@ -986,10 +1115,12 @@ end
 
 function on_inventory_changed()
     eval_cache = {}
+    for _, r in pairs(reads) do r.dirty = true end
 end
 
 function on_stash_changed()
     eval_cache = {}
+    if reads.stash then reads.stash.dirty = true end
 end
 
 local kit = core.ui.kit

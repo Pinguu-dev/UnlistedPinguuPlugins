@@ -32,6 +32,12 @@ local cfg = {
     scale_by_rarity = true,
     detail_budget = 24,
     max_buffs = 3,
+    show_meters = true,
+    show_impact = true,
+    show_buff_time = true,
+    show_damage = true,
+    boss_bar = true,
+    boss_y = 150,
 }
 
 local RARITY = {
@@ -108,15 +114,38 @@ local IMMUNE_FILL = { 128, 136, 152, 255 }
 local IMMUNE_STRIPE = { 62, 67, 78, 255 }
 local IMMUNE_TEXT = "IMMUNE"
 local IMMUNE_READ_MS = 150
+local THREAT_READS = 3
+local THREAT_RETRY_MS = 500
+local BUFF_READS = 4
+local BUFF_READ_MS = 120
+local ICON_RETRY_MS = 1000
+local RARITY_READ_MS = 500
+local BOSS_READ_MS = 250
+local MAX_BOSS_BARS = 2
+local HIT_GAP_MS = 400
+local HIT_BURST_MS = 1200
+local HIT_SHOW_MS = 900
+local HIT_STALE_MS = 500
+local HIT_COLOR = { 255, 226, 150, 255 }
+local METERS = {
+    { "stun", { 190, 150, 255, 255 } },
+    { "freeze", { 130, 220, 255, 255 } },
+    { "electrocute", { 255, 232, 90, 255 } },
+    { "pin", { 120, 220, 170, 255 } },
+}
 
 local immune_cache = {}
 local info_cache = {}
+local buff_cache = {}
 local buff_icon = {}
+local icon_retry = {}
+local hits = {}
+local bosses = {}
+local bosses_at = -math.huge
 local missing_icon = {}
 local still = false
 local trails = {}
 local CONFIG_VERSION = 5
-local detail_budget = 0
 local stats = { drawn = 0, scanned = 0 }
 local known_icons = nil
 
@@ -182,13 +211,26 @@ local function rarity_wanted(rarity)
     return true
 end
 
-local function monster_info(entity, id)
-    local cached = info_cache[id]
-    if cached then return cached end
+local function info_of(id)
+    local info = info_cache[id]
+    if not info then
+        info = { tags = {}, boss = false, threat_at = -math.huge, name_at = -math.huge, rarity_at = -math.huge }
+        info_cache[id] = info
+    end
+    return info
+end
 
-    local info = { tags = {}, level = nil, boss = false, name = nil }
+local function read_name(entity, info, now)
+    if info.name or now < info.name_at then return end
+    info.name = entity:get_name()
+    info.name_at = now + THREAT_RETRY_MS
+end
+
+local function read_threat(entity, info, now)
+    info.threat_at = now + THREAT_RETRY_MS
     local threat = entity:get_threat()
     if threat then
+        info.known = true
         info.level = threat.level
         info.boss = threat.boss == true
         if type(threat.has) == "table" then
@@ -199,9 +241,6 @@ local function monster_info(entity, id)
             end
         end
     end
-    info.name = entity:get_name()
-    info_cache[id] = info
-    return info
 end
 
 local BUFF_KINDS = {
@@ -244,10 +283,10 @@ local function trim(list)
     return list
 end
 
-local function icon_of(entity, name)
+local function icon_of(entity, name, now)
     if not cfg.buff_icons or cfg.style ~= "Sharp" or not name then return nil end
-    if buff_icon[name] == nil then
-        buff_icon[name] = false
+    if buff_icon[name] == nil and now >= (icon_retry[name] or -math.huge) then
+        icon_retry[name] = now + ICON_RETRY_MS
         for _, b in ipairs(entity:get_buffs() or {}) do
             local path = b.buff_visual_dds
             buff_icon[b.name] = type(path) == "string" and path ~= "" and path or false
@@ -258,7 +297,32 @@ local function icon_of(entity, name)
     return nil
 end
 
-local function collect_buffs(entity)
+local function set_timer(entry, b, now)
+    local left, max = b.time_left, b.time_max
+    if not left or not max or max <= 0 or max > 3600 or left <= 0 then return end
+    local ends = now + left * 1000
+    if not entry.ends or ends > entry.ends then entry.ends, entry.span = ends, max * 1000 end
+end
+
+local function time_share(c, now)
+    if not cfg.show_buff_time or not c.ends then return nil end
+    return math.max(0, math.min(1, (c.ends - now) / c.span))
+end
+
+local function read_meters(entity)
+    local stun = entity:get_stun()
+    if not stun then return nil end
+    local list = {}
+    for _, meter in ipairs(METERS) do
+        local data = meter[1] == "stun" and stun or stun[meter[1]]
+        if data and (data.max or 0) > 0 and (data.current or 0) > 0 then
+            list[#list + 1] = { color = meter[2], fraction = math.min(data.current / data.max, 1), primed = data.primed == true }
+        end
+    end
+    return list
+end
+
+local function collect_buffs(entity, now)
     local debuffs, buffs = {}, {}
     local seen = {}
 
@@ -266,18 +330,24 @@ local function collect_buffs(entity)
     if type(details) == "table" then
         for _, b in ipairs(details) do
             local name = b.display_name
-            if not b.invisible and type(name) == "string" and name ~= "" and not seen[name] then
-                seen[name] = true
+            if not b.invisible and type(name) == "string" and name ~= "" and seen[name] then
+                set_timer(seen[name], b, now)
+            elseif not b.invisible and type(name) == "string" and name ~= "" then
                 local label = label_of(name, b.charges, b.show_count)
+                local entry = {}
                 if b.debuff then
                     if cfg.show_debuffs then
                         local rank, color = debuff_kind(name)
                         local mine = b.from_you == true
-                        debuffs[#debuffs + 1] = { label, color, rank = mine and rank - 0.5 or rank, mine = mine, icon = icon_of(entity, b.name), count = b.show_count ~= false and b.charges or nil }
+                        entry = { label, color, rank = mine and rank - 0.5 or rank, mine = mine, icon = icon_of(entity, b.name, now), count = b.show_count ~= false and b.charges or nil }
+                        debuffs[#debuffs + 1] = entry
                     end
                 elseif cfg.show_monster_buffs then
-                    buffs[#buffs + 1] = { label, BUFF_COLOR, rank = 0, mine = false, icon = icon_of(entity, b.name), count = b.show_count ~= false and b.charges or nil }
+                    entry = { label, BUFF_COLOR, rank = 0, mine = false, icon = icon_of(entity, b.name, now), count = b.show_count ~= false and b.charges or nil }
+                    buffs[#buffs + 1] = entry
                 end
+                seen[name] = entry
+                set_timer(entry, b, now)
             end
         end
     else
@@ -492,7 +562,11 @@ local function draw_chips(p, s, below, casting)
     return below + size + size * 0.55 + 4 * s.res
 end
 
-local function draw_icon(p, x, y, size, c, alpha)
+local function is_major(s)
+    return s.style.rank >= 3 or s.info.boss
+end
+
+local function draw_icon(p, x, y, size, c, alpha, share)
     local r = size * 0.5
     local mine = c.mine and cfg.mark_mine
     if mine then
@@ -501,7 +575,11 @@ local function draw_icon(p, x, y, size, c, alpha)
     p:circle(x + r, y + r, r, { color = { 10, 11, 15, 220 * alpha } })
     local ok, why = p:image(x + size * 0.1, y + size * 0.1, c.icon, { size = size * 0.8, tint = { 255, 255, 255, 255 * alpha } })
     if not ok and why ~= "loading" then missing_icon[c.icon] = true end
-    p:circle(x + r, y + r, r, { color = { 0, 0, 0, 0 }, border = with_alpha(mine and WHITE or c[2], alpha), border_width = mine and 2 or 1.5 })
+    if share then
+        p:ring(x + r, y + r, r, share, { thickness = mine and 3 or 2.5, color = with_alpha(mine and WHITE or c[2], alpha), track = { 0, 0, 0, 200 * alpha } })
+    else
+        p:circle(x + r, y + r, r, { color = { 0, 0, 0, 0 }, border = with_alpha(mine and WHITE or c[2], alpha), border_width = mine and 2 or 1.5 })
+    end
     if c.count and c.count > 1 and c.count <= 99 then
         p:text(x + size, y + size * 0.5, tostring(c.count), {
             size = size * 0.5, font = "bold", color = with_alpha(WHITE, alpha), align = "center", outline = with_alpha({ 0, 0, 0, 230 }, alpha),
@@ -509,10 +587,10 @@ local function draw_icon(p, x, y, size, c, alpha)
     end
 end
 
-local function draw_buffs(p, s, below)
-    if not (cfg.show_debuffs or cfg.show_monster_buffs) or detail_budget <= 0 then return end
-    detail_budget = detail_budget - 1
-    local debuffs, buffs = collect_buffs(s.entity)
+local function draw_buffs(p, s, below, now)
+    local cached = s.detailed and buff_cache[s.id]
+    if not cached or not cached.debuffs then return end
+    local debuffs, buffs = cached.debuffs, cached.buffs
     local size = s.ts * 0.62
     local text_h = size + size * 0.55
 
@@ -533,10 +611,16 @@ local function draw_buffs(p, s, below)
         total = total + spacing * (#list - 1)
         local bx = s.sx - total * 0.5
         for i, c in ipairs(list) do
+            local share = is_major(s) and time_share(c, now) or nil
             if c.icon then
-                draw_icon(p, bx, below, widths[i], c, s.alpha * row_alpha)
+                draw_icon(p, bx, below, widths[i], c, s.alpha * row_alpha, share)
             else
-                draw_badge(p, bx, below + (row_h - text_h) * 0.5, c[1], c[2], size, s.alpha * row_alpha, c.mine and cfg.mark_mine)
+                local by = below + (row_h - text_h) * 0.5
+                draw_badge(p, bx, by, c[1], c[2], size, s.alpha * row_alpha, c.mine and cfg.mark_mine)
+                if share then
+                    local inset = text_h * 0.5
+                    p:rect(bx + inset, by + text_h - 2, (widths[i] - text_h) * share, 2, { color = with_alpha(WHITE, 0.9 * s.alpha * row_alpha), rounding = 1 })
+                end
             end
             bx = bx + widths[i] + spacing
         end
@@ -578,15 +662,80 @@ local function fill_shape(p, points, color)
     if #points >= 3 then p:polyline(points, { closed = true, thickness = 1, color = color, fill = color }) end
 end
 
-local function read_cast(entity)
-    if not cfg.show_cast or detail_budget <= 0 then return nil end
-    detail_budget = detail_budget - 1
+local function next_impact(entity, fraction)
+    local pattern = entity:get_damage_pattern()
+    local impact = nil
+    for _, frame in ipairs(pattern and pattern.key_frames or {}) do
+        local at = frame.fraction
+        if at and at > fraction and at <= 1 and (not impact or at < impact) then impact = at end
+    end
+    return impact
+end
+
+local function draw_meters(p, s, below)
+    local cached = cfg.show_meters and s.detailed and is_major(s) and buff_cache[s.id]
+    if not cached or not cached.meters then return below end
+    local h = math.max(4, math.floor(s.h * 0.24))
+    local x, w = s.x + s.h * 0.6, s.w - s.h * 1.2
+    for _, m in ipairs(cached.meters) do
+        if m.primed then
+            p:glow(x, below, w, h, { color = with_alpha(m.color, 0.8 * s.alpha), size = 8 * s.scale, rounding = h * 0.5 })
+        end
+        if cfg.style == "Classic" then
+            p:rect(x, below, w, h, { color = { 12, 13, 17, 235 * s.alpha }, rounding = h * 0.5 })
+            p:rect(x, below, math.max(w * m.fraction, 1), h, { color = with_alpha(m.color, s.alpha), rounding = h * 0.5 })
+        else
+            fill_shape(p, slant_shape(x, below, w, h, 1), { 12, 13, 17, 235 * s.alpha })
+            fill_shape(p, slant_shape(x, below, w, h, m.fraction), with_alpha(m.color, s.alpha))
+        end
+        if m.primed then
+            p:polyline(slant_shape(x, below, w, h, 1), { closed = true, thickness = 1.5, color = with_alpha(WHITE, s.alpha) })
+        end
+        below = below + h + 3 * s.res
+    end
+    return below
+end
+
+local function track_hits(s, now)
+    local pool = s.current + s.es + s.ward
+    local hit = hits[s.id]
+    if not hit then
+        hit = { amount = 0, start = -math.huge, at = -math.huge }
+        hits[s.id] = hit
+    elseif now - hit.seen <= HIT_STALE_MS and pool < hit.pool then
+        if now - hit.at > HIT_GAP_MS or now - hit.start > HIT_BURST_MS then
+            hit.amount, hit.start = 0, now
+        end
+        hit.amount = hit.amount + hit.pool - pool
+        hit.at = now
+    end
+    hit.pool, hit.seen = pool, now
+    return hit
+end
+
+local function draw_damage(p, s, now)
+    if not cfg.show_damage or not is_major(s) then return end
+    local hit = track_hits(s, now)
+    local age = (now - hit.at) / HIT_SHOW_MS
+    if hit.amount < 1 or age >= 1 then return end
+    local size = s.ts * 0.95
+    p:text(s.x + s.w + 8 * s.res, s.y + (s.h - size) * 0.5 - 1, "-" .. short_number(math.floor(hit.amount)), {
+        size = size, font = "bold", color = with_alpha(HIT_COLOR, s.alpha * math.min(1, (1 - age) * 2)),
+        outline = with_alpha(SHADOW, s.alpha * math.min(1, (1 - age) * 2)),
+    })
+end
+
+local function read_cast(entity, with_impact)
+    if not cfg.show_cast then return nil end
     local action = entity:get_action_state()
     if not action or not action.attacking then return nil end
     local progress = entity:get_action_progress()
     if not progress or not progress.active or not progress.fraction then return nil end
     local skill = progress.skill or action.skill
-    return math.max(0, math.min(1, progress.fraction)), skill and skill.display_name
+    local fraction = math.max(0, math.min(1, progress.fraction))
+    local impact = with_impact and next_impact(entity, fraction) or nil
+    local impact_s = impact and (progress.remaining_s or 0) * (impact - fraction) / (1 - fraction) or nil
+    return fraction, skill and skill.display_name, impact, impact_s
 end
 
 local function stripes(p, x, y, w, h, alpha)
@@ -603,6 +752,10 @@ local function life_fill(s, flash)
     local f = s.fraction
     local color = f > 0.5 and lerp(SHARP_MID, SHARP_HI, (f - 0.5) * 5) or lerp(SHARP_LO, SHARP_MID, (f - LOW_LIFE) / (0.5 - LOW_LIFE))
     return lerp(color, WHITE, flash * 0.75)
+end
+
+local function is_slim(s)
+    return cfg.style ~= "Classic" and cfg.slim_small and s.style.rank < 3 and not s.info.boss
 end
 
 local function draw_slim(p, s, now)
@@ -640,10 +793,10 @@ local function draw_slim(p, s, now)
 end
 
 local function draw_sharp(p, s, now)
+    if is_slim(s) then return draw_slim(p, s, now) end
     local boss = s.info.boss or s.style.rank == 4
-    if cfg.slim_small and s.style.rank < 3 and not boss then return draw_slim(p, s, now) end
     local shape = boss and gem_shape or slant_shape
-    if boss then
+    if boss and not s.fixed then
         s.w = math.floor(s.w * 1.35 + 0.5)
         s.x = math.floor(s.sx - s.w * 0.5 + 0.5)
         s.ts = s.ts * 1.12
@@ -697,20 +850,29 @@ local function draw_sharp(p, s, now)
         closed = true, thickness = s.immune and 2.5 or boss and 2 or 1.5, color = with_alpha(s.immune and WHITE or lerp(tint, WHITE, flash * 0.6), 0.95 * alpha),
     })
 
-    local below = draw_numbers(p, s, y + h + 5 * s.res)
-    local cast, skill = read_cast(s.entity)
+    draw_damage(p, s, now)
+    local below = draw_numbers(p, s, draw_meters(p, s, y + h + 5 * s.res))
+    local cast, skill, impact, impact_s
+    if s.detailed then cast, skill, impact, impact_s = read_cast(s.entity, cfg.show_impact and is_major(s)) end
     if cast then
         local cw, ch = w * 0.6, math.max(3, 4 * s.res)
         local cx = s.sx - cw * 0.5
         p:rect(cx - 1, below - 1, cw + 2, ch + 2, { color = { 8, 9, 12, 210 * alpha }, rounding = ch * 0.5 + 1 })
         p:rect(cx, below, math.max(cw * cast, 1), ch, { color = with_alpha(lerp(CAST_COLOR, LIFE_LO, cast), alpha), rounding = ch * 0.5 })
-        below = below + ch + 3 * s.res
-        if type(skill) == "string" and skill ~= "" then
-            p:text(s.sx, below, skill, { size = s.ts * 0.7, font = "semibold", color = with_alpha(CAST_COLOR, alpha), align = "center", outline = with_alpha(SHADOW, alpha) })
+        if impact then
+            local mx = cx + cw * impact
+            p:rect(mx - 2.5, below - 4, 5, ch + 8, { color = { 8, 9, 12, 230 * alpha }, rounding = 1 })
+            p:rect(mx - 1.5, below - 3, 3, ch + 6, { color = with_alpha(SHARP_LO, alpha), rounding = 1 })
+        end
+        below = below + ch + 4 * s.res
+        local label = type(skill) == "string" and skill or ""
+        if impact_s then label = label .. (label ~= "" and " " or "") .. string.format("%.1fs", impact_s) end
+        if label ~= "" then
+            p:text(s.sx, below, label, { size = s.ts * 0.7, font = "semibold", color = with_alpha(CAST_COLOR, alpha), align = "center", outline = with_alpha(SHADOW, alpha) })
             below = below + s.ts * 0.95
         end
     end
-    draw_buffs(p, s, draw_chips(p, s, below))
+    draw_buffs(p, s, draw_chips(p, s, below), now)
 end
 
 local function draw_classic(p, s, now)
@@ -788,17 +950,39 @@ local function draw_classic(p, s, now)
         border_width = s.immune and 2 or style.rank >= 3 and 1.5 or 1,
     })
 
-    local below = draw_numbers(p, s, y + h + 5 * s.res)
+    draw_damage(p, s, now)
+    local below = draw_numbers(p, s, draw_meters(p, s, y + h + 5 * s.res))
     local casting = false
-    if cfg.show_cast and detail_budget > 0 then
-        detail_budget = detail_budget - 1
+    if cfg.show_cast and s.detailed then
         local action = s.entity:get_action_state()
         casting = action ~= nil and action.attacking == true
     end
-    draw_buffs(p, s, draw_chips(p, s, below, casting))
+    draw_buffs(p, s, draw_chips(p, s, below, casting), now)
 end
 
-local function draw_bar(p, entity, id, player_pos, res, now)
+local function locate(entity, id, now)
+    local info = info_of(id)
+    if not info.rarity or now >= info.rarity_at then
+        info.rarity = entity:get_rarity() or info.rarity
+        info.rarity_at = now + RARITY_READ_MS
+    end
+    local rarity = info.rarity or "normal"
+    if not rarity_wanted(rarity) then return nil end
+
+    local hx, hy, hz = head_point(entity)
+    if not hx then return nil end
+    local sx, sy, on_screen = core.render.world_to_screen(hx, hy, hz)
+    if not on_screen then return nil end
+
+    local style = RARITY[rarity] or RARITY.normal
+    return {
+        entity = entity, id = id, info = info, style = style, hx = hx, hy = hy, sx = sx, sy = sy,
+        order = info.boss and 5 or style.rank,
+    }
+end
+
+local function measure_bar(s, player_pos, res, now)
+    local entity, info, style = s.entity, s.info, s.style
     local vitals = entity:get_vitals()
     if not vitals or not vitals.life then return false end
 
@@ -821,24 +1005,13 @@ local function draw_bar(p, entity, id, player_pos, res, now)
     if ward and (ward.max or 0) > 0 then
         ward_fraction = math.min((ward.current or 0) / ward.max, 1)
     end
-    local rarity = entity:get_rarity() or "normal"
-    if not rarity_wanted(rarity) then return false end
-
-    local immune = is_immune(entity, id, now)
+    local immune = is_immune(entity, s.id, now)
     if cfg.hide_full and fraction >= 1 and es_fraction <= 0 and ward_fraction <= 0 and not immune then return false end
-
-    local hx, hy, hz = head_point(entity)
-    if not hx then return false end
-    local sx, sy, on_screen = core.render.world_to_screen(hx, hy, hz)
-    if not on_screen then return false end
-
-    local style = RARITY[rarity] or RARITY.normal
-    local info = monster_info(entity, id)
 
     local alpha = 1.0
     if cfg.fade_far and player_pos then
-        local dx = hx - player_pos.x
-        local dy = hy - player_pos.y
+        local dx = s.hx - player_pos.x
+        local dy = s.hy - player_pos.y
         local dist = math.sqrt(dx * dx + dy * dy)
         local far = cfg.max_distance * 10.87
         if far > 0 then
@@ -853,29 +1026,236 @@ local function draw_bar(p, entity, id, player_pos, res, now)
 
     local w = math.floor(cfg.bar_width * scale + 0.5)
     local h = math.floor(cfg.bar_height * scale + 0.5)
-    local x = math.floor(sx - w * 0.5 + 0.5)
-    local y = math.floor(sy - cfg.y_offset * res - h + 0.5)
-    local s = {
-        entity = entity, id = id, info = info, style = style, alpha = alpha, scale = scale, res = res,
-        x = x, y = y, w = w, h = h, sx = sx, top = y, ts = cfg.text_size * res * (0.82 + 0.18 * style.scale),
-        current = current, max_life = max_life, fraction = fraction, es = es and es.current or 0, es_fraction = es_fraction,
-        ward = ward and ward.current or 0, ward_fraction = ward_fraction, immune = immune,
-    }
-    if cfg.style == "Classic" then draw_classic(p, s, now) else draw_sharp(p, s, now) end
+    s.alpha, s.scale, s.res = alpha, scale, res
+    s.x = math.floor(s.sx - w * 0.5 + 0.5)
+    s.y = math.floor(s.sy - cfg.y_offset * res - h + 0.5)
+    s.w, s.h, s.top = w, h, s.y
+    s.ts = cfg.text_size * res * (0.82 + 0.18 * style.scale)
+    s.current, s.max_life, s.fraction = current, max_life, fraction
+    s.es, s.es_fraction = es and es.current or 0, es_fraction
+    s.ward, s.ward_fraction = ward and ward.current or 0, ward_fraction
+    s.immune = immune
     return true
+end
+
+local function more_important(a, b)
+    if a.order ~= b.order then return a.order > b.order end
+    return a.id < b.id
+end
+
+local function longest_unread(a, b)
+    if a.cache.at ~= b.cache.at then return a.cache.at < b.cache.at end
+    return a.index < b.index
+end
+
+local function refresh_details(bars, now)
+    local want_buffs = cfg.show_debuffs or cfg.show_monster_buffs
+    if not want_buffs and not cfg.show_meters then
+        buff_cache = {}
+        return
+    end
+    local due = {}
+    for index, s in ipairs(bars) do
+        if s.detailed then
+            local cache = buff_cache[s.id]
+            if not cache then
+                cache = { at = -math.huge }
+                buff_cache[s.id] = cache
+            end
+            if now - cache.at >= BUFF_READ_MS then
+                due[#due + 1] = { entity = s.entity, cache = cache, index = index, major = is_major(s) }
+            end
+        end
+    end
+    table.sort(due, longest_unread)
+    for i = 1, math.min(#due, BUFF_READS) do
+        local cache = due[i].cache
+        cache.at = now
+        cache.debuffs, cache.buffs, cache.meters = nil, nil, nil
+        if want_buffs then cache.debuffs, cache.buffs = collect_buffs(due[i].entity, now) end
+        if cfg.show_meters and due[i].major then cache.meters = read_meters(due[i].entity) end
+    end
+end
+
+local function read_bosses(now)
+    if not cfg.boss_bar then
+        bosses = {}
+        return
+    end
+    if now - bosses_at < BOSS_READ_MS then return end
+    bosses_at = now
+    bosses = {}
+    local panel = core.game_ui.get_boss_bar()
+    if not panel or not panel.visible then return end
+    for _, bar in ipairs(panel.bars) do
+        local id = bar.shown and bar.entity and bar.entity:get_id()
+        if id and #bosses < MAX_BOSS_BARS then bosses[#bosses + 1] = { entity = bar.entity, id = id } end
+    end
+end
+
+local function boss_bars(screen_w, res, now)
+    local list = {}
+    for _, row in ipairs(bosses) do
+        if row.entity:is_valid() then
+            local info = info_of(row.id)
+            if not info.known and now >= info.threat_at then read_threat(row.entity, info, now) end
+            read_name(row.entity, info, now)
+            local s = { entity = row.entity, id = row.id, info = info, style = RARITY.unique, sx = screen_w * 0.5, sy = 0, fixed = true, detailed = true }
+            if measure_bar(s, nil, res, now) then
+                s.scale = 1.3 * res
+                s.w, s.h = math.floor(520 * res + 0.5), math.floor(26 * res + 0.5)
+                s.x = math.floor(s.sx - s.w * 0.5 + 0.5)
+                s.y = math.floor((cfg.boss_y + #list * 130) * res + 0.5)
+                s.top = s.y
+                s.ts = 20 * res
+                list[#list + 1] = s
+            end
+        end
+    end
+    return list
 end
 
 local tracked = {}
 local player_pos = nil
 
-function on_tick(stage)
-    if stage ~= core.stage.IN_GAME or not cfg.enabled then
-        tracked = {}
+local SCENE_READ_MS = 250
+local SCENE_FADES = 5
+local LIFE_STEPS = 14
+local scene = { layer = nil, looks = nil, broken = false, items = {}, count = 0 }
+
+local function fade_step(x, y)
+    if not cfg.fade_far or not player_pos then return SCENE_FADES end
+    local far = cfg.max_distance * 10.87
+    local dist = math.sqrt((x - player_pos.x) ^ 2 + (y - player_pos.y) ^ 2)
+    local alpha = math.max(0.35, math.min(1, 1 - math.max(0, dist / far - 0.6) * 1.5))
+    return math.floor((alpha - 0.35) / 0.65 * SCENE_FADES + 0.5)
+end
+
+local function life_steps(alpha)
+    local steps = { { LOW_LIFE, with_alpha(life_fill({ fraction = LOW_LIFE }, 0), alpha) } }
+    local width = 0.5 / LIFE_STEPS
+    for i = 1, LIFE_STEPS do
+        local top = LOW_LIFE + i * width
+        steps[#steps + 1] = { top, with_alpha(life_fill({ fraction = top - width * 0.5 }, 0), alpha) }
+    end
+    steps[#steps + 1] = { 1, with_alpha(SHARP_HI, alpha) }
+    return steps
+end
+
+local function scene_looks()
+    local _, screen_h = core.render.screen_size()
+    local res = (screen_h or 1080) / 1080
+    local wanted = table.concat({ res, cfg.bar_width, cfg.bar_height, cfg.y_offset, tostring(cfg.scale_by_rarity) }, ",")
+    if scene.looks == wanted then return nil end
+    for _, rarity in ipairs({ "normal", "magic" }) do
+        local style, magic = RARITY[rarity], rarity == "magic"
+        local scale = (cfg.scale_by_rarity and style.scale or 1) * res
+        local w = math.floor(math.floor(cfg.bar_width * scale + 0.5) * (magic and 0.72 or 0.62) + 0.5)
+        local h = math.max(3, math.floor(math.floor(cfg.bar_height * scale + 0.5) * (magic and 0.34 or 0.24) + 0.5))
+        local x, y = -math.floor(w * 0.5 + 0.5), -math.floor(cfg.y_offset * res + 0.5) - h
+        for step = 0, SCENE_FADES do
+            local alpha = 0.35 + 0.65 * step / SCENE_FADES
+            local ok, why = core.scene.look(rarity .. step, {
+                { "rect", x = x - 1, y = y - 1, w = w + 2, h = h + 2, fill = { 8, 9, 12, 200 * alpha }, rounding = h * 0.5 + 1, border = magic and with_alpha(style.tint, 0.85 * alpha) or nil, border_width = magic and 1 or nil },
+                { "bar", x = x, y = y, w = w, h = h, share = { source = "life" }, track = { 0, 0, 0, 0 }, fill = with_alpha({ 255, 236, 200, 255 }, 0.8 * alpha), rounding = h * 0.5, ease = 0.6 },
+                { "bar", x = x, y = y, w = w, h = h, share = { source = "life" }, track = { 0, 0, 0, 0 }, steps = life_steps(alpha), rounding = h * 0.5 },
+            })
+            if not ok then return why end
+        end
+    end
+    scene.looks = wanted
+    return nil
+end
+
+local function scene_item(row, now)
+    local info = info_cache[row.id]
+    if not info or not info.known or info.boss then return nil end
+    if now >= (info.scene_at or -math.huge) then
+        info.scene_at = now + SCENE_READ_MS
+        info.scene_look = nil
+        info.rarity = row.entity:get_rarity() or info.rarity
+        local vitals = row.entity:get_vitals()
+        local ground = row.entity:get_ground_position()
+        local x, y, top_z = head_point(row.entity)
+        if not vitals or not vitals.life or (vitals.life.max or 0) <= 0 or not x or not ground then return nil end
+        local es, ward = vitals.energy_shield, vitals.ward
+        if es and (es.max or 0) > 0 or ward and (ward.max or 0) > 0 then return nil end
+        info.scene_look = fade_step(x, y)
+        info.scene_lift = math.floor(ground.z - top_z + 0.5)
+    end
+    local style = RARITY[info.rarity]
+    if not info.scene_look or not style or style.rank > 2 or not rarity_wanted(info.rarity) then return nil end
+    if style.rank == 2 and cfg.show_tags and #info.tags > 0 then return nil end
+    if is_immune(row.entity, row.id, now) then return nil end
+    local look = info.rarity .. info.scene_look
+    local item = info.scene_item
+    if not item or item.look ~= look or item.at.lift ~= info.scene_lift then
+        item = { at = { entity = row.entity, point = "ground", lift = info.scene_lift }, look = look, when = { alive = true } }
+        info.scene_item = item
+    end
+    return item
+end
+
+local function scene_clear()
+    if scene.count > 0 then scene.layer:clear() end
+    scene.items, scene.count = {}, 0
+end
+
+local function scene_fill(list, now)
+    local why = scene_looks()
+    if why then return why end
+    if not scene.layer then
+        scene.layer, why = core.scene.layer("slim", { depth = "world" })
+        if not scene.layer then return why end
+    end
+    local items, count = {}, 0
+    for _, row in ipairs(list) do
+        local item = scene_item(row, now)
+        if item then
+            items[row.id] = item
+            count = count + 1
+        end
+    end
+    local did
+    did, why = scene.layer:sync(items)
+    if not did then return why end
+    for _, id in ipairs(did.stale) do
+        if items[id] then
+            items[id] = nil
+            info_cache[id].scene_item = nil
+            count = count - 1
+        end
+    end
+    scene.items, scene.count = items, count
+    return nil
+end
+
+local function scene_sync(list, now)
+    if scene.broken or not core.scene then return end
+    if cfg.style == "Classic" or not cfg.slim_small or cfg.hide_full then
+        scene_clear()
         return
     end
+    local ok, why = pcall(scene_fill, list, now)
+    if ok and not why then return end
+    scene.broken = true
+    if scene.layer then scene.layer:clear() end
+    scene.items, scene.count = {}, 0
+    core.log_warning("Health Bars: the slim bars are drawn the old way, " .. tostring(why))
+end
+
+function on_tick(stage)
+    if stage ~= core.stage.IN_GAME or not cfg.enabled then
+        scene_clear()
+        tracked = {}
+        bosses = {}
+        return
+    end
+    read_bosses(core.get_update_time() or 0)
 
     local me = core.object_manager.get_local_player()
     if not me or not me:is_valid() then
+        scene_clear()
         tracked = {}
         return
     end
@@ -886,6 +1266,7 @@ function on_tick(stage)
         max_distance = cfg.max_distance,
     })
     if type(monsters) ~= "table" then
+        scene_clear()
         tracked = {}
         return
     end
@@ -905,17 +1286,25 @@ function on_tick(stage)
 
     local alive = {}
     for _, row in ipairs(list) do alive[row.id] = true end
+    for _, row in ipairs(bosses) do alive[row.id] = true end
     for id in pairs(trails) do
         if not alive[id] then trails[id] = nil end
     end
     for id in pairs(immune_cache) do
         if not alive[id] then immune_cache[id] = nil end
     end
+    for id in pairs(buff_cache) do
+        if not alive[id] then buff_cache[id] = nil end
+    end
+    for id in pairs(hits) do
+        if not alive[id] then hits[id] = nil end
+    end
+    scene_sync(list, core.get_update_time() or 0)
 end
 
 function on_render()
     if not cfg.enabled then return end
-    if #tracked == 0 then
+    if #tracked == 0 and #bosses == 0 then
         stats.drawn = 0
         return
     end
@@ -924,27 +1313,59 @@ function on_render()
     local p = core.render.painter()
     if not p then return end
 
-    detail_budget = cfg.detail_budget
-
-    local _, screen_h = core.render.screen_size()
+    local screen_w, screen_h = core.render.screen_size()
     local res = (screen_h or 1080) / 1080
     local now = core.get_update_time() or 0
     still = core.ui.theme().reduce_motion == true
 
-    local drawn = 0
+    local visible = {}
+    local by_scene = scene.count > 0 and core.scene.is_active() == true and scene.items or {}
     for _, row in ipairs(tracked) do
-        local m = row.entity
-        if m:is_valid() and draw_bar(p, m, row.id, player_pos, res, now) then
-            drawn = drawn + 1
+        local s = not by_scene[row.id] and row.entity:is_valid() and locate(row.entity, row.id, now)
+        if s then visible[#visible + 1] = s end
+    end
+    table.sort(visible, more_important)
+
+    local bars = {}
+    local threat_reads, details = THREAT_READS, cfg.detail_budget
+    for _, s in ipairs(visible) do
+        local info = s.info
+        if not info.known and threat_reads > 0 and now >= info.threat_at then
+            threat_reads = threat_reads - 1
+            read_threat(s.entity, info, now)
+        end
+        if measure_bar(s, player_pos, res, now) then
+            if not is_slim(s) then
+                read_name(s.entity, info, now)
+                if details > 0 then
+                    details = details - 1
+                    s.detailed = true
+                end
+            end
+            bars[#bars + 1] = s
         end
     end
+    local top = boss_bars(screen_w or 1920, res, now)
+    local all = {}
+    for _, s in ipairs(top) do all[#all + 1] = s end
+    for _, s in ipairs(bars) do all[#all + 1] = s end
+    refresh_details(all, now)
 
-    stats.drawn = drawn
+    local draw = cfg.style == "Classic" and draw_classic or draw_sharp
+    for i = #bars, 1, -1 do draw(p, bars[i], now) end
+    for _, s in ipairs(top) do draw(p, s, now) end
+
+    stats.drawn = #bars + (next(by_scene) and scene.count or 0)
 end
 
 function on_area_change()
+    scene_clear()
     info_cache = {}
     immune_cache = {}
+    buff_cache = {}
+    hits = {}
+    bosses = {}
+    bosses_at = -math.huge
     tracked = {}
     trails = {}
 end
@@ -1029,6 +1450,39 @@ function on_workspace()
                 kit.field("Bigger for rare and unique", function()
                     local ch, v = kit.toggle("scale", cfg.scale_by_rarity)
                     if ch then cfg.scale_by_rarity = v; save() end
+                end)
+            end)
+
+            kit.card("Rares, uniques and bosses", function()
+                kit.field("Build-up bars", function()
+                    local ch, v = kit.toggle("smeters", cfg.show_meters)
+                    if ch then cfg.show_meters = v; save() end
+                end, { detail = "Stun violet, freeze blue, electrocute yellow, pin green; glows when primed" })
+                kit.field("Damage numbers", function()
+                    local ch, v = kit.toggle("sdamage", cfg.show_damage)
+                    if ch then cfg.show_damage = v; save() end
+                end, { detail = "What the last hits took, next to the bar" })
+                kit.reveal("bufftime", cfg.show_debuffs or cfg.show_monster_buffs, function()
+                    kit.field("Buff timers", function()
+                        local ch, v = kit.toggle("sbufftime", cfg.show_buff_time)
+                        if ch then cfg.show_buff_time = v; save() end
+                    end, { detail = "A ring around each icon runs down" })
+                end)
+                kit.reveal("impact", cfg.show_cast and cfg.style ~= "Classic", function()
+                    kit.field("Hit timing", function()
+                        local ch, v = kit.toggle("simpact", cfg.show_impact)
+                        if ch then cfg.show_impact = v; save() end
+                    end, { detail = "Red mark where a melee attack lands, with the time left" })
+                end)
+                kit.field("Boss bar", function()
+                    local ch, v = kit.toggle("bossbar", cfg.boss_bar)
+                    if ch then cfg.boss_bar = v; save() end
+                end, { detail = "Large bar at the top of the screen" })
+                kit.reveal("bosspos", cfg.boss_bar, function()
+                    kit.field("Boss bar position", function()
+                        local ch, v = kit.number("bossy", cfg.boss_y, { min = 30, max = 900, unit = "px" })
+                        if ch then cfg.boss_y = v; save() end
+                    end, { detail = "Distance from the top", changed = cfg.boss_y ~= 150 })
                 end)
             end)
         else

@@ -10,10 +10,12 @@ local WAIT_MS, RESEND_MS, REFRESH_MS, READ_MS, FRESH_MS = 10000, 1500, 12000, 25
 local STATE_MS, POLL_MS, TAB_MS = 500, 300, 230
 local SETTLE_MS, CALM_MS = 3000, 700
 local BLIND_MS, BLANK_MS = 400, 1200
+local SEEK_MS = 100
 local KEEP = 60
 local LEASE_MS = 5000
 
 local aimed_at, sent_at, asked_at, read_at, state_at, poll_at = 0, -math.huge, 0, -math.huge, -math.huge, -math.huge
+local book_at = -math.huge
 local orders_dirty, seen_status = true, nil
 local on_done, on_trade = nil, nil
 
@@ -60,7 +62,7 @@ function Dealer.look(want, have)
     if a and a.want == want and a.have == have then return end
     Dealer.aim = want and have and want ~= have and { want = want, have = have } or nil
     Dealer.stuck = false
-    aimed_at, sent_at, asked_at, read_at = core.get_update_time(), -math.huge, 0, -math.huge
+    aimed_at, sent_at, asked_at, read_at, book_at = core.get_update_time(), -math.huge, 0, -math.huge, -math.huge
 end
 
 function Dealer.retry()
@@ -115,6 +117,8 @@ end
 local function follow(now)
     local a = Dealer.aim
     if not a or Dealer.stuck then return end
+    if now - book_at < (a.loaded and READ_MS or SEEK_MS) then return end
+    book_at = now
     local b = core.exchange.book()
     local w, h = b and b.want and b.want.id, b and b.have and b.have.id
     local match = w == a.want and h == a.have
