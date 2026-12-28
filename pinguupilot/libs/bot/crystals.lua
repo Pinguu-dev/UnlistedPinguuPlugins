@@ -34,7 +34,12 @@ local function check(c)
     local m = c.monster and core.object_manager.get_entity(c.monster)
     if not m then return end
     local immune = m:cannot_be_damaged()
-    if immune == false then c.opened = true end
+    -- A trapped monster can report damageable before the monolith is opened.
+    -- Trust explicit release state, not the monster's transient flags.
+    if not c.opened and c.release_known ~= true and c.clicked_at and immune == false then
+        local monolith = core.object_manager.get_entity(c.id)
+        if not monolith or monolith:is_targetable() == false then c.opened = true end
+    end
     c.fight = c.opened == true and immune == false and m:is_alive() ~= false and m:is_hostile() == true
     if c.fight then c.monster_at = m:get_position() or c.monster_at end
 end
@@ -64,6 +69,7 @@ function Crystals.update(now, pos)
         local c = m.entity and touch(m.entity, now)
         if c then
             c.listed = true
+            if type(m.released) == "boolean" then c.release_known = true end
             c.released = c.released or m.released == true
             c.corrupted = m.corrupted
             c.monster = m.monster and m.monster:get_id() or c.monster
@@ -105,6 +111,15 @@ function Crystals.freed()
         if c.fight and c.monster_at then out[#out + 1] = { id = c.monster, cell = c.monster_at } end
     end
     return out
+end
+
+-- Exact IDs only: never suppress unrelated enemies near an Essence.
+function Crystals.blocks(id)
+    if not id then return false end
+    for _, c in pairs(known) do
+        if c.id == id or (not c.opened and c.monster == id) then return true end
+    end
+    return false
 end
 
 function Crystals.holds(id, p, attackable)

@@ -362,6 +362,10 @@ function Bot.engage_watch(ctx)
         return false
     end
     local e = core.object_manager.get_entity(tid)
+    if Bot.encounter_blocked({ id = tid, entity = e }) then
+        engage.tid = nil
+        return false
+    end
     local p = e and e:get_position()
     if not p then return false end
     if not engage.pos or Move.dist(engage.pos, ctx.pos) > 3 then
@@ -778,8 +782,27 @@ local function in_void_fog(row)
     return false
 end
 
+-- Interactable encounter objects are not combat targets, even if a threat
+-- snapshot labels them as such. Released Essence monsters remain hittable.
+function Bot.encounter_blocked(row)
+    if not row then return false end
+    if require("bot.crystals").blocks(row.id) then return true end
+    local e = row.entity
+    local p = tostring(e and e:get_path() or row.path or ""):gsub("@%d+$", "")
+    if p == "Metadata/MiscellaneousObjects/Monolith" or p == "Metadata/MiscellaneousObjects/MiniMonolith" then return true end
+    if p:find("Metadata/Terrain/Leagues/Ritual/", 1, true) == 1 then return true end
+    if p == "Metadata/Terrain/Gallows/Act1/1_11/Objects/HuntingGroundsRitualAltar"
+        or p == "Metadata/Terrain/Gallows/Act1/1_12/Objects/CanopyRitualAltar" then return true end
+    return false
+end
+
+function Bot.encounter_pause(now, ms)
+    Bot.encounter_wait_until = math.max(Bot.encounter_wait_until or 0, now + ms)
+end
+
 function Bot.filter(row)
     if not Bot.running or Bot.phase ~= "map" then return true end
+    if Bot.encounter_blocked(row) then return false end
     if row.id and ignore.ignored[row.id] then return false end
     if Immune.skip(row) then return false end
     local s = Bot.shelter
@@ -1571,6 +1594,7 @@ end
 -- Independent progress watchdog: runs BEFORE dodge/survival/task early-return paths.
 -- Never uses a changing status string or an accepted command as proof of progress.
 function Bot.idle_reset()
+    Bot.encounter_wait_until = nil
     Bot.idle_watch_state = nil
 end
 
@@ -2155,6 +2179,10 @@ function Bot.tick(now)
     end
     local ctx = make_ctx(now, me, area)
     if not ctx.pos then return end
+    if Bot.phase == "map" then
+        local ok, err = pcall(require("bot.crystals").update, ctx.now, ctx.pos)
+        if not ok then log_once("encounter scan", "Bot: essence scan error: " .. tostring(err)) end
+    end
     local okF, in_fog = pcall(deadly_fog, ctx)
     if not okF then log_once("deadly fog", "Bot: fog check error: " .. tostring(in_fog)) end
     if okF and in_fog then return end
@@ -2197,6 +2225,7 @@ function Bot.tick(now)
 end
 
 function Bot.area_change(area)
+    Bot.encounter_wait_until = nil
     Bot.idle_reset()
     evading = { cell=nil, until_at=0, wait_until=0, boss_at=-math.huge, logged=-math.huge, starts={}, calm_until=-math.huge }
     Bot.dodge_until, Bot.dodge_must, Bot.hold_combat_until = nil, nil, nil
