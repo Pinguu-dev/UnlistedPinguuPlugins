@@ -487,7 +487,7 @@ local function request_nearby(ctx, c)
     local cand = {}
     for _, r in ipairs(rows) do
         if r.id and r.entity and not r.minion and (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false
-            and not ctx.bot.is_ignored(r.id) and not is_spirit(r.entity:get_path()) and reachable(r, 0)
+            and not ctx.bot.is_ignored(r.id) and not ctx.bot.encounter_blocked(r) and not is_spirit(r.entity:get_path()) and reachable(r, 0)
             and (r.entity:cannot_be_damaged() ~= true or proximal_tangible(r.entity)) then
             cand[#cand + 1] = r
         end
@@ -784,7 +784,7 @@ end
 local function emit_fight(ctx, out, r, pri)
     if r.icon then
         out[#out + 1] = { key = "icon:" .. r.icon, kind = "icon", label = r.label, cell = r.cell, icon = r.icon, score = score(ctx, pri, r.cell) }
-    else
+    elseif not ctx.bot.encounter_blocked({ id = r.id, entity = core.object_manager.get_entity(r.id) }) then
         out[#out + 1] = { key = "fight:" .. r.id, kind = "fight", retry_path = not r.boss, label = r.label, entity_id = r.id, cell = r.cell, boss = r.boss, score = score(ctx, pri, r.cell) }
     end
 end
@@ -981,6 +981,11 @@ end
 local function run_fight(task, ctx)
     local id = task.entity_id
     local e = core.object_manager.get_entity(id)
+    if ctx.bot.encounter_blocked({ id = id, entity = e }) then
+        st.req_at, st.near_at = -math.huge, -math.huge
+        task.repeatable = true -- released Essence must be eligible for combat later
+        return "done", "encounter target awaits activation"
+    end
     if e and e:is_alive() == false then
         if st.rares[id] then st.rares[id].alive = false end
         st.uniques[id] = nil

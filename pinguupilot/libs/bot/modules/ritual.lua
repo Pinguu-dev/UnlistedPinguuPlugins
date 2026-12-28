@@ -141,6 +141,29 @@ local function is_running(r)
     return r.state == 2 or r.running == true
 end
 
+-- StateMachine is the live altar state; server records can lag or be absent.
+local function altar_phase(actor, sm, rec)
+    local cs = tonumber(sm and sm.current_state)
+    if cs == 0 then return "unready" end
+    if cs == 1 then return "ready" end
+    if cs == 2 then return "active" end
+    if cs and cs >= 3 then return "completed" end
+    local snapshot = altar_cache.ok and altar_cache.r
+    for _, a in ipairs(type(snapshot) == "table" and snapshot.altars or {}) do
+        if a.entity and a.entity:get_id() == actor.id then
+            if a.phase == "ready" or a.phase == "active" or a.phase == "completed" then return a.phase end
+            if a.phase == "not_completed" or a.phase == "bodach" then return "unready" end
+        end
+    end
+    if rec then
+        if is_running(rec) then return "active" end
+        if tonumber(rec.state) == 1 then return "ready" end
+        if tonumber(rec.state) == 0 then return "unready" end
+        if (tonumber(rec.state) or -1) >= 3 then return "completed" end
+    end
+    return "unknown"
+end
+
 local function spendable(e)
     if not e or e:is_targetable() ~= true then return false end
     local sm = state_of(e)
@@ -318,9 +341,17 @@ local function propose(ctx, out)
         local held = sm.disabled_by_ritual_npc == 1
         local k = loc_key(a)
         local label = nil
-        if (cs == 1 or held) and reachable(ctx, "altar:" .. k, a, 3) then
+        local phase = altar_phase(a, sm, record_at(recs, a))
+        if phase == "active" then
+            out[#out + 1] = {
+                key = "ritual_active:" .. k, kind = "altar", label = "Active Ritual altar",
+                cell = { x = a.x, y = a.y }, data = { loc = { x = a.x, y = a.y } },
+                interrupt = true, repeatable = true, score = URGENT,
+            }
+            return
+        elseif (phase == "ready" or held) and reachable(ctx, "altar:" .. k, a, 3) then
             label = "Handle Ritual altar"
-        elseif cs == 0 and not held and not st.ignored[k] and not st.given_up[k] then
+        elseif (phase == "unready" or phase == "unknown") and not held and not st.ignored[k] and not st.given_up[k] then
             label = "Clear around Ritual altar"
         end
         if label then
@@ -429,7 +460,7 @@ local function threats_near(ctx, loc, radius)
         if r.id and r.distance and r.distance <= 10 then st.near_once[r.id] = true end
         local alive = r.health_percent == nil or r.health_percent > 0
         local p = { x = r.x, y = r.y }
-        if alive and r.id and not ctx.bot.is_ignored(r.id) and Move.dist(p, loc) <= radius then
+        if alive and r.id and not ctx.bot.is_ignored(r.id) and not ctx.bot.encounter_blocked(r) and Move.dist(p, loc) <= radius then
             local ok = r.targetable ~= false
             if not ok and not st.near_once[r.id] then
                 local path = r.entity and tostring(r.entity:get_path() or "") or ""
@@ -485,21 +516,21 @@ local function clear_ritual(task, ctx)
     end
     local recs = altar_info()
     local rec = record_at(recs, loc)
-    if rec then
-        if rec.state == 1 and not rec.running then
-            if actor.entity:is_targetable() == true then
-                local res, why = ctx.act.interact(ctx, actor.entity, task.key .. ":start", { retry_ms = 1500 })
-                if res == "fail" then return "fail", why end
-                return "running", "starting Ritual altar"
-            end
-        elseif not is_running(rec) then
-            if Move.dist(ctx.pos, actor) > 20 then
-                local res, why = Move.to(ctx, actor, task.key .. ":back", { near = 15 })
-                if res == "fail" then return "done", "ritual finished (" .. tostring(why) .. ")" end
-                return "running", "moving back to Ritual altar"
-            end
-            return "done", "ritual finished"
+    local phase = altar_phase(actor, sm, rec)
+    if phase == "ready" and not held and actor.entity:is_targetable() == true then
+        if s.start_wait and ctx.now < s.start_wait then return "running", "waiting for Ritual to activate" end
+        local res, why = ctx.act.interact(ctx, actor.entity, task.key .. ":start", { force = true, retry_ms = 1500 })
+        if res == "fail" then return "fail", why end
+        if res == "sent" or res == "waiting" then ctx.bot.encounter_pause(ctx.now, 1200) end
+        if res == "sent" then s.start_wait = ctx.now + 1200 end
+        return "running", "starting Ritual altar"
+    elseif phase == "completed" then
+        if Move.dist(ctx.pos, actor) > 20 then
+            local res, why = Move.to(ctx, actor, task.key .. ":back", { near = 15 })
+            if res == "fail" then return "done", "ritual finished (" .. tostring(why) .. ")" end
+            return "running", "moving back to Ritual altar"
         end
+        return "done", "ritual finished"
     end
     local radius = cells(rec and rec.radius)
     if not s.mob_at or ctx.now - s.mob_at > 300 then
@@ -534,7 +565,7 @@ local function clear_ritual(task, ctx)
         return "running", "clearing mobs around Ritual altar"
     end
     if held and not s.hold_until then s.hold_until = ctx.now + AOIFE_HOLD_MS end
-    if not rec and (not held or ctx.now > (s.hold_until or 0)) then
+    if not rec and phase == "unknown" and (not held or ctx.now > (s.hold_until or 0)) then
         local k = loc_key(loc)
         if not st.ignored[k] then
             core.log("Bot: ignoring unactivatable Ritual altar " .. k)
@@ -550,7 +581,7 @@ local function clear_ritual(task, ctx)
         if res == "arrived" or res == "fail" then
             s.angle = s.angle + math.rad(60)
             s.empty_loops = (s.empty_loops or 0) + 1
-            if s.empty_loops >= 12 and not (rec and rec.state == 1) and not held then
+            if s.empty_loops >= 12 and phase ~= "ready" and phase ~= "active" and not held then
                 st.given_up[loc_key(loc)] = true
                 return "done", "nothing to clear around the altar"
             end
@@ -895,7 +926,7 @@ local function shop(task, ctx)
     local p = e:get_position()
     if p then
         for _, r in ipairs(require("snapshot").threats({ range = 150, limit = 30 }) or {}) do
-            if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) and Move.dist({ x = r.x, y = r.y }, p) < 100 then
+            if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) and not ctx.bot.encounter_blocked(r) and Move.dist({ x = r.x, y = r.y }, p) < 100 then
                 local okR, ray = pcall(core.nav.raycast, { x = r.x, y = r.y }, p, { layer = "sight" })
                 if not (okR and type(ray) == "table" and ray.blocked == true) then
                     ctx.act.close_panels(ctx.now)
