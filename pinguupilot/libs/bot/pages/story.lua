@@ -6,7 +6,7 @@ local D = require("draw")
 
 local P = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 local ROW = 24
 local SHOWN = 14
 

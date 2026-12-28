@@ -829,7 +829,7 @@ local function code_options()
 end
 
 function M.settings(mc, W)
-    local kit = core.ui.kit
+    local kit = require("kit")
     configs(mc)
     W.toggle(mc, "list_items", "List items", "Takes items that match a listing rule out of their stash tabs and lists them")
     if mc.list_items then W.toggle(mc, "skip_listing_others", "Skip listing when other players are in the hideout") end

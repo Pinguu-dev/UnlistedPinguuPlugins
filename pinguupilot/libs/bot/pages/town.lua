@@ -10,7 +10,7 @@ local Lock = require("bot.baglock")
 
 local T = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 local faded = D.faded
 
 local INV_COLS, INV_ROWS = 12, 5
@@ -283,6 +283,26 @@ local function draw_merchant(look)
     end)
 end
 
+local function draw_job(job)
+    if job.id == "stash" then
+        draw_stash(Store.module("stash"))
+    elseif job.id == "vendor" then
+        draw_vendor(job)
+    elseif job.id == "merchant" then
+        draw_merchant(job)
+    elseif Bot.by_id[job.id] then
+        Parts.module(Bot.by_id[job.id], job)
+    end
+end
+
+function T.areas()
+    local out = {}
+    for i, job in ipairs(JOBS) do
+        out[i] = { name = job.title, draw = function() draw_job(job) end, open = function() selected = job.id end }
+    end
+    return out
+end
+
 function T.draw()
     local tiles, current = {}, nil
     for i, job in ipairs(JOBS) do
@@ -298,15 +318,7 @@ function T.draw()
             selected = JOBS[toggled].id
         end
     end)
-    if current.id == "stash" then
-        draw_stash(Store.module("stash"))
-    elseif current.id == "vendor" then
-        draw_vendor(current)
-    elseif current.id == "merchant" then
-        draw_merchant(current)
-    elseif Bot.by_id[current.id] then
-        Parts.module(Bot.by_id[current.id], current)
-    end
+    draw_job(current)
 end
 
 return T

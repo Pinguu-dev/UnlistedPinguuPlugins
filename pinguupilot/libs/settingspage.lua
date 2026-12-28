@@ -2,7 +2,7 @@ local W = require("bot.widgets")
 
 local S = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local MODES = { "Hold", "Toggle", "Always on", "Off" }
 local TARGETS = { "Highest rarity", "Closest to me", "Closest to my mouse" }

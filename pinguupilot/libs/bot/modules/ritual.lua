@@ -14,7 +14,9 @@ local M = {
         enabled = true, reroll = true, defer = true, king = true, use_prices = true, priority_rules = {}, ignore_rules = {},
         use_loot_rules = true, defer_filter = "Auto", optimized_defer = true, reroll_after = "Priority Rules",
         only_buy_after_rerolls = false, explore = true, run_in_acts = true, explore_acts = false, min_value = 5,
+        picks = {}, defer_min = 0, defer_max = 0, reroll_min = 1500, spend_rest = false, rest_min = 1,
     },
+    reroll_cost = 800,
     priorities = {
         { key = "ritual", label = "Ritual", default = 1.0 },
         { key = "ritual_explore", label = "Ritual Exploration", default = 0.5 },
@@ -602,6 +604,33 @@ local function room_for(item)
     return false
 end
 
+local NOT_FOR_SALE = 0xffff
+
+function M.pick_of(mc, name)
+    return type(mc.picks) == "table" and mc.picks[name] or nil
+end
+
+function M.any_first(mc)
+    if type(mc.priority_rules) == "table" and #mc.priority_rules > 0 then return true end
+    for _, pick in pairs(type(mc.picks) == "table" and mc.picks or {}) do
+        if pick == "first" then return true end
+    end
+    return false
+end
+
+local function came_back(o)
+    local cost, base = tonumber(o.cost), tonumber(o.original)
+    return cost ~= nil and base ~= nil and cost ~= NOT_FOR_SALE and base ~= NOT_FOR_SALE and cost < base
+end
+
+local function count_deferred(fav, s)
+    local n = 0
+    for _, o in ipairs(fav.offers or {}) do
+        if s.deferred[o.id] or came_back(o) then n += 1 end
+    end
+    return math.max(n, tonumber(fav.deferred) or 0)
+end
+
 local RECEIPT_MS = 3000
 local MAX_UNCONFIRMED = 2
 
@@ -636,7 +665,7 @@ local function settle(task, ctx)
     end
     local a = summary(ctx)
     if w.kind == "defer" then
-        s.deferred[w.id] = true
+        s.deferred[w.id] = spent > 0 and spent or w.cost
         Favours.note_deferred(w.item, w.price)
         if a then a.deferred += 1 end
     else
@@ -717,9 +746,11 @@ local function defer(task, ctx, o, label)
     return "refused"
 end
 
-local function take_loot(task, ctx, fav, pred, buying, can_defer, optimized, min_ex)
+local function take_loot(task, ctx, fav, pred, opts)
     local mc = ctx.mcfg(M.id)
     local s = task.state
+    local buying, can_defer, min_ex, defer_min = opts.buying, opts.defer, opts.min or 0, opts.defer_min or 0
+    local slots_full = (opts.defer_max or 0) > 0 and count_deferred(fav, s) >= opts.defer_max
     local tribute = fav.tribute or 0
     local okS, stats = pcall(ctx.area.get_stats, ctx.area)
     stats = okS and type(stats) == "table" and stats or {}
@@ -733,12 +764,13 @@ local function take_loot(task, ctx, fav, pred, buying, can_defer, optimized, min
         present = {}
         for _, id in ipairs(fav.inventory) do present[id] = true end
     end
-    if min_ex > 0 then
+    if min_ex > 0 or defer_min > 0 or opts.rest then
         local priced = false
         for _, o in ipairs(fav.offers or {}) do priced = priced or Items.value_ex(o.item) ~= nil end
         if not priced then
+            if opts.rest then return nil end
             ctx.log_once("ritual prices", "Bot: no market prices for the favours, ignoring the minimum value")
-            min_ex = 0
+            min_ex, defer_min = 0, 0
         end
     end
     local wanted, total = {}, 0
@@ -750,16 +782,19 @@ local function take_loot(task, ctx, fav, pred, buying, can_defer, optimized, min
             local deferral = s.bad_defer[o.id] and math.huge or deferral_cost(o, base, tribute, stats)
             local item = offer_item(o, mc)
             local ex = item and Items.value_ex(o.item) or 0
-            if item and not Rules.first(mc.ignore_rules, item) and (price <= tribute or (discount < price and deferral <= budget)) and (ex >= min_ex or price <= discount) and pred(item) then
+            local pick = item and M.pick_of(mc, item.name)
+            local barred = not item or pick == "never" or pick ~= "first" and Rules.first(mc.ignore_rules, item) ~= nil
+            if not barred and (price <= tribute or (discount < price and deferral <= budget)) and (ex >= min_ex or price <= discount and not opts.rest) and pred(item) then
                 total = total + price
                 wanted[#wanted + 1] = {
                     o = o, item = item, index = index, ex = ex, base = base ~= 0xffff and base or price, price = price, discount = discount,
                     deferral = deferral, max_deferred = price <= discount,
+                    may_defer = can_defer and pick ~= "no_defer" and ex >= defer_min and (not slots_full or came_back(o)),
                 }
             end
         end
     end
-    if can_defer and optimized and tribute < total then
+    if can_defer and opts.optimized and tribute < total then
         table.sort(wanted, function(a, b) return a.price > b.price end)
         for _, v in ipairs(wanted) do
             if v.max_deferred then
@@ -769,7 +804,7 @@ local function take_loot(task, ctx, fav, pred, buying, can_defer, optimized, min
                     if r == "full" then return "full" end
                     return "acted"
                 end
-            elseif budget >= v.deferral then
+            elseif v.may_defer and budget >= v.deferral then
                 defer(task, ctx, v.o, "optimized deferring - deferred")
                 return "acted"
             end
@@ -787,7 +822,7 @@ local function take_loot(task, ctx, fav, pred, buying, can_defer, optimized, min
             if not v.room then return "full" end
             if take(task, ctx, v.o, "bought") == "full" then return "full" end
             return "acted"
-        elseif can_defer and budget >= v.deferral and (v.price > tribute or not buying or not v.room) then
+        elseif v.may_defer and budget >= v.deferral and (v.price > tribute or not buying or not v.room) then
             defer(task, ctx, v.o, "deferred")
             return "acted"
         end
@@ -835,21 +870,41 @@ local function go_to_town(task, ctx, open)
     return res, why
 end
 
-local function can_reroll(task, fav)
+local function can_reroll(task, fav, mc)
     local s = task.state
     if s.reroll_stopped or (s.rerolls or 0) >= 20 then return false end
     if fav.can_reroll == false then return false end
     if fav.rerolls_used and fav.rerolls_allowed and fav.rerolls_used >= fav.rerolls_allowed then return false end
+    local tribute = tonumber(fav.tribute) or 0
+    if tribute < (tonumber(mc.reroll_min) or 0) then return false, "less than " .. tostring(mc.reroll_min) .. " tribute left" end
+    local fees = 0
+    for _, o in ipairs(fav.offers or {}) do fees += tonumber(s.deferred[o.id]) or 0 end
+    if fees > 0 and tribute - M.reroll_cost < fees then return false, "the tribute is needed to defer " .. fees .. " worth of favours again" end
     return true
 end
 
+local function learn_reroll_cost(task, fav)
+    local s = task.state
+    local before = s.tribute_before
+    if not before then return end
+    s.tribute_before = nil
+    local paid = before - (tonumber(fav.tribute) or before)
+    if paid > 0 then M.reroll_cost = paid end
+end
+
 local function reroll(task, ctx, fav, sig)
-    if not can_reroll(task, fav) then return false end
+    local allowed, held = can_reroll(task, fav, ctx.mcfg(M.id))
+    if not allowed then
+        if held then ctx.log_once("ritual reroll " .. held, "Bot: no reroll of the favours, " .. held) end
+        return false
+    end
     local s = task.state
     if ctx.act.every("ritual_reroll", 400, ctx.now) then
         local r, why = core.league.ritual.reroll()
         if r then
             s.rerolls = (s.rerolls or 0) + 1
+            s.tribute_before = tonumber(fav.tribute)
+            s.rerolled_at = ctx.now
             s.wait_sig, s.wait_at = sig, ctx.now
             ctx.event("ritual: rerolled the favours")
         else
@@ -936,16 +991,18 @@ local function shop(task, ctx)
     local sig = table.concat(fav.favours or {}, ",") .. "|" .. table.concat(fav.inventory or {}, ",") .. "|" .. tostring(fav.tribute)
     if s.wait_sig and s.wait_sig == sig and ctx.now - (s.wait_at or 0) < 1000 then return "running", "waiting for the Ritual inventory to update" end
     s.wait_sig = nil
+    learn_reroll_cost(task, fav)
+    if s.rerolled_at and #(fav.offers or {}) == 0 and ctx.now - s.rerolled_at < RECEIPT_MS then return "running", "waiting for the new favours" end
     log_favours(task, fav)
 
     local full_shop = ctx.area:get_area_type() == 6
-    local any_priority = type(mc.priority_rules) == "table" and #mc.priority_rules > 0
-    local waiting_reroll = full_shop and mc.reroll and mc.only_buy_after_rerolls and can_reroll(task, fav)
+    local any_priority = M.any_first(mc)
+    local waiting_reroll = full_shop and mc.reroll and mc.only_buy_after_rerolls and can_reroll(task, fav, mc)
     local can_defer = full_shop and mc.defer == true
     local filter = mc.defer_filter or "Auto"
 
-    local prio_pred = function(item) return Rules.first(mc.priority_rules, item) ~= nil end
-    local r = take_loot(task, ctx, fav, prio_pred, not waiting_reroll, can_defer, mc.optimized_defer ~= false, 0)
+    local prio_pred = function(item) return M.pick_of(mc, item.name) == "first" or Rules.first(mc.priority_rules, item) ~= nil end
+    local r = take_loot(task, ctx, fav, prio_pred, { buying = not waiting_reroll, defer = can_defer, optimized = mc.optimized_defer ~= false })
     if r == "full" then return bag_full(task, ctx) end
     if r then return "running", "spending tribute (priority rules)" end
 
@@ -955,13 +1012,22 @@ local function shop(task, ctx)
 
     if mc.use_loot_rules ~= false then
         local defer_loot = can_defer and ((filter == "Auto" and not any_priority) or filter == "All")
-        r = take_loot(task, ctx, fav, loot_pred(ctx), not waiting_reroll, defer_loot, false, tonumber(mc.min_value) or 0)
+        r = take_loot(task, ctx, fav, loot_pred(ctx), {
+            buying = not waiting_reroll, defer = defer_loot, min = tonumber(mc.min_value) or 0, defer_min = tonumber(mc.defer_min) or 0, defer_max = tonumber(mc.defer_max) or 0,
+        })
         if r == "full" then return bag_full(task, ctx) end
         if r then return "running", "spending tribute (loot rules)" end
     end
 
     if full_shop and mc.reroll and (not any_priority or mc.reroll_after == "Loot Rules") and reroll(task, ctx, fav, sig) then
         return "running", "rerolling the favours"
+    end
+
+    if mc.spend_rest then
+        s.no_town = true
+        if take_loot(task, ctx, fav, function() return true end, { buying = true, defer = false, min = tonumber(mc.rest_min) or 0, rest = true }) then
+            return "running", "spending what is left"
+        end
     end
 
     local sac = fav.sacrifice
@@ -1014,33 +1080,13 @@ function M.click_target(altar, p, skip)
     return best or altar:get_id()
 end
 
-function M.min_value_setting(mc, W)
-    W.number(mc, "min_value", "Buy from a value of", { min = 0, max = 1000, unit = "ex", detail = "Cheaper favours and those without a price stay. Your list \"Buy these first\" is always bought. 0 = no limit" })
-end
-
 function M.settings(mc, W)
     W.toggle(mc, "explore", "Search the map for altars")
-    W.toggle(mc, "use_loot_rules", "Buy what my loot rules like", "After the list below")
-    core.ui.kit.reveal("ritual_min_value", mc.use_loot_rules == true, function() M.min_value_setting(mc, W) end)
-    W.toggle(mc, "use_prices", "Get the most value", "Picks what brings the most for your tribute. Off = highest tribute cost first")
-    W.toggle(mc, "defer", "Defer what is too expensive")
-    core.ui.kit.reveal("ritual_defer", mc.defer == true, function()
-        W.choice(mc, "defer_filter", "Defer", { "Auto", "All", "Only Priority" }, "Auto = your list below, or your loot rules when it is empty")
-        W.toggle(mc, "optimized_defer", "Save up for the list", "Defers from the list below when you cannot buy all of it")
-    end)
-    W.toggle(mc, "reroll", "Reroll the favours", "When everything wanted is bought")
-    core.ui.kit.reveal("ritual_reroll", mc.reroll == true, function()
-        W.choice(mc, "reroll_after", "Reroll after", { "Priority Rules", "Loot Rules" }, "Priority Rules = the list below")
-        W.toggle(mc, "only_buy_after_rerolls", "Reroll first, then buy")
-    end)
-    W.toggle(mc, "king", "Give the rest to the King", "For An Audience with the King")
     W.toggle(mc, "run_in_acts", "Also in the campaign")
-    core.ui.kit.reveal("ritual_acts", mc.run_in_acts == true, function()
+    require("kit").reveal("ritual_acts", mc.run_in_acts == true, function()
         W.toggle(mc, "explore_acts", "Search for altars there too", "Can slow down the campaign")
     end)
-    local Editor = require("bot.ruleeditor")
-    Editor.list("ritual_priority", mc.priority_rules, "Buy these first")
-    Editor.list("ritual_ignore", mc.ignore_rules, "Never buy")
+    require("bot.favourshop").link(mc)
 end
 
 return M

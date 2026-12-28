@@ -1,3 +1,5 @@
+local Blink = require("blink")
+
 local Move = {}
 
 local LOOKAHEAD = 18
@@ -796,6 +798,90 @@ local function path_left(pos)
     return sum
 end
 
+local BLINK_GAP_MS = 350
+local BLINK_LOOK_MS = 250
+local BLINK_MISS = 8
+local BLINK_MIN_GAIN = 25
+local BLINK_TRIES = 12
+local BLINK_ENEMY = 40
+local BLINK_OVERSHOOT = 12
+local blink_look = -math.huge
+
+local function high_danger(cell)
+    local okG, g = pcall(core.nav.get_danger, { x = math.floor(cell.x), y = math.floor(cell.y) })
+    return okG and type(g) == "table" and g.high == true
+end
+
+local function landing(pos, toward, hop)
+    local land = Blink.land(pos, toward, hop.range)
+    if not land or dist(pos, land) < BLINK_OVERSHOOT or Move.fenced(land) or high_danger(land) then return nil end
+    return land
+end
+
+local function send_blink(ctx, hop, land)
+    local w, c = world(land), Move.context()
+    if not w or not c then return false end
+    local r, why = core.combat.use_skill(hop.key, w, c, { flags = Blink.FLAG })
+    if not r then
+        if ctx.act == nil or ctx.act.every("blink_refused", 5000, ctx.now) then core.log("Bot: Blink refused: " .. tostring(why)) end
+        return false
+    end
+    Move.track(r.ticket, "blink")
+    core.combat.release_skill(r.instance_id or hop.key, { queued = true })
+    Move.roll_at, Move.roll_skill = ctx.now, r.instance_id or hop.key
+    waypoint = nil
+    if not Move.blinked then
+        Move.blinked = true
+        core.log("Bot: Blink replaces the dodge roll, using it (range " .. tostring(hop.range) .. ")")
+    end
+    return true
+end
+
+function Move.can_roll()
+    if Blink.ready() then return true end
+    local ok, dr = pcall(core.movement.get_dodge_roll)
+    return ok and type(dr) == "table" and dr.ready == true
+end
+
+function Move.blink_ready()
+    return Blink.ready() ~= nil
+end
+
+function Move.blink_landing(pos, toward)
+    local hop = Blink.ready()
+    return hop and landing(pos, toward, hop) or nil
+end
+
+local function blink_along(ctx, pos, stuck_now)
+    if not path or #path == 0 or ctx.now - blink_look < BLINK_LOOK_MS or ctx.now - (Move.roll_at or -math.huge) < BLINK_GAP_MS then return false end
+    blink_look = ctx.now
+    local hop = Blink.ready()
+    if not hop then return false end
+    local start = segment_nearest(pos)
+    local along, prev, spots = 0, pos, {}
+    for i = start, #path do
+        local cell = path[i]
+        if cell.via then break end
+        along += dist(prev, cell)
+        prev = cell
+        local d = dist(pos, cell)
+        if d <= hop.range + BLINK_MISS and d >= hop.range - BLINK_MISS and along >= BLINK_MIN_GAIN then spots[#spots + 1] = { cell = cell, along = along } end
+    end
+    local step = math.max(1, math.ceil(#spots / BLINK_TRIES))
+    for i = #spots, 1, -step do
+        local s = spots[i]
+        local land = landing(pos, s.cell, hop)
+        local miss = land and dist(land, s.cell)
+        if miss and miss <= BLINK_MISS and s.along - miss >= BLINK_MIN_GAIN and (stuck_now or not Move.enemy_within(ctx, BLINK_ENEMY)) then return send_blink(ctx, hop, land) end
+    end
+    return false
+end
+
+local function wants_blink(ctx, ev)
+    if ev.roll_travel then return true end
+    return ctx.pilot ~= nil and ctx.pilot.blink_travel ~= nil and ctx.pilot.blink_travel() == true
+end
+
 local function sprint_leg(pos)
     if not path then return nil end
     local bi, bd = 1, math.huge
@@ -854,6 +940,13 @@ local function look_for_enemies(ctx, target, range)
             and not (r.entity and tostring(r.entity:get_path() or ""):find("TormentedSpirits", 1, true)) and in_the_way(ctx.pos, target, r) then
             return true
         end
+    end
+    return false
+end
+
+function Move.enemy_within(ctx, range)
+    for _, r in ipairs(require("snapshot").threats({ range = range, limit = 20 }) or {}) do
+        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and ctx.bot and ctx.bot.is_ignored(r.id)) then return true end
     end
     return false
 end
@@ -1151,6 +1244,10 @@ function Move.to(ctx, cell, key, opts)
     end
     local ev = ctx.cfg and ctx.cfg.evade
     local sprinting = ev ~= nil and sprint_step(ctx, pos, target, cell, ev)
+    if ev and not sprinting and wants_blink(ctx, ev) and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) and blink_along(ctx, pos) then
+        Move.status = "blinking"
+        return "moving"
+    end
     if ev and not sprinting and ev.roll_travel and dist(pos, target) > 12 and dist(pos, cell) > 15 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
         local okD, dr = pcall(core.movement.get_dodge_roll)
         if okD and type(dr) == "table" and dr.ready and clear_line(pos, target) and Move.roll(ctx, target, 350, true) then
@@ -1175,7 +1272,7 @@ function Move.to(ctx, cell, key, opts)
             Move.reset()
             return "fail", "stuck (rolling did not help)"
         end
-        if rolls.n < 2 and Move.roll(ctx, target) then
+        if rolls.n < 2 and (blink_along(ctx, pos, true) or Move.roll(ctx, target)) then
             rolls.n = rolls.n + 1
             rolls.pos = { x = pos.x, y = pos.y }
             Move.status = "dodge rolling through"
@@ -1223,6 +1320,9 @@ end
 function Move.roll(ctx, cell, gap, quiet, keep)
     local now = ctx.now
     if now - (Move.roll_at or -math.huge) < (gap or ROLL_GAP_MS) then return false end
+    local hop = not keep and Blink.ready()
+    local land = hop and landing(ctx.pos, cell, hop)
+    if land and (dist(ctx.pos, cell) >= hop.range - BLINK_OVERSHOOT or dist(land, cell) <= BLINK_MISS) and send_blink(ctx, hop, land) then return true end
     if roll_leaves_fence(ctx.pos, cell) then return false end
     Move.roll_at = now
     local w = world(cell)

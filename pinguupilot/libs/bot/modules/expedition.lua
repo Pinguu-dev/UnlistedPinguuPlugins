@@ -2698,22 +2698,22 @@ local fill_note = nil
 local preview_note = nil
 function M.settings(mc, W)
     W.toggle(mc, "show_plan", "Show the explosive plan", "Draws the planned route (accent colour) and the explosives really placed (green) on the map and in the world")
-    if not require("bot.init").running and core.ui.kit.button("Preview route", { kind = "secondary" }) then
+    if not require("bot.init").running and require("kit").button("Preview route", { kind = "secondary" }) then
         local ok, why = require("bot.init").preview_expedition()
         preview_note = ok and "Planning, the route shows up on the map in a few seconds" or ("Not possible: " .. tostring(why))
     end
-    if preview_note then core.ui.kit.text(preview_note, { muted = true }) end
+    if preview_note then require("kit").text(preview_note, { muted = true }) end
     W.number(mc, "chain_wait", "Wait after an explosion", { min = 1, max = 15, unit = "s", detail = "Circles the crater this long for monsters before going to the next one; three times as long while a rune remnant there is still armed" })
     W.number(mc, "exact_seconds", "Exact route search", { min = 0, max = 30, unit = "s", detail = "After the fast solver: searches for a better route or proves the found one is the best. Ends early once it is proven; 0 = off" })
     W.number(mc, "grab_range", "Open chests and runes first within", { min = 0, max = 80, unit = "cells", detail = "Attacks pause for the moment it takes to open Expedition chests and rune rewards this close, even in a fight. Skipped below 40 % life and shield; 0 = off" })
     W.toggle(mc, "sublevels", "Enter Expedition sub-levels", "Sulphur Mines, Gilded Deposit and the like. Off: never enters them and the planner spends no explosives on their entrances")
     W.number(mc, "auto_pref_min", "Auto-fill: preferred from", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at least this go to the preferred list; 0 = leave it alone" })
     W.number(mc, "auto_black_max", "Auto-fill: blacklist up to", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at most this go to the blacklist; 0 = leave it alone" })
-    if core.ui.kit.button("Auto-fill", { kind = "secondary" }) then
+    if require("kit").button("Auto-fill", { kind = "secondary" }) then
         local np, nb = auto_fill(mc)
         fill_note = string.format("%d preferred, %d blacklisted (prices still loading count as 0 - press again later)", np, nb)
     end
-    if fill_note then core.ui.kit.text(fill_note, { muted = true }) end
+    if fill_note then require("kit").text(fill_note, { muted = true }) end
     W.text(mc, "preference", "Preferred recipes", "Expedition2Recipes Ids in order of preference, comma separated")
     W.text(mc, "blacklist", "Blacklisted recipes", "Expedition2Recipes Ids never to engrave, comma separated")
     W.toggle(mc, "reroll", "Reroll weak remnants", "Uses one Liquid Verisium per remnant when no preferred recipe is offered")

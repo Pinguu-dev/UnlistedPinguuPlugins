@@ -4,7 +4,7 @@ local Ways = require("bot.waystones")
 
 local C = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local RETRY_MS = 5000
 local PICKER_WIDTH = 520
@@ -163,6 +163,7 @@ function C.add_name(t, key, label, hint)
 end
 
 function C.pick(t, key, label, kind, opts)
+    if kit.skim(label) then return end
     opts = opts or {}
     local list = list_of(kind)
     if not list.options then

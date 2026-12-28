@@ -6,7 +6,7 @@ local W = require("bot.widgets")
 
 local M = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local VIEWS = { "General", "What comes first", "For finding problems" }
 local TASK_ROWS, EVENT_ROWS = 18, 25
@@ -90,6 +90,20 @@ local function draw_debug()
             end
         end)
     end)
+end
+
+function M.areas()
+    local function at(i, draw)
+        return { name = VIEWS[i], draw = draw, open = function() view = i end }
+    end
+    return {
+        at(1, function()
+            break_card(Store.cfg())
+            game_card(Store.cfg())
+        end),
+        at(2, function() draw_priorities(Store.cfg()) end),
+        at(3, function() kit.links({ { title = "Log and next tasks", text = "What the bot does and why" } }) end),
+    }
 end
 
 function M.draw()

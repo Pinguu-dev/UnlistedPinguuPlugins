@@ -1,10 +1,14 @@
 local SkillHandler = require("handler")
 local Poe = SkillHandler.Poe
 local Travel = require("travel")
+local Blink = require("blink")
+local BlinkSkillHandler = require("handlers.BlinkSkillHandler")
 
 local RAYCAST_DISTANCE_LIMIT = 100
 
 local TravelSkillHandler = SkillHandler:extend()
+
+TravelSkillHandler.castsBlink = true
 
 TravelSkillHandler.shortName = "Travel"
 TravelSkillHandler.description = "Movement skill towards the cursor while the travel key is held. With pathfinding it picks the landing spot that saves the most walking."
@@ -114,8 +118,21 @@ function TravelSkillHandler:travelReady()
     return self:baseCanUse(nil) and not self:nearEnemies()
 end
 
+function TravelSkillHandler:travelBlink(destination, locations, costs)
+    self.blink = self.blink or BlinkSkillHandler:new(setmetatable({ settings = {} }, { __index = self.item, __newindex = self.item }), self.runner)
+    self.blink.skillId = self.skillId
+    self.blink:onPulse()
+    return self.blink:travel(destination, locations, costs)
+end
+
+function TravelSkillHandler:getActionFlag()
+    if Blink.IDS[self.item.id] then return Blink.FLAG end
+    return self:super():getActionFlag()
+end
+
 function TravelSkillHandler:travel(destination, locations, costs)
     if not self:travelReady() then return false end
+    if Blink.IDS[self.item.id] then return self:travelBlink(destination, locations, costs) end
     local me = Poe.getLocalPlayer()
     local pLoc = me:getLocation()
     if self.settings.usePathfinding and locations and #locations > 0 then

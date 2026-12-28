@@ -6,7 +6,7 @@ local Parts = require("bot.parts")
 
 local S = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local RARITIES = { "white", "magic", "rare", "unique" }
 local NAMES = { white = "normal", magic = "magic", rare = "rare", unique = "unique" }

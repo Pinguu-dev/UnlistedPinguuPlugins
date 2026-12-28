@@ -7,7 +7,7 @@ local Parts = require("bot.parts")
 
 local H = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local STYLES = {
     AlchAndGo = { title = "Quick maps", picture = "waystone", text = "Goes for the boss, fights what is in the way and leaves." },

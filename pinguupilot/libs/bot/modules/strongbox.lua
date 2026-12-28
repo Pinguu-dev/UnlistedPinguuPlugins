@@ -287,15 +287,15 @@ return Pickup.module({
                 b = { enabled = true, min = "Normal" }
                 mc.boxes[k.key] = b
             end
-            core.ui.kit.field(k.label, function()
-                local ch, v = core.ui.kit.switch("box_on##" .. k.key, b.enabled ~= false)
+            require("kit").field(k.label, function()
+                local ch, v = require("kit").switch("box_on##" .. k.key, b.enabled ~= false)
                 if ch then
                     b.enabled = v
                     Store.touch()
                 end
-                core.ui.kit.same_line()
+                require("kit").same_line()
                 local index = W.rank(b.min)
-                local rch, ri = core.ui.kit.dropdown("box_min##" .. k.key, W.RARITIES, index, { width = 140 })
+                local rch, ri = require("kit").dropdown("box_min##" .. k.key, W.RARITIES, index, { width = 140 })
                 if rch then
                     b.min = W.RARITIES[ri]
                     Store.touch()

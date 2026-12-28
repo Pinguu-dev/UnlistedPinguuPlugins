@@ -2,7 +2,7 @@ local W = require("bot.widgets")
 
 local O = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local PICTURE_H = 210
 local STOP_MAX = 30

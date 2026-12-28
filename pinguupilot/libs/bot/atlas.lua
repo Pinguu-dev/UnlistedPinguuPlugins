@@ -1,6 +1,7 @@
 local P = require("bot.progression")
 local Store = require("bot.store")
 local Hideouts = require("bot.hideouts")
+local Marks = require("bot.marks")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then
     core.log_warning("Bot: Expedition Farmer unavailable: " .. tostring(EF))
@@ -971,6 +972,50 @@ function A.pick_cluster(mc, possible, nodes, tier)
 end
 
 local EF_HELP = { load_pending = load_pending, load_more = load_more, load_static = load_static, load_all = load_all, quest_ok = A.quest_ok }
+
+local marks_swept = nil
+
+function A.marked(mc, nodes, tier, blacklist, marks)
+    if #marks.run == 0 and #marks.missing == 0 and not next(marks.prefer) then return nil end
+    A.set_limits(mc)
+    local now = core.get_update_time()
+    local wanted = {}
+    for id in pairs(marks.prefer) do wanted[id] = true end
+    for _, n in ipairs(marks.run) do wanted[n.id] = true end
+    local function dest(n)
+        local s = n.state or {}
+        return wanted[n.id] == true and not s.completed and not s.in_progress and (n.required_tier or 0) <= tier
+    end
+    local dist, origin, by_id = search(nodes, setmetatable({ dest_start = true }, { __index = mc }), tier, blacklist, dest)
+    local first, lost = nil, {}
+    for _, m in ipairs(marks.missing) do lost[#lost + 1] = Marks.key(m.x, m.y) end
+    for i, n in ipairs(marks.run) do
+        local key = Marks.key(n.x, n.y)
+        if dest(n) and dist[n.id] then
+            first = first or { node = n, place = i }
+            Marks.notes[key] = string.format("%d maps away", math.max(0, math.ceil(dist[n.id]) - 1))
+        elseif (n.required_tier or 0) > tier then
+            Marks.notes[key] = "needs a tier " .. n.required_tier .. " waystone"
+        elseif (n.state or {}).in_progress then
+            Marks.notes[key] = "open right now"
+        else
+            Marks.notes[key] = "no way there yet"
+            lost[#lost + 1] = key
+        end
+    end
+    if first then return path_to(first.node, dist, origin, by_id, "picked map") end
+    if #lost > 0 then
+        local sig = table.concat(lost, " ")
+        if sig ~= marks_swept then
+            if sweep(nodes, now) then return nil, "loading the Atlas to find a way to your picked maps", "wait" end
+            marks_swept = sig
+            core.log("Bot: no way to " .. #lost .. " picked maps yet, going on with the goal")
+        end
+    end
+    local near = best_target(nodes, dist, function(n) return marks.prefer[n.id] == true and dest(n) end, mc.mark_range or 3)
+    if near then return path_to(near, dist, origin, by_id, "preferred map") end
+    return nil
+end
 
 function A.choose(mc, nodes, tier, blacklist)
     local strategy = mc.strategy or "Default"

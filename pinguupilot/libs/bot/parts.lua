@@ -6,7 +6,7 @@ local Bot = require("bot.init")
 
 local Parts = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 local faded = D.faded
 
 local GAP = 8
@@ -48,6 +48,7 @@ local function draw_tile(theme, tile, height)
 end
 
 function Parts.tiles(list, opts)
+    if kit.links(list) then return nil, nil end
     opts = opts or {}
     local theme = core.ui.theme()
     local clicked, toggled = nil, nil

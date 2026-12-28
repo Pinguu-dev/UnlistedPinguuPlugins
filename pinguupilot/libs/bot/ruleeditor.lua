@@ -6,7 +6,7 @@ local RowList = require("rowlist")
 
 local E = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local OP_WORDS = { [">="] = "is at least", ["<="] = "is at most", ["=="] = "is", ["!="] = "is not" }
 local OP_TEXT = { ["=="] = "contains", ["!="] = "does not contain" }

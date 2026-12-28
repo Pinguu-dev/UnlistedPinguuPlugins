@@ -1,7 +1,8 @@
 local Bot = require("bot.init")
 local Store = require("bot.store")
 local Atlas = require("bot.atlas")
-local Favours = require("bot.favours")
+local Shop = require("bot.favourshop")
+local Marks = require("bot.marks")
 local Progression = require("bot.progression")
 local Ways = require("bot.waystones")
 local W = require("bot.widgets")
@@ -13,9 +14,9 @@ if not okEF then EF = nil end
 
 local M = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
-local VIEWS = { "Where to go", "Waystones", "Tablets" }
+local VIEWS = { "Where to go", "Waystones", "Tablets", "Ritual shop" }
 local GOALS = {
     ["Default"] = { title = "Next best map", picture = "waystone", text = "Takes the next open map that fits your wishes." },
     ["Biome Farmer"] = { title = "Biomes", picture = "biome", text = "Runs maps in the biomes you choose." },
@@ -91,7 +92,7 @@ local function ritual_goal(dm)
         W.toggle(dm, "ritual_tablet_natural", "Also on Ritual maps")
         W.toggle(dm, "ritual_tablet_roll", "Improve them first", "Uses crafting currency")
     end)
-    Bot.by_id.ritual.min_value_setting(Store.module("ritual"), W)
+    Shop.link(Store.module("ritual"))
 end
 
 local function breach_goal(dm)
@@ -209,8 +210,8 @@ local GOAL_SETTINGS = {
     [Atlas.HIDEOUT_HUNTER] = hideout_goal,
 }
 
-local function goal_settings(dm, look)
-    local own, walk, retry = GOAL_SETTINGS[dm.strategy], WALK_LIMIT[dm.strategy], RETRY_COST[dm.strategy]
+local function goal_settings(dm, look, strategy)
+    local own, walk, retry = GOAL_SETTINGS[strategy], WALK_LIMIT[strategy], RETRY_COST[strategy]
     kit.card(look.title .. " settings", function()
         if not own and not walk and not retry then kit.text("This goal needs no settings.", { muted = true }) end
         if own then own(dm) end
@@ -224,7 +225,59 @@ local function goal_settings(dm, look)
     end)
 end
 
-local function draw_goals(dm)
+local PICK_KINDS = { Marks.RUN, Marks.PREFER, Marks.SKIP }
+local PICK_NAMES = { "Run", "Prefer", "Never" }
+local open_pick = nil
+
+local function pick_rows()
+    local theme = core.ui.theme()
+    local rows, place = {}, 0
+    for i, m in ipairs(Marks.list()) do
+        local kind = table.find(PICK_KINDS, m.kind) or 1
+        local run = m.kind == Marks.RUN
+        if run then place += 1 end
+        rows[i] = {
+            key = Marks.key(m.x, m.y), title = tostring(m.name), detail = Marks.notes[Marks.key(m.x, m.y)],
+            badge = run and "Run " .. place or PICK_NAMES[kind], badge_color = run and theme.accent or m.kind == Marks.PREFER and theme.warning or theme.error,
+        }
+    end
+    return rows
+end
+
+local function draw_picks(dm)
+    kit.card("Maps you picked", function()
+        W.toggle(dm, "use_marks", "Use my picked maps", "They come before the goal")
+        kit.reveal("picked_maps", dm.use_marks ~= false, function()
+            W.number(dm, "mark_range", "Take preferred maps within", { min = 1, max = 20, unit = "maps" })
+            local list = Marks.list()
+            if #list == 0 then
+                kit.text("Stop the bot, open the Atlas and press \"Pick maps\" there. Then click the maps.", { muted = true })
+                return
+            end
+            local event = kit.sortable("picks", pick_rows(), { removable = true, drag = true, open = open_pick, body = function(i)
+                local m = list[i]
+                local ch, k = kit.segmented("pick_kind", PICK_NAMES, table.find(PICK_KINDS, m.kind) or 1)
+                if ch then
+                    m.kind = PICK_KINDS[k]
+                    m.tries = nil
+                    Marks.save()
+                end
+            end })
+            if event then
+                if event.kind == "move" then
+                    Marks.move(event.from, event.to)
+                elseif event.kind == "remove" then
+                    Marks.remove(event.index)
+                elseif event.kind == "open" then
+                    open_pick = open_pick ~= event.key and event.key or nil
+                end
+            end
+            if kit.button("Remove all", { kind = "ghost", icon = "trash-2" }) then Marks.clear() end
+        end)
+    end)
+end
+
+local function goal_card(dm)
     kit.card("What is your goal on the Atlas?", function()
         local tiles, current = {}, dm.strategy or "Default"
         for i, name in ipairs(Atlas.STRATEGIES) do
@@ -237,34 +290,42 @@ local function draw_goals(dm)
             Store.touch()
         end
     end)
-    if dm.strategy == Atlas.RITUAL_FARMER then Favours.card(12, true) end
+end
+
+local function opening_card(dm)
+    kit.card("Opening maps", function()
+        W.toggle(dm, "enabled", "Open the next map by itself")
+        W.toggle(dm, "prefer_unattempted", "New maps first")
+        W.toggle(dm, "prefer_points", "Maps with Atlas points first")
+        W.toggle(dm, "avoid_corrupted", "Skip corrupted maps")
+        W.toggle(dm, "allow_unique", "Unique maps are fine")
+        W.toggle(dm, "allow_citadels", "Citadels are fine")
+        Parts.more("maps", "More options", function()
+            Choices.pick(dm, "prefer_content", "Content it likes", "content", { placeholder = "Anything" })
+            Choices.pick(dm, "map_filter", "Maps it never runs", "map", { placeholder = "None", color = core.ui.theme().error })
+            W.toggle(dm, "sacred_bloom", "Use Sacred Bloom", "On maps with wisps, once per map")
+            W.number(dm, "atlas_load_limit_s", "Look at the Atlas for", { min = 5, max = 120, unit = "s" })
+            W.number(dm, "atlas_node_limit", "Look at up to", { min = 100, max = 20000, unit = "maps", detail = "The closest first" })
+        end)
+        local device = Bot.by_id.device
+        if device then
+            local step, note, node = device.status()
+            kit.separator()
+            kit.kv("Next map", node and node.name or "-")
+            kit.kv("Doing now", tostring(step) .. (note and "  (" .. note .. ")" or ""))
+        end
+    end)
+end
+
+local function draw_goals(dm)
+    goal_card(dm)
     kit.columns({ 1, 1 }, function(col)
         if col == 1 then
-            goal_settings(dm, GOALS[dm.strategy or "Default"] or { title = tostring(dm.strategy) })
+            goal_settings(dm, GOALS[dm.strategy or "Default"] or { title = tostring(dm.strategy) }, dm.strategy)
+            draw_picks(dm)
             return
         end
-        kit.card("Opening maps", function()
-            W.toggle(dm, "enabled", "Open the next map by itself")
-            W.toggle(dm, "prefer_unattempted", "New maps first")
-            W.toggle(dm, "prefer_points", "Maps with Atlas points first")
-            W.toggle(dm, "avoid_corrupted", "Skip corrupted maps")
-            W.toggle(dm, "allow_unique", "Unique maps are fine")
-            W.toggle(dm, "allow_citadels", "Citadels are fine")
-            Parts.more("maps", "More options", function()
-                Choices.pick(dm, "prefer_content", "Content it likes", "content", { placeholder = "Anything" })
-                Choices.pick(dm, "map_filter", "Maps it never runs", "map", { placeholder = "None", color = core.ui.theme().error })
-                W.toggle(dm, "sacred_bloom", "Use Sacred Bloom", "On maps with wisps, once per map")
-                W.number(dm, "atlas_load_limit_s", "Look at the Atlas for", { min = 5, max = 120, unit = "s" })
-                W.number(dm, "atlas_node_limit", "Look at up to", { min = 100, max = 20000, unit = "maps", detail = "The closest first" })
-            end)
-            local device = Bot.by_id.device
-            if device then
-                local step, note, node = device.status()
-                kit.separator()
-                kit.kv("Next map", node and node.name or "-")
-                kit.kv("Doing now", tostring(step) .. (note and "  (" .. note .. ")" or ""))
-            end
-        end)
+        opening_card(dm)
     end)
 end
 
@@ -478,6 +539,26 @@ local function draw_tablets(dm)
     end)
 end
 
+function M.areas()
+    local out = {}
+    local function at(name, i, draw)
+        out[#out + 1] = { name = name, draw = function() draw(Store.module("device")) end, open = function() view = i end }
+    end
+    at(VIEWS[1], 1, function(dm)
+        goal_card(dm)
+        draw_picks(dm)
+        opening_card(dm)
+    end)
+    for _, name in ipairs(Atlas.STRATEGIES) do
+        local look = GOALS[name] or { title = name }
+        if GOAL_SETTINGS[name] or WALK_LIMIT[name] or RETRY_COST[name] then at("Goal: " .. look.title, 1, function(dm) goal_settings(dm, look, name) end) end
+    end
+    at(VIEWS[2], 2, draw_waystones)
+    at(VIEWS[3], 3, draw_tablets)
+    at(VIEWS[4], 4, Shop.draw)
+    return out
+end
+
 function M.draw()
     local dm = Store.module("device")
     local ch, v = kit.segmented("maps_view", VIEWS, view)
@@ -487,9 +568,15 @@ function M.draw()
         draw_goals(dm)
     elseif view == 2 then
         draw_waystones(dm)
-    else
+    elseif view == 3 then
         draw_tablets(dm)
+    else
+        Shop.draw()
     end
+end
+
+function M.open(name)
+    view = table.find(VIEWS, name) or view
 end
 
 return M

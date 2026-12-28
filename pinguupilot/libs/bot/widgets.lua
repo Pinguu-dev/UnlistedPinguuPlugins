@@ -2,7 +2,7 @@ local Store = require("bot.store")
 
 local W = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 local icons = nil
 local capture = { id = nil, armed = false }
 

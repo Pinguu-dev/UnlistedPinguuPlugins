@@ -2,7 +2,7 @@ local W = require("bot.widgets")
 
 local F = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local READ_MS = 125
 local PICTURE_H = 104

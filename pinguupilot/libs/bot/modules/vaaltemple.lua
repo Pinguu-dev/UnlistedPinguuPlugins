@@ -164,7 +164,7 @@ function M.takeover(ctx)
 end
 
 function M.settings(mc, W)
-    local kit = core.ui.kit
+    local kit = require("kit")
     kit.callout("warning", "Beta: if you have a temple already built and do not want to lose it, do not run temples with this module.")
     W.number(mc, "min_crystals", "At least", { min = CRYSTAL_COST, max = 60, step = CRYSTAL_COST, unit = "crystals", detail = "Minimum crystals required to start a temple session between maps. Once in the hub, leftover crystals are still used until fewer than 6 remain." })
     W.toggle(mc, "unplanned", "Unplanned", "Runs the temple without a planned grid. This will not give an optimal layout and it will mess up a temple you already have.")

@@ -1,16 +1,19 @@
 local SkillHandler = require("handler")
 local Poe = SkillHandler.Poe
 local Travel = require("travel")
+local Blink = require("blink")
 
 local RAYCAST_DISTANCE_LIMIT = 100
 
 local BlinkSkillHandler = SkillHandler:extend()
 
+BlinkSkillHandler.castsBlink = true
+
 BlinkSkillHandler.shortName = "Blink"
 BlinkSkillHandler.description = "Blink for travelling towards the cursor (best landing spot along the path) and optionally offensively next to the target."
 
 BlinkSkillHandler:setCanHandle(function(info)
-    return info.id == "blink"
+    return Blink.IDS[info.id] == true
 end)
 
 BlinkSkillHandler.settings = {
@@ -33,6 +36,7 @@ function BlinkSkillHandler:onPulse()
 end
 
 function BlinkSkillHandler:hasReservation()
+    if Blink.replaces() then return true end
     local me = Poe.getLocalPlayer()
     if me and me:hasBuff("blink_reservation") then return true end
     return self:reservationRow() == nil
@@ -128,7 +132,7 @@ function BlinkSkillHandler:getCurrentMaxSkillDistance()
 end
 
 function BlinkSkillHandler:getActionFlag()
-    return 0x0404
+    return Blink.FLAG
 end
 
 return BlinkSkillHandler

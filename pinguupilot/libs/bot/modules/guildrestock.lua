@@ -371,7 +371,7 @@ local function items_field(i, rule, kit, W)
 end
 
 function M.settings(mc, W)
-    local kit = core.ui.kit
+    local kit = require("kit")
     mc.rules = mc.rules or {}
     kit.text("Each item of a rule is kept at the rule's amount, counted over your inventory and your loaded stash tabs. Missing items are taken from the guild stash tabs of the rule.", { muted = true })
     for i, rule in ipairs(mc.rules) do

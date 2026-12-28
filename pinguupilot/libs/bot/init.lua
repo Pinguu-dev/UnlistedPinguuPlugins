@@ -653,8 +653,8 @@ function survive.jam(ctx, near)
     if Bot.dodge_must and now < Bot.dodge_must or Bot.status == "waiting for the attack to end" or near(survive.JAM_NEAR) == 0 then return false end
     if not j.rolled then
         j.rolled = true
-        local dr = core.movement.get_dodge_roll()
-        local cell = dr and dr.ready and retreat_cell(ctx)
+        local cell = Move.can_roll() and retreat_cell(ctx)
+        cell = cell and (Move.blink_landing(ctx.pos, cell) or cell)
         if cell and Move.roll(ctx, cell, survive.JAM_ROLL_MS, true) then
             j.at = now - survive.JAM_MS + survive.JAM_ROLL_MS
             Bot.status = "surrounded, rolling out"
@@ -874,6 +874,15 @@ local function roll_spot(pos, toward)
     if len < 0.5 then return nil end
     dx, dy = dx / len, dy / len
     local best, bl = nil, 3
+    for step = 0, Move.blink_ready() and 18 or -1 do
+        for _, sign in ipairs(step == 0 and { 1 } or { 1, -1 }) do
+            local a = math.rad(step * 10 * sign)
+            local c, sn = math.cos(a), math.sin(a)
+            local land = Move.blink_landing(pos, { x = pos.x + (dx * c - dy * sn) * 10, y = pos.y + (dx * sn + dy * c) * 10 })
+            local g = land and core.nav.get_danger(land)
+            if land and not (g and g.in_danger) then return land, 0 end
+        end
+    end
     for step = 0, 18 do
         for _, sign in ipairs(step == 0 and { 1 } or { 1, -1 }) do
             local a = math.rad(step * 10 * sign)
@@ -1092,8 +1101,7 @@ local function evade(ctx)
     local boss_ok = not e.dodge_boss_only or boss
     local low_ok = (not e.dodge_high_only or (e.dodge_low_near_boss and boss)) and evading.low_since ~= nil and ctx.now - evading.low_since > WALK_FIRST_MS
     if e.dodge and (evading.far or boss_ok and (d.high or low_ok)) and not Dangers.can_walk(ctx.pos, safe) then
-        local dr = core.movement.get_dodge_roll()
-        if dr and dr.ready and Act.every("dodge", 900, ctx.now) then
+        if Move.can_roll() and Act.every("dodge", 900, ctx.now) then
             local spot, level = roll_spot(ctx.pos, safe)
             if not spot or level >= 2 and not evading.far then
                 Move.urgent(ctx, safe)

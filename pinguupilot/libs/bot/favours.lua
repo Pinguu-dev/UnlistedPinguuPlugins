@@ -8,7 +8,7 @@ local REFRESH_MS = 2000
 local EMPTY_MS = 10000
 local NOT_FOR_SALE = 0xffff
 
-local kit = core.ui.kit
+local kit = require("kit")
 local data = nil
 local refresh_at = -math.huge
 local empty_since = nil
@@ -103,12 +103,27 @@ function F.note_deferred(item, cost)
     save()
 end
 
+local SEEN = "#seen"
+
+function F.seen()
+    local all = load()
+    all[SEEN] = all[SEEN] or {}
+    return all[SEEN]
+end
+
 function F.note_prices(offers)
     local m = mine()
     if not m then return end
     local changed = false
+    local seen = F.seen()
     for _, o in ipairs(offers) do
         local cost, key = tonumber(o.cost), o.item and key_of(o.item)
+        local name = o.item and (o.item.unique_name or o.item.name)
+        local full = tonumber(o.original) or cost
+        if name and full and full ~= NOT_FOR_SALE and seen[name] ~= full then
+            seen[name] = full
+            changed = true
+        end
         if key and m.costs[key] and cost and cost ~= NOT_FOR_SALE and m.costs[key] ~= cost then
             m.costs[key] = cost
             changed = true

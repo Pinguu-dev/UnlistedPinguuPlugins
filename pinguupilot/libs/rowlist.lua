@@ -3,7 +3,7 @@ local Pictures = require("bot.pictures")
 
 local R = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 local faded = D.faded
 
 local ROW_H = 54

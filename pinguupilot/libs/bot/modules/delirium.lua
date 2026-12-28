@@ -433,7 +433,7 @@ end
 function M.settings(mc, W)
     W.number(mc, "max_distance", "Mirrors within", { min = 0, max = 300, unit = "cells", detail = "0 = any distance" })
     W.toggle(mc, "spawners", "Small mirrors in the fog", "Walks through them, more monsters appear")
-    core.ui.kit.reveal("delirium_spawners", mc.spawners == true, function()
+    require("kit").reveal("delirium_spawners", mc.spawners == true, function()
         W.toggle(mc, "skip_shards", "Skip the smallest ones")
         W.number(mc, "spawner_distance", "Small mirrors within", { min = 20, max = 400, unit = "cells" })
     end)
@@ -443,7 +443,7 @@ function M.settings(mc, W)
     W.toggle(mc, "biome_priority", "Grand Mirror: biome priority", "Limits the first passes to the enabled biomes. Fewer jumps still beat a higher biome in the list")
     if mc.biome_priority then
         if M.ensure_biomes(mc) then Store.touch() end
-        local kit = core.ui.kit
+        local kit = require("kit")
         local list = mc.mirror_biomes
         local swap, offset = nil, 0
         local up, down = W.icon("arrow-up"), W.icon("arrow-down")

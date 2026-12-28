@@ -4,7 +4,7 @@ local Parts = require("bot.parts")
 
 local C = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local LOOKS = {
     abyss = { picture = "abyss", text = "Pits, troves and depths", long = "Closes the Abyss pits, opens the troves and can go down into the Abyssal Depths and to the Abyss bosses." },
@@ -79,6 +79,18 @@ local function draw_group(g)
             selected = g.list[toggled].id
         end
     end)
+end
+
+function C.areas()
+    if not groups then build_groups() end
+    local out = {}
+    for _, g in ipairs(groups) do
+        for _, m in ipairs(g.list) do
+            local look = LOOKS[m.id] or {}
+            out[#out + 1] = { name = look.title or m.name, draw = function() Parts.module(m, look) end, open = function() selected = m.id end }
+        end
+    end
+    return out
 end
 
 function C.draw()

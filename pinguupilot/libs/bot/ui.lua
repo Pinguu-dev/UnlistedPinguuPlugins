@@ -5,6 +5,7 @@ local Move = require("bot.move")
 local W = require("bot.widgets")
 local Overlay = require("bot.overlay")
 local Lock = require("bot.baglock")
+local Picker = require("bot.markpicker")
 local D = require("draw")
 
 local UI = {}
@@ -27,6 +28,7 @@ local TABS = {}
 for i, page in ipairs(PAGES) do TABS[i] = page[1] end
 
 local tab = 1
+local picker_error = nil
 
 local function draw_state(p, theme)
     local w, h = p:size()
@@ -66,7 +68,7 @@ function UI.workspace()
     header(theme)
     kit.space(6)
     if Bot.ui_page then
-        tab = math.max(1, math.min(#PAGES, Bot.ui_page))
+        tab = math.max(1, math.min(#PAGES, tonumber(Bot.ui_page) or table.find(TABS, Bot.ui_page) or tab))
         Bot.ui_page = nil
     end
     local _, t = kit.tabs("bot_tabs", TABS, tab)
@@ -91,6 +93,11 @@ function UI.render(theme)
     if not ok and overlay_error ~= tostring(err) then
         overlay_error = tostring(err)
         core.log_warning("Bot: overlay: " .. overlay_error)
+    end
+    local okP, errP = pcall(Picker.render, theme)
+    if not okP and picker_error ~= tostring(errP) then
+        picker_error = tostring(errP)
+        core.log_warning("Bot: picking maps: " .. picker_error)
     end
     local depth = core.render.set_depth
     if depth then depth("top") end

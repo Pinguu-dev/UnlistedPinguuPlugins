@@ -774,14 +774,14 @@ end
 
 function M.settings(mc, W)
     W.toggle(mc, "troves", "Open Abyssal Troves")
-    core.ui.kit.reveal("abyss_troves", mc.troves == true, function() W.choice(mc, "trove_rarity", "Troves from", RARITY) end)
+    require("kit").reveal("abyss_troves", mc.troves == true, function() W.choice(mc, "trove_rarity", "Troves from", RARITY) end)
     W.toggle(mc, "explore", "Search the map for them", "Until the Abyss objective is done")
     W.toggle(mc, "enter_depths", "Go into the Abyssal Depths")
     W.toggle(mc, "enter_dark_domain", "Fight in the Dark Domain", "Boss")
     W.toggle(mc, "enter_lightless_void", "Fight in the Lightless Void", "Boss")
     W.toggle(mc, "full_explore", "Explore those areas completely")
     W.toggle(mc, "zone_chests", "Open normal chests there")
-    core.ui.kit.reveal("abyss_chests", mc.zone_chests == true, function()
+    require("kit").reveal("abyss_chests", mc.zone_chests == true, function()
         W.choice(mc, "zone_chest_rarity", "Chests from", RARITY)
     end)
 end

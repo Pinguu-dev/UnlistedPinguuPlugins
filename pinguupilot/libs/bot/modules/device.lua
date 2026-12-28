@@ -4,6 +4,7 @@ local Store = require("bot.store")
 local Stash = require("bot.modules.stash")
 local Atlas = require("bot.atlas")
 local Hideouts = require("bot.hideouts")
+local Marks = require("bot.marks")
 local W = require("bot.waystones")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then EF = nil end
@@ -25,6 +26,8 @@ local M = {
         strategy = "Default",
         biomes = "",
         cost_limit = 5,
+        use_marks = true,
+        mark_range = 3,
         skip_attempted = true,
         attempted_cost = 1.5,
         max_delirium = 200,
@@ -803,6 +806,9 @@ local function choose_node(mc, tier)
     local here = core.endgame.get_current_node()
     Atlas.set_limits(mc)
     local considered = Atlas.limit_nodes(nodes, here)
+    local marks = mc.use_marks ~= false and Marks.resolve(considered) or nil
+    local picked = {}
+    for _, n in ipairs(marks and marks.run or {}) do picked[n.id] = true end
     local skip_words = W.words(mc.map_filter)
     if #skip_words > 0 then
         local kept = {}
@@ -812,7 +818,7 @@ local function choose_node(mc, tier)
             for _, w in ipairs(skip_words) do
                 if name:find(w, 1, true) then hit = true break end
             end
-            if not hit then kept[#kept + 1] = n end
+            if not hit or picked[n.id] then kept[#kept + 1] = n end
         end
         considered = kept
     end
@@ -822,7 +828,7 @@ local function choose_node(mc, tier)
         local bad = tostring(last.name):lower()
         local kept = {}
         for _, n in ipairs(considered) do
-            if tostring(n.area_name or n.area or ""):lower() ~= bad then kept[#kept + 1] = n end
+            if picked[n.id] or tostring(n.area_name or n.area or ""):lower() ~= bad then kept[#kept + 1] = n end
         end
         if #kept > 0 then considered = kept end
     end
@@ -831,6 +837,12 @@ local function choose_node(mc, tier)
     rebuild_bans(nodes)
     block_refused(nodes)
     Hideouts.sync(nodes)
+    if marks then
+        for id in pairs(marks.skip) do blacklist[id] = true end
+        local pick, why, mode = Atlas.marked(mc, considered, tier, blacklist, marks)
+        if pick then return pick, index_of[pick.id], #nodes, tostring(why) end
+        if mode then return nil, nil, #nodes, tostring(why), mode end
+    end
     if mc.strategy and mc.strategy ~= "Default" then
         Trace.log("device choose strategy")
         local okA, pick, why, mode = pcall(Atlas.choose, mc, considered, tier, blacklist)
@@ -893,6 +905,12 @@ local function apply_bloom(ctx, mc)
     bloom_tries[target.id] = (bloom_tries[target.id] or 0) + 1
     if bloom_tries[target.id] >= MAX_BLOOM_TRIES then bloomed[target.id] = true end
     ctx.log_once("bloom " .. tostring(target.id), "Bot: Sacred Bloom on " .. name .. " refused: " .. tostring(why or (r and r.message)))
+end
+
+local function count_try()
+    if not st.node or st.node.counted then return end
+    st.node.counted = true
+    Marks.tried(st.node)
 end
 
 local function find_pin_container()
@@ -1727,6 +1745,7 @@ function M.run(ctx)
             if r.done then
                 st.activated_at = ctx.now
                 core.log("Bot: activating " .. tostring(st.node.name))
+                count_try()
                 step("activate")
                 st.activated_at = ctx.now
                 return "running", "waiting for the map to open"
@@ -1800,6 +1819,7 @@ function M.run(ctx)
                 if r then
                     st.activated_at = ctx.now
                     core.log("Bot: activating " .. tostring(st.node.name))
+                    count_try()
                 elseif why then
                     st.note = tostring(why)
                 end

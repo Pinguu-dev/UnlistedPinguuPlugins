@@ -1874,7 +1874,7 @@ local function item_table(mc, id, keys)
 end
 
 local function general(mc, W)
-    local kit = core.ui.kit
+    local kit = require("kit")
     kit.section("General Settings")
     W.number(mc, "run_interval", "Minimum Run Interval", { min = MIN_RUN_INTERVAL, max = 1440, unit = "min", detail = "Minimum wait between runs (min 10); up to 15% extra is added" })
     W.toggle(mc, "collect", "Collect Items", "Whether to collect items from completed exchanges")
@@ -2003,6 +2003,7 @@ local function items_tab(mc)
 end
 
 function M.settings(mc, W)
+    if require("kit").running() then return general(mc, W) end
     local kit = core.ui.kit
     local tab = mc.selected_tab or 3
     local ch, t = kit.tabs("exchange_tabs", { "General", "Items", "Search" }, tab)

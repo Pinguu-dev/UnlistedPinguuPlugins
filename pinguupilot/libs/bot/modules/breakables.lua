@@ -2,7 +2,7 @@ local Pickup = require("bot.pickup")
 local Move = require("bot.move")
 local Store = require("bot.store")
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local STALL_CASTS = 3
 local STALL_MISSES = 4

@@ -6,7 +6,7 @@ local W = require("bot.widgets")
 
 local L = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 
 local view = 1
 

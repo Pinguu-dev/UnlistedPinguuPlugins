@@ -604,8 +604,7 @@ local function orbwalk(now, focused)
     if not pos or not cell then return true end
     local ctx = { now = now, pos = pos }
     if s.orb_roll:get() then
-        local dr = core.movement.get_dodge_roll()
-        if dr and dr.ready and now - orb.roll_at > 60 then
+        if OrbMove.can_roll() and now - orb.roll_at > 60 then
             local to = cell
             if s.orb_roll_to:get() == 1 then to = orb_enemy(me) or cell end
             if OrbMove.roll(ctx, to, 60) then
@@ -1420,7 +1419,7 @@ local function instance_for(item)
     local slot = instances[item.uid]
     if slot and slot.name == name and slot.item == item then return slot.inst end
     local cls = Registry.ByName(name) or Registry.ByName("OffensiveSkillHandler")
-    local ok, inst = pcall(cls.new, cls, item, runner)
+    local ok, inst = pcall(cls.new, cls, require("blink").item(item, cls), runner)
     if not ok then
         report("handler " .. name .. " failed to start: " .. tostring(inst))
         return nil
@@ -1933,7 +1932,7 @@ local function do_skills(me, now)
 
     local items = active_items()
     each_instance(items, function(inst, item)
-        inst.skillId = key_of(item.id, item.set)
+        inst.skillId = key_of(inst.item.id, item.set)
         safe(inst, "onPulse")
     end)
     detect_execute(items)
@@ -2013,6 +2012,15 @@ Bot.pilot.strike = function(p)
         if type(types) == "table" and types.Attack and not types.Mark and not safe(inst, "missingCharge") then
             safe(inst, "useAt", at)
             if cast.waiting then return true end
+        end
+    end
+    return false
+end
+Bot.pilot.blink_travel = function()
+    for _, item in ipairs(SK()) do
+        if item.enabled and require("blink").IDS[item.id] then
+            local inst = instance_for(item)
+            if inst and inst.castsBlink and inst.settings.useTravel ~= false then return true end
         end
     end
     return false
@@ -2807,9 +2815,18 @@ end
 function on_workspace()
     if Bot.ui_page then page = 2 end
     local pch, pi = kit.segmented("copilot_page", { "Combat", "Map Bot", "Profile: " .. Profiles.current() }, page)
-    if pch then page = pi end
-    kit.space(6)
+    if pch then
+        page = pi
+        require("settingsearch").clear()
+    end
+    kit.space(4)
     hide_standard_settings()
+    local searching, target = require("settingsearch").draw(s)
+    if target then page, tab = target.page, target.tab or tab end
+    if searching then
+        if dirty then save() end
+        return
+    end
     if page == 2 then
         bot_call("page", BotUI.workspace)
         return
