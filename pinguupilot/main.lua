@@ -584,6 +584,17 @@ local function boss_ready(row)
     return false
 end
 
+-- Zar Vali's centre can be reported behind arena geometry although the
+-- live boss is hittable from its edge. Keep the normal range and HP gate.
+function state.zar_vali_contact(row)
+    if not row or not row.entity or not boss_ready(row) then return false end
+    local name=tostring(row.entity:get_name() or ""):lower():gsub("[^%w]", "")
+    if not name:find("zarvali",1,true) then return false end
+    local b=row.entity:get_object_size()
+    local size=type(b)=="table" and (b.footprint or b.size) or 0
+    return type(row.distance)=="number" and row.distance <= 22+math.max(0,tonumber(size) or 0)
+end
+
 local boss_room_cache = { at = -math.huge, rooms = {}, completed = {} }
 local function in_boss_room(me, pos, now)
     local ok, arena = pcall(me.get_stat, me, "in_active_boss_arena")
@@ -718,7 +729,7 @@ local function pick_target(from, range, keep, boss_only)
         if checked >= LOS_CHECKS then break end
         checked += 1
         local row = candidates[i].row
-        if not has_sight(from, row) then
+        if not has_sight(from, row) and not state.zar_vali_contact(row) then
             why.no_sight += 1
         else
             state.no_target_why = nil
@@ -983,6 +994,14 @@ end
 
 local function known_buff_stacks(e, name)
     if not e or not name or name == "" then return nil end
+    if name == "impaled_debuff" then
+        local ok, impales = pcall(function() return e:get_impales() end)
+        if ok and type(impales)=="table" then
+            if impales.total_complete==true and type(impales.total)=="number" then return impales.total end
+            return nil
+        end
+        -- Older SDKs may not expose the authoritative impale reader.
+    end
     local buffs = e:get_buffs()
     if type(buffs) ~= "table" then return nil end
     local entries, charges = 0, 0
@@ -1019,8 +1038,8 @@ local CONDITIONS = {
     { label = "Enemies around me >=", kind = "num", default = 3, eval = function(v, c) return c.enemies_around_me() >= v end },
     { label = "I have buff with stacks >=", kind = "stacks", default = "", eval = function(v, c, cond) return buff_stacks(c.me, v) >= (tonumber(cond.count) or 1) end },
     { label = "I have buff with stacks <=", kind = "stacks", default = "", eval = function(v, c, cond) return buff_stacks(c.me, v) <= (tonumber(cond.count) or 1) end },
-    { label = "Enemy has buff with stacks >=", enemy = true, kind = "stacks", default = "", eval = function(v, c, cond) return buff_stacks(c.target.entity, v) >= (tonumber(cond.count) or 1) end },
-    { label = "Enemy has buff with stacks <=", enemy = true, kind = "stacks", default = "", eval = function(v, c, cond) return buff_stacks(c.target.entity, v) <= (tonumber(cond.count) or 1) end },
+    { label = "Enemy has buff with stacks >=", enemy = true, kind = "stacks", default = "", eval = function(v, c, cond) local n=known_buff_stacks(c.target.entity,v); return n~=nil and n >= (tonumber(cond.count) or 1) end },
+    { label = "Enemy has buff with stacks <=", enemy = true, kind = "stacks", default = "", eval = function(v, c, cond) local n=known_buff_stacks(c.target.entity,v); return n~=nil and n <= (tonumber(cond.count) or 1) end },
     { label = "Time since last use >= s", kind = "sec", default = 2, eval = function(v, c) return seconds_since_use(c) >= v end },
     { label = "Time since last use <= s", kind = "sec", default = 2, eval = function(v, c) return seconds_since_use(c) <= v end },
 }
@@ -1295,6 +1314,11 @@ function runner.conditions_ok(h, target)
     if tick.boss_sequence_item == h.item then return true, nil end
     if tick.cond_ctx then tick.cond_ctx.item = h.item end
     return conditions_met(h.item.conditions, tick.cond_ctx)
+end
+
+function runner.boss_contact(h, target)
+    local row = tick.target_row
+    return row and type(target)=="table" and target.e and target.e:get_id()==row.id and state.zar_vali_contact(row)
 end
 
 function runner.is_current(h)
@@ -1986,6 +2010,33 @@ local function boss_recovery_ready(target, eff, now)
     return nil
 end
 
+function tick.shroud_priority(me, tw, now)
+    if not tw or now < (tick.shroud_retry or 0) or rejected.shroud then return false end
+    local a,b=known_buff_stacks(me,"stealth"),known_buff_stacks(me,"shroud_stealth")
+    if a==nil or b==nil or a>0 or b>0 then return false end
+    local whirling=false
+    for _,item in ipairs(SK()) do if item.enabled and item.id=="whirling_blades" then whirling=true; break end end
+    if not whirling then return false end
+    if tick.target_row and tick.target_row.boss then
+        local n=known_buff_stacks(tick.target_row.entity,"impaled_debuff")
+        if n~=nil and n>=20 then
+            for _,item in ipairs(SK()) do if item.enabled and item.id=="blade_vortex" then return false end end
+        end
+    end
+    for _,item in ipairs(SK()) do
+        if item.enabled and item.id=="shroud" then
+            local inst=instance_for(item)
+            local ok=inst and safe(inst,"canUse",tw)
+            if ok then
+                safe(inst,"use",tw,nil)
+                tick.shroud_retry=now+500
+                if cast.waiting then state.status="Priority: Shroud before Whirling Blades"; return true end
+            end
+        end
+    end
+    return false
+end
+
 local function impale_boss_tick(me, tw, target, eff)
     if not boss_seq or boss_seq.id ~= target.id then boss_seq = ImpaleBoss.new(target.id) end
     local own_stealth = known_buff_stacks(me, "stealth")
@@ -2003,6 +2054,7 @@ local function impale_boss_tick(me, tw, target, eff)
     })
     state.status = note
     if not id then return end
+    if id == "whirling_blades" and tick.shroud_priority(me,tw,core.get_update_time()) then return end
     for _, item in ipairs(SK()) do
         if item.id == id and item.enabled then
             local inst = instance_for(item)
@@ -2240,6 +2292,7 @@ local function do_skills(me, now)
     end
 
     if combat_key.on and tw then
+        if tick.shroud_priority(me,tw,now) then return end
         if not run.combo then try_start_combo(tw, target) end
         if run.combo and combo_tick(tw, busy) then return end
     end
@@ -2258,6 +2311,7 @@ Bot.pilot.casting = function()
     return false
 end
 Bot.pilot.target_id = function() return state.target_id end
+Bot.pilot.boss_contact = function(id) return tick.target_row and tick.target_row.id==id and state.zar_vali_contact(tick.target_row) end
 Bot.pilot.strike = function(p)
     if cast.waiting or state.area_block then return false end
     local at = Poe.Loc(p.x, p.y)
