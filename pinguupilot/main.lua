@@ -227,6 +227,38 @@ PRESETS[#PRESETS + 1] = {
     end,
 }
 
+PRESETS[#PRESETS + 1] = {
+    id = "dreamer_decay_burst_v1",
+    apply = function(cfg)
+        for _, r in ipairs(cfg.rotations or {}) do
+            local is_boss = (r.auto or 0) == 1
+            local map_clear = tostring(r.name or ""):lower() == "map clear"
+            if is_boss or map_clear then
+                for _, it in ipairs(r.skills or {}) do
+                    if it.id == "herald_of_chayula_active" then
+                        local list, present, rarity, nonboss = {}, false, false, false
+                        for _, cond in ipairs(it.conditions or {}) do
+                            local obsolete = map_clear and not is_boss and (
+                                (cond.label == "Enemy has buff" and cond.value == "decay_tracker")
+                                or cond.label == "Enemy life <= %")
+                            if not obsolete then list[#list + 1] = cond end
+                            if cond.label == "Estimated Decay burst >= % remaining life" or cond.label == "Enemy Decay >=" then present = true end
+                            if cond.label == "Enemy rarity >=" then rarity = true end
+                            if cond.label == "Target is not boss" then nonboss = true end
+                        end
+                        if not is_boss then
+                            if not rarity then list[#list + 1] = { label = "Enemy rarity >=", value = 3 } end
+                            if not nonboss then list[#list + 1] = { label = "Target is not boss", value = true } end
+                        end
+                        if not present then list[#list + 1] = { label = "Estimated Decay burst >= % remaining life", value = 85, multiplier = 12 } end
+                        it.conditions = list
+                    end
+                end
+            end
+        end
+    end,
+}
+
 config.presets = config.presets or {}
 for _, preset in ipairs(PRESETS) do
     if not config.presets[preset.id] and preset.apply then
@@ -1033,6 +1065,43 @@ local function buff_stacks(e, name)
     return known_buff_stacks(e, name) or 0
 end
 
+-- One authoritative target stat read per evaluation context. Missing reads
+-- are not interpreted as zero, and never authorize a detonation.
+function state.target_decay(c)
+    if c.decay_read ~= true then
+        c.decay_read = true
+        local e = c.target and c.target.entity
+        if e then
+            local ok, n = pcall(e.get_stat, e, "current_decay")
+            if ok and type(n) == "number" and n == n and n >= 0 and n < math.huge then c.decay = n end
+        end
+    end
+    return c.decay
+end
+
+-- User-calibrated estimate, not a promise of a kill. Factor is pre-resistance
+-- damage per Decay, which deliberately can be tuned for each rotation.
+function state.decay_burst_ok(v, c, cond)
+    local n = state.target_decay(c)
+    local threshold, factor = tonumber(v), tonumber(cond.multiplier) or 12
+    if not n or n <= 0 or not threshold or threshold <= 0 or factor <= 0 then return false end
+    if not c.decay_defence_read then
+        c.decay_defence_read = true
+        local e = c.target.entity
+        local okV, vitals = pcall(e.get_vitals, e)
+        local okR, res = pcall(e.get_stat, e, "chaos_damage_resistance_%")
+        if okV and type(vitals) == "table" and type(vitals.life) == "table"
+            and type(vitals.life.current) == "number" and type(vitals.energy_shield) == "table"
+            and type(vitals.energy_shield.current) == "number" and okR and type(res) == "number"
+            and res == res and res < 100 then
+            c.decay_remaining = vitals.life.current + math.max(0, vitals.energy_shield.current)
+            c.decay_resistance = res
+        end
+    end
+    if not c.decay_remaining or c.decay_remaining <= 0 then return false end
+    return n * factor * (1 - c.decay_resistance / 100) >= c.decay_remaining * threshold / 100
+end
+
 local CONDITIONS = {
     { label = "My life <= %", kind = "num", default = 50, eval = function(v, c) return c.life <= v end },
     { label = "My life >= %", kind = "num", default = 50, eval = function(v, c) return c.life >= v end },
@@ -1048,6 +1117,15 @@ local CONDITIONS = {
     { label = "Enemy distance <=", enemy = true, kind = "num", default = 30, eval = function(v, c) return c.target.distance <= v end },
     { label = "Enemy distance >=", enemy = true, kind = "num", default = 10, eval = function(v, c) return c.target.distance >= v end },
     { label = "Enemy life <= %", enemy = true, kind = "num", default = 50, eval = function(v, c) return (c.target.health_percent or 100) <= v end },
+    { label = "Enemy Decay >=", enemy = true, kind = "num", default = 1500, max = 10000000, eval = function(v, c)
+        local n, threshold = state.target_decay(c), tonumber(v)
+        return threshold ~= nil and n ~= nil and n > 0 and n >= threshold
+    end },
+    { label = "Estimated Decay burst >= % remaining life", enemy = true, kind = "decay_burst", default = 85, eval = state.decay_burst_ok },
+    { label = "Target is not boss", enemy = true, kind = "flag", default = true, eval = function(v, c)
+        local row = c.target
+        return row.boss == false or (row.boss == nil and (row.rarity == "normal" or row.rarity == "magic" or row.rarity == "rare"))
+    end },
     { label = "Target is hittable boss", enemy = true, kind = "flag", default = true, eval = function(v, c) return boss_ready(c.target) end },
     { label = "Enemies around enemy >=", enemy = true, kind = "num", default = 3, eval = function(v, c) return c.enemies_around_target() >= v end },
     { label = "Enemies around me >=", kind = "num", default = 3, eval = function(v, c) return c.enemies_around_me() >= v end },
@@ -2057,7 +2135,20 @@ local function impale_boss_tick(me, tw, target, eff)
     local own_stealth = known_buff_stacks(me, "stealth")
     local shroud_stealth = known_buff_stacks(me, "shroud_stealth")
     local despair = known_buff_stacks(target.entity, "curse_chaos_weakness")
+    local decay_ready = true
+    for _, it in ipairs(SK()) do
+        if it.enabled and it.id == "herald_of_chayula_active" then
+            for _, cond in ipairs(it.conditions or {}) do
+                if cond.label == "Estimated Decay burst >= % remaining life" or cond.label == "Enemy Decay >=" then
+                    local ok = conditions_met({ cond }, tick.cond_ctx)
+                    decay_ready = decay_ready and ok
+                end
+            end
+            break
+        end
+    end
     local id, note = ImpaleBoss.next(boss_seq, {
+        decay_ready = decay_ready,
         ready = boss_ready(target),
         impales = known_buff_stacks(target.entity, "impaled_debuff"),
         blades = known_buff_stacks(me, "blade_vortex_counter"),
@@ -2770,6 +2861,10 @@ function on_render()
     panel:text(state.status)
     if state.target_name then
         panel:value("Target", state.target_name)
+        if tick.cond_ctx and tick.cond_ctx.target and tick.cond_ctx.target.id == state.target_id
+            and tick.cond_ctx.decay ~= nil then
+            panel:value("Target Decay", tostring(math.floor(tick.cond_ctx.decay)))
+        end
         if state.target_hp then
             panel:meter("Life", state.target_hp / 100, { text = string.format("%d%%", math.floor(state.target_hp)) })
         end
@@ -2800,6 +2895,13 @@ local function draw_conditions(prefix, list)
                     cond.value = v
                     dirty = true
                 end
+            elseif def.kind == "decay_burst" then
+                local c2, v = kit.number(prefix .. "v" .. i, tonumber(cond.value) or def.default, { min = 1, max = 200, unit = "%", width = 100 })
+                if c2 then cond.value = v; dirty = true end
+                kit.same_line()
+                local c3, factor = kit.number(prefix .. "factor" .. i, tonumber(cond.multiplier) or 12, { min = 0.1, max = 1000, step = 0.1, decimals = 1, width = 100 })
+                if c3 then cond.multiplier = factor; dirty = true end
+                kit.tooltip("Estimated percent of remaining life + ES; second number is pre-resistance damage per Decay. Tune after testing.")
             elseif def.kind == "sec" then
                 local c2, v = kit.number(prefix .. "v" .. i, tonumber(cond.value) or def.default, { min = 0, max = 600, step = 0.1, decimals = 1, unit = "s", width = 120 })
                 if c2 then
