@@ -1178,6 +1178,7 @@ local function away_point(target, location)
 end
 
 local function resolve_target(h, target, location)
+    if tick.boss_recovery_item == h.item then return "self" end
     local mode = h.item.target or 1
     if mode == 4 then return front_point(is_actor(target) and target or nil, location) end
     if mode == 5 then return away_point(is_actor(target) and target or nil, location) end
@@ -1957,6 +1958,34 @@ end
 local ImpaleBoss = require("impale_boss")
 local boss_seq = nil
 
+-- Defensive recovery must not be hidden by the dedicated boss sequence or
+-- by the normal rotation's channel lock. Only a configured ES rule opts in.
+local function boss_recovery_ready(target, eff, now)
+    if not combat_key.on or not target or target.boss ~= true or (eff.auto or 0) ~= 1
+        or not tick.cond_ctx or tick.cond_ctx.es == nil
+        or now < (tick.boss_recovery_retry_at or 0) then return nil end
+    for _, item in ipairs(SK()) do
+        if item.enabled and item.id == "convalescence_active" and not rejected[item.id] then
+            local has_es_rule = false
+            for _, cond in ipairs(item.conditions or {}) do
+                if cond.label == "My energy shield <= %" and type(cond.value) == "number"
+                    and tick.cond_ctx.es <= cond.value then has_es_rule = true; break end
+            end
+            if has_es_rule then
+                local inst = instance_for(item)
+                if inst then
+                    -- Self skill: honour resource/cooldown/all configured conditions,
+                    -- but don't require an enemy in the offensive handler's range.
+                    local ok, why = safe(inst, "baseCanUse", nil)
+                    inst.lastReason = ok and "ready (boss recovery)" or tostring(why)
+                    if ok then return item, inst end
+                end
+            end
+        end
+    end
+    return nil
+end
+
 local function impale_boss_tick(me, tw, target, eff)
     if not boss_seq or boss_seq.id ~= target.id then boss_seq = ImpaleBoss.new(target.id) end
     local own_stealth = known_buff_stacks(me, "stealth")
@@ -2090,10 +2119,26 @@ local function do_skills(me, now)
         if result ~= "retry" then rejected = {} end
     end
 
+    if tick.boss_recovery_resume and (not combat_key.on or not target or
+        target.id ~= tick.boss_recovery_resume.target_id or (eff.auto or 0) ~= 1) then
+        tick.boss_recovery_resume = nil
+    end
+    local recovery_item, recovery_inst
+    if result ~= "waiting" then recovery_item, recovery_inst = boss_recovery_ready(target, eff, now) end
+
     -- Entry conditions and release conditions are separate: 20 impales to start,
     -- zero to release. A failed buff read must never be interpreted as zero.
     if result ~= "waiting" then
         local ch_item, ch_inst = channeling(items)
+        if recovery_item and ch_item and ch_item.id == "blade_vortex" then
+            tick.boss_recovery_resume = { target_id = target.id, uid = ch_item.uid }
+            if not ch_inst.channel_release_at or now - ch_inst.channel_release_at >= 300 then
+                ch_inst.channel_release_at = now
+                safe(ch_inst, "releaseSkill")
+            end
+            state.status = "Releasing Blade Vortex for Convalescence"
+            return
+        end
         local rule = ch_item and ch_item.channel_stop
         if ch_item and ch_item.id == "blade_vortex" and eff.boss_impale_sequence == true and target and target.boss then
             rule = { enabled = true, buff = "impaled_debuff", count = 0, max_seconds = rule and rule.max_seconds or 0 }
@@ -2145,6 +2190,47 @@ local function do_skills(me, now)
     if busy == true and action_name and not tostring(action_name):lower():find("move", 1, true) then
         state.status = "Waiting for " .. tostring(action_name) .. " to finish"
         return
+    end
+
+    if recovery_item then
+        -- A confirmed self-cast uses the saved ES threshold and doesn't advance
+        -- the damage sequence. Throttle refusals so a failed cast can't stall it.
+        tick.boss_recovery_item = recovery_item
+        safe(recovery_inst, "use", "self", nil)
+        tick.boss_recovery_item = nil
+        tick.boss_recovery_retry_at = now + (cast.waiting and 1500 or 750)
+        if cast.waiting then
+            state.status = string.format("Boss recovery: Convalescence (ES %.0f%%)", tick.cond_ctx.es)
+            return
+        end
+    end
+    local resume = tick.boss_recovery_resume
+    if resume then
+        tick.boss_recovery_resume = nil
+        -- The scripted boss state already resumes a partially consumed stack.
+        -- For the ordinary Boss rotation resume the interrupted channel once,
+        -- even though the original 20-stack entry rule is no longer true.
+        if not boss_mode and target and target.id == resume.target_id then
+            local stacks = known_buff_stacks(target.entity, "impaled_debuff")
+            if stacks ~= nil and stacks > 0 then
+                for _, item in ipairs(SK()) do
+                    if item.uid == resume.uid and item.id == "blade_vortex" and item.enabled then
+                        local inst = instance_for(item)
+                        if inst then
+                            tick.boss_sequence_item = item
+                            local ok = safe(inst, "canUse", tw)
+                            if ok then safe(inst, "use", tw, nil) end
+                            tick.boss_sequence_item = nil
+                            if cast.waiting then
+                                state.status = "Resuming Blade Vortex after Convalescence"
+                                return
+                            end
+                        end
+                        break
+                    end
+                end
+            end
+        end
     end
 
     if boss_mode then
