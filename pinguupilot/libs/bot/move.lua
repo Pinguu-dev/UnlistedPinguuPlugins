@@ -11,6 +11,22 @@ local IDLE_REISSUE_MS = 400
 local SIDESTEP = 12
 local ROLL_AFTER_MS = 700
 local ROLL_GAP_MS = 1200
+local watch = { attempt = -math.huge, sequence = 0 }
+local function watch_reset()
+    watch.anchor, watch.pause_until = nil, nil
+    watch.attempt = -math.huge
+end
+local function watch_observe(now, pos, area, active, delay)
+    if not active then watch.anchor = nil; return false end
+    local a = watch.anchor
+    if not a or a.area ~= area or now < a.seen or now - a.seen > 1250
+        or (pos.x-a.x)^2 + (pos.y-a.y)^2 >= 4 then
+        watch.anchor = { x=pos.x, y=pos.y, area=area, since=now, seen=now }
+        return false
+    end
+    a.seen = now
+    return now - a.since > delay
+end
 
 local goal = nil
 local path = nil
@@ -97,6 +113,7 @@ local function move_skill_key()
 end
 
 function Move.stop_moving()
+    watch_reset()
     local keep = {}
     for _, t in ipairs(tracked) do
         if t.label ~= "move" then keep[#keep + 1] = t end
@@ -108,6 +125,7 @@ function Move.stop_moving()
 end
 
 function Move.release_all()
+    watch_reset()
     if Move.sprint_stop then Move.sprint_stop("stopped") end
     pcall(core.combat.cancel_actions)
     tracked = {}
@@ -164,10 +182,11 @@ function Move.issue(cell)
     local w = world(cell)
     if not w then return false, "no_world_point" end
     for _, t in ipairs(tracked) do
-        if t.label == "move" then return true end
+        if t.label == "move" then watch.attempt = core.get_update_time(); return true end
     end
     local ctx, cwhy = Move.context()
     if ctx then
+        watch.attempt = core.get_update_time()
         if not Move.move_logged then
             Move.move_logged = true
             core.log(string.format("Bot: sending move_to (%.0f, %.0f, %.0f)", w.x, w.y, w.z or 0))
@@ -185,6 +204,7 @@ function Move.issue(cell)
     end
     if not Move.mouse_fallback then return false, "direct movement refused: " .. tostring(Move.native_why) end
     local ok, why = core.input.move_to(w)
+    if ok then watch.attempt = core.get_update_time() end
     return ok, why
 end
 
@@ -253,6 +273,48 @@ local LINK_TRIES = 3
 local LINK_REST_MS = 300000
 local LINK_RADIUS = 6
 local links = { tries = {}, dead = {}, area = nil }
+local CROSS_COOLDOWN_MS = 15000
+local crossing = {}
+
+function Move.note_crossing(pos, now)
+    crossing.pending = { pos = pos, at = now }
+end
+
+function Move.crossing_blocked(pos, now)
+    if crossing.arrival then
+        local a=core.object_manager.get_current_area()
+        if now>=crossing.arrival.until_at then crossing.arrival=nil
+        elseif a and a:get_id()==crossing.arrival.area then
+            local me=core.object_manager.get_local_player(); local p=me and me:get_position()
+            if p then
+                crossing.area,crossing.landing,crossing.until_at=a:get_id(),p,crossing.arrival.until_at
+                crossing.arrival=nil
+            end
+        end
+    end
+    if not pos or not crossing.landing or now>=crossing.until_at then return false end
+    local area = core.object_manager.get_current_area()
+    return pos and crossing.landing and area and crossing.area == area:get_id()
+        and now < crossing.until_at and dist(pos, crossing.landing) <= 15
+end
+
+function Move.crossed(at)
+    if not at or not at.to then return end
+    local area = core.object_manager.get_current_area()
+    if not area then return end
+    crossing.area, crossing.landing = area:get_id(), {x=at.to.x,y=at.to.y}
+    crossing.until_at, crossing.pending = core.get_update_time()+CROSS_COOLDOWN_MS, nil
+    watch_reset()
+end
+
+function Move.crossing_area_changed(area)
+    local p = crossing.pending
+    crossing.pending = nil
+    if not p or core.get_update_time()-p.at > CROSS_COOLDOWN_MS or not area then return end
+    if area:is_town() or area:is_hideout() then return end
+    crossing.arrival={area=area:get_id(),until_at=core.get_update_time()+CROSS_COOLDOWN_MS}
+    watch_reset()
+end
 
 local function links_here()
     local a = core.object_manager.get_current_area()
@@ -282,6 +344,16 @@ local function dead_links()
             out = out or {}
             out[#out + 1] = { x = d.x, y = d.y, radius = d.radius }
         end
+    end
+    return out
+end
+
+local function unavailable_stairs()
+    local out=dead_links() or {}
+    -- Exclude the return pad from stair selection, not ordinary walkable
+    -- terrain: blocking the landing on the grid could trap the player there.
+    if Move.crossing_blocked(crossing.landing,core.get_update_time()) then
+        out[#out+1]={x=crossing.landing.x,y=crossing.landing.y,radius=15}
     end
     return out
 end
@@ -407,7 +479,7 @@ local function request_path(from, to, key, plain)
         or Move.spot(to.x, to.y, 250, true)
         or core.nav.find_walkable_cell(to.x, to.y, 30)
         or to
-    local okH, hop = pcall(Stairs.next, from, dest, dead_links())
+    local okH, hop = pcall(Stairs.next, from, dest, unavailable_stairs())
     if not okH then
         core.log("Bot: stairs not readable: " .. tostring(hop))
         hop = nil
@@ -972,6 +1044,47 @@ function Move.circle()
     return false
 end
 
+-- Independent watchdog survives repaths; requires recent movement commands.
+local function stuck_watch(ctx, goal_cell, casting)
+    local ev, now, pos = ctx.cfg and ctx.cfg.evade, ctx.now, ctx.pos
+    if not ctx.bot or ctx.bot.phase ~= "map" or ctx.bot.holding_still or (ctx.map and ctx.map.story)
+        or not ev or ev.roll_stuck == false or casting or not ctx.area or not pos then watch_reset(); return false end
+    local area = ctx.area:get_id()
+    if watch.area == area and watch.pause_until and now < watch.pause_until then
+        Move.status = "unstuck: dodge roll"; return true
+    end
+    local delay = math.max(1, math.min(30, tonumber(ev.roll_stuck_after) or 5)) * 1000
+    if not watch_observe(now, pos, area, now-watch.attempt <= 2000 or sprint.on, delay) then return false end
+    if now - (watch.retry or -math.huge) < 1000 then return false end
+    watch.retry = now
+    local okA, arena = pcall(ctx.me.get_stat, ctx.me, "in_active_boss_arena")
+    if okA and (arena == true or (type(arena)=="number" and arena>0)) then watch_reset(); return false end
+    local okD, dr = pcall(core.movement.get_dodge_roll)
+    if not okD or type(dr)~="table" or not dr.ready or not core.combat.get_context({unattended=true}) then return false end
+    local dx, dy = goal_cell.x-pos.x, goal_cell.y-pos.y
+    local len = math.sqrt(dx*dx+dy*dy)
+    if len < 0.5 then return false end
+    dx,dy=dx/len,dy/len
+    local side = watch.sequence%2==0 and 1 or -1
+    for _, turn in ipairs({side*90,-side*90,180,side*45,-side*45,0}) do
+        local r=math.rad(turn)
+        local x,y=pos.x+(dx*math.cos(r)-dy*math.sin(r))*ROLL_LENGTH,pos.y+(dx*math.sin(r)+dy*math.cos(r))*ROLL_LENGTH
+        local ok,c=pcall(core.nav.find_walkable_cell,x,y,4,{reachable=true})
+        if ok and c and dist(pos,c)>=10 and not roll_leaves_fence(pos,c) and (turn==0 or clear_line(pos,c)) then
+            local good,g=pcall(core.nav.get_danger,{x=math.floor(c.x),y=math.floor(c.y)})
+            if good and ((type(g)=="table" and g.in_danger==false) or (not ev.enabled and g==nil)) then
+                local elapsed=(now-watch.anchor.since)/1000
+                Move.sprint_stop("stuck recovery"); Move.stop_moving(); watch.sequence+=1
+                if not Move.roll(ctx,c,ROLL_GAP_MS,true) then Move.reset(); return false end
+                Move.reset(); watch.area,watch.pause_until=area,now+750
+                core.log(string.format("Bot: stuck watchdog: no movement for %.1f s, dodge rolling",elapsed))
+                Move.status="unstuck: dodge roll"; return true
+            end
+        end
+    end
+    return false
+end
+
 function Move.to(ctx, cell, key, opts)
     opts = opts or {}
     if not cell or not cell.x or not cell.y or math.abs(cell.x) > 100000 or math.abs(cell.y) > 100000 then
@@ -986,11 +1099,13 @@ function Move.to(ctx, cell, key, opts)
     end
     last_call = now
     if dist(pos, cell) <= near then
+        watch_reset()
         Move.status = "arrived"
         if opts.circle then Move.circle(ctx, cell, near) end
         return "arrived"
     end
     if goal and goal.key == key and goal.dest and dist(goal, cell) <= REPATH_GOAL_SHIFT and dist(goal.dest, cell) > near and dist(pos, goal.dest) <= math.max(near, 6) then
+        watch_reset()
         Move.status = "arrived (closest walkable spot)"
         return "arrived"
     end
@@ -1001,11 +1116,14 @@ function Move.to(ctx, cell, key, opts)
     elseif paced == "straight" then
         goal = nil
     end
-    if not opts.urgent and ctx.pilot.casting() then
+    local casting = ctx.pilot.casting()
+    if not opts.urgent and casting then
+        watch_reset()
         if anchor then anchor.at = now end
         Move.status = "waiting for the cast"
         return "moving"
     end
+    if stuck_watch(ctx, cell, casting) then return "moving" end
     if not goal or goal.key ~= key or dist(goal, cell) > REPATH_GOAL_SHIFT or (path and select(2, segment_nearest(pos)) > REPATH_DRIFT) then
         local rq = Move.requests
         if not rq or rq.key ~= key or now - rq.at > 5000 then
@@ -1102,6 +1220,9 @@ function Move.to(ctx, cell, key, opts)
         return "moving"
     end
     if target.via and dist(pos, target) < 8 then
+        if Move.crossing_blocked(target, now) then
+            Move.reset(); return "fail", "no path (recent crossing cooldown; reroute)"
+        end
         local e = target.via_id and core.object_manager.get_entity(target.via_id) or nil
         if not e then
             local best, bd = nil, LINK_SEARCH
@@ -1131,6 +1252,7 @@ function Move.to(ctx, cell, key, opts)
                 return "fail", "the portal does not work"
             end
         end
+        if e then watch_reset() end
         if e and now - (Move.link_at or -math.huge) > 1200 then
             Move.link_at = now
             if not link_used(e:get_id(), target, now) then
@@ -1141,6 +1263,7 @@ function Move.to(ctx, cell, key, opts)
             local c = Move.context()
             if c then
                 local r = core.combat.interact(e, c, { queued = true })
+                if r then Move.note_crossing(target, now) end
                 if r and r.instance_id then core.combat.release_skill(r.instance_id, { queued = true }) end
             end
             core.log(string.format("Bot: using %s %s at %.0f,%.0f towards %.0f,%.0f (%s)", tostring(target.via_kind or "link"), tostring(e:get_path()), pos.x, pos.y, cell.x, cell.y, tostring(key)))

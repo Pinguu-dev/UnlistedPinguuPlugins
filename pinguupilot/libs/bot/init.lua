@@ -104,7 +104,7 @@ Store.register("", {
         boss_patterns = true, effect_patterns = true, sanctum_patterns = true, ultimatum_patterns = true,
         void_fog = true, void_fog_high = false, void_fog_radius = 50,
         strike = true, strike_every = 2, dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, roll_travel = false,
-        sprint_travel = false, sprint_range = 80,
+        sprint_travel = false, sprint_range = 80, roll_stuck = true, roll_stuck_after = 5,
     },
     ignore = { timer = 10, threshold = 0, white = true, magic = true, rare = false, unique = false },
     priorities = {},
@@ -2052,6 +2052,7 @@ function Bot.tick(now)
 end
 
 function Bot.area_change(area)
+    Move.crossing_area_changed(area)
     Circle.reset()
     Immune.on_area()
     local keep = Bot.map and Bot.map.resume and area and (area_kind(area) ~= "map" or area:get_id() == Bot.map.id)
@@ -2103,6 +2104,7 @@ function Bot.on_entity_died(e)
 end
 
 function Bot.on_teleport(at)
+    if Bot.phase == "map" and not Bot.story_on() then Move.crossed(at) end
     Move.reset()
     for _, m in ipairs(Bot.modules) do
         if m.on_teleport then pcall(m.on_teleport, at) end
