@@ -73,6 +73,8 @@ local s = {
     auto_swap = ui.checkbox{ id = "auto_swap", label = "Swap weapon set for skills that belong to the other set", panel = P_GENERAL, default = true },
     debug_log = ui.checkbox{ id = "debug_log", label = "Log every cast to the runtime log (debugging)", panel = P_GENERAL, default = false },
     attackable = ui.checkbox{ id = "attackable", label = "Skip targets that cannot be hit (invulnerable, untargetable)", panel = P_TARGET, default = true },
+    boss_ready = ui.checkbox{ id = "boss_ready", label = "Wait for a hittable boss and visible life bar", panel = P_TARGET, default = true },
+    pause_no_target = ui.checkbox{ id = "pause_no_target", label = "Pause combat and automatic travel in boss rooms until the boss is ready", panel = P_TARGET, default = true },
 
     grace = ui.checkbox{ id = "grace", label = "Not during grace period after loading", panel = P_FLASKS, default = true },
     life_on = ui.checkbox{ id = "life_on", label = "Use life flask", panel = P_FLASKS, default = true },
@@ -567,6 +569,55 @@ local function attackable(row)
     return true
 end
 
+local function boss_ready(row)
+    if not row or row.boss ~= true or not row.entity then return false end
+    local e = row.entity
+    if e:is_alive() ~= true or e:is_hostile() ~= true or e:is_targetable() ~= true or e:cannot_be_damaged() ~= false then return false end
+    if row.health_percent ~= nil and row.health_percent <= 0 then return false end
+    local info = core.game_ui.get_boss_bar()
+    if not info or info.visible ~= true then return false end
+    for _, bar in ipairs(info.bars or {}) do
+        local other = bar.entity
+        local ok, id = pcall(function() return type(other) == "number" and other or (other and other:get_id()) end)
+        if ok and id ~= nil and id == row.id and bar.shown ~= false and (bar.life or 0) > 0 then return true end
+    end
+    return false
+end
+
+local boss_room_cache = { at = -math.huge, rooms = {}, completed = {} }
+local function in_boss_room(me, pos, now)
+    local ok, arena = pcall(me.get_stat, me, "in_active_boss_arena")
+    local active = ok and arena == 1
+    local cache = boss_room_cache
+    if not cache.loaded and now - cache.at >= 1000 then
+        cache.at = now
+        local area = core.object_manager.get_current_area()
+        local rooms = area and area:get_rooms()
+        local points = area and area:get_room_points()
+        if type(rooms) == "table" and #rooms > 0 and type(points) == "table" then
+            cache.rooms = {}
+            for _, room in ipairs(rooms) do
+                local path = tostring(room.path or ""):lower()
+                local named = path:find("bossarena", 1, true) or path:find("boss_arena", 1, true) or path:find("bossroom", 1, true) or path:find("boss_room", 1, true)
+                if not named then
+                    for _, point in ipairs(points) do
+                        if tostring(point.name or ""):lower():match("^mapboss%d*$") and point.x >= room.x0 and point.x < room.x1 and point.y >= room.y0 and point.y < room.y1 then named = true; break end
+                    end
+                end
+                if named then cache.rooms[#cache.rooms + 1] = room end
+            end
+            cache.loaded = true
+        end
+    end
+    for _, room in ipairs(cache.rooms) do
+        if pos.x >= room.x0 and pos.x < room.x1 and pos.y >= room.y0 and pos.y < room.y1 then
+            local key = tostring(room.x0) .. ":" .. tostring(room.y0)
+            return active or not cache.completed[key], key
+        end
+    end
+    return active, active and "arena" or nil
+end
+
 local OrbMove = require("bot.move")
 local orb = { held = false, move_at = -math.huge, roll_at = -math.huge }
 
@@ -624,7 +675,7 @@ local function orbwalk(now, focused)
     return true
 end
 
-local function pick_target(from, range, keep)
+local function pick_target(from, range, keep, boss_only)
     local rows = require("snapshot").threats{ range = range, limit = 30 }
     if not rows then return nil end
     local score = scorer()
@@ -654,7 +705,7 @@ local function pick_target(from, range, keep)
         elseif row.health_percent ~= nil and row.health_percent <= 0 then why.dead += 1
         elseif not Bot.filter(row) then why.bot += 1
         elseif not attackable(row) then why.cannot_hit += 1 end
-        if row.targetable ~= false and (row.health_percent == nil or row.health_percent > 0) and Bot.filter(row) and attackable(row) then
+        if (not boss_only or row.boss == true) and row.targetable ~= false and (row.health_percent == nil or row.health_percent > 0) and Bot.filter(row) and attackable(row) then
             local value = score(row)
             if pack_bonus then value = value + pack_bonus(row) end
             if keep and row.id == keep then value = value + 500 end
@@ -930,16 +981,22 @@ local function seconds_since_use(c)
     return (core.get_update_time() - t) / 1000
 end
 
-local function buff_stacks(e, name)
-    if not e or not name or name == "" then return 0 end
+local function known_buff_stacks(e, name)
+    if not e or not name or name == "" then return nil end
+    local buffs = e:get_buffs()
+    if type(buffs) ~= "table" then return nil end
     local entries, charges = 0, 0
-    for _, b in ipairs(e:get_buffs() or {}) do
+    for _, b in ipairs(buffs) do
         if b.name == name then
             entries = entries + 1
             charges = math.max(charges, tonumber(b.charges) or 0)
         end
     end
     return math.max(entries, charges)
+end
+
+local function buff_stacks(e, name)
+    return known_buff_stacks(e, name) or 0
 end
 
 local CONDITIONS = {
@@ -957,6 +1014,7 @@ local CONDITIONS = {
     { label = "Enemy distance <=", enemy = true, kind = "num", default = 30, eval = function(v, c) return c.target.distance <= v end },
     { label = "Enemy distance >=", enemy = true, kind = "num", default = 10, eval = function(v, c) return c.target.distance >= v end },
     { label = "Enemy life <= %", enemy = true, kind = "num", default = 50, eval = function(v, c) return (c.target.health_percent or 100) <= v end },
+    { label = "Target is hittable boss", enemy = true, kind = "flag", default = true, eval = function(v, c) return boss_ready(c.target) end },
     { label = "Enemies around enemy >=", enemy = true, kind = "num", default = 3, eval = function(v, c) return c.enemies_around_target() >= v end },
     { label = "Enemies around me >=", kind = "num", default = 3, eval = function(v, c) return c.enemies_around_me() >= v end },
     { label = "I have buff with stacks >=", kind = "stacks", default = "", eval = function(v, c, cond) return buff_stacks(c.me, v) >= (tonumber(cond.count) or 1) end },
@@ -1233,6 +1291,7 @@ function runner.ready(h)
 end
 
 function runner.conditions_ok(h, target)
+    if tick.boss_sequence_item == h.item then return true, nil end
     if tick.cond_ctx then tick.cond_ctx.item = h.item end
     return conditions_met(h.item.conditions, tick.cond_ctx)
 end
@@ -1272,6 +1331,8 @@ function runner.cast(h, target, location, opts)
             cast.blocked = nil
             state.cast_note = "direct"
             mark_used(item.id)
+            h.channel_target_id = tick.target_row and tick.target_row.id or nil
+            h.channel_release_at = nil
             local okc, chan = pcall(h.isChannelingSkill, h)
             if not (okc and chan) then held[key] = true end
             if location then
@@ -1306,6 +1367,8 @@ function runner.cast(h, target, location, opts)
         if ok then
             state.cast_note = "key " .. KEY_OPTIONS[k] .. " (direct: " .. tostring(why) .. ")"
             mark_used(item.id)
+            h.channel_target_id = tick.target_row and tick.target_row.id or nil
+            h.channel_release_at = nil
             cast.waiting = { id = item.id, name = item.name, item = item, pressed = true, seq = tick.seq }
             state.last_skill = (item.name or item.id) .. " (" .. KEY_OPTIONS[k] .. ")"
             return true
@@ -1891,11 +1954,53 @@ local function channeling(items)
     return nil
 end
 
+local ImpaleBoss = require("impale_boss")
+local boss_seq = nil
+
+local function impale_boss_tick(me, tw, target, eff)
+    if not boss_seq or boss_seq.id ~= target.id then boss_seq = ImpaleBoss.new(target.id) end
+    local own_stealth = known_buff_stacks(me, "stealth")
+    local shroud_stealth = known_buff_stacks(me, "shroud_stealth")
+    local despair = known_buff_stacks(target.entity, "curse_chaos_weakness")
+    local id, note = ImpaleBoss.next(boss_seq, {
+        ready = boss_ready(target),
+        impales = known_buff_stacks(target.entity, "impaled_debuff"),
+        blades = known_buff_stacks(me, "blade_vortex_counter"),
+        hp = target.health_percent,
+        hp_goal = tonumber(eff.boss_hp_goal) or 95,
+        blade_goal = tonumber(eff.boss_blade_goal) or 40,
+        stealth = (own_stealth or 0) > 0 or (shroud_stealth or 0) > 0,
+        despair = despair ~= nil and despair > 0,
+    })
+    state.status = note
+    if not id then return end
+    for _, item in ipairs(SK()) do
+        if item.id == id and item.enabled then
+            local inst = instance_for(item)
+            if not inst then state.status = note .. " (handler unavailable)"; return end
+            tick.boss_sequence_item = item
+            local ok, why = safe(inst, "canUse", tw)
+            inst.lastReason = ok and "ready" or tostring(why)
+            if ok then
+                safe(inst, "use", tw, nil)
+                if cast.waiting then boss_seq.pending_uid = item.uid end
+            else
+                state.status = note .. " (" .. tostring(why) .. ")"
+            end
+            tick.boss_sequence_item = nil
+            return
+        end
+    end
+    state.status = note .. " (missing or disabled skill: " .. id .. ")"
+end
+
 local function do_skills(me, now)
     local from = me:get_position()
     if not from then return end
     read_cds(me)
     Poe.begin_tick(me, now)
+    local inside, room_key = false, nil
+    if combat_key.on and s.pause_no_target:get() then inside, room_key = in_boss_room(me, from, now) end
     local target = nil
     if combat_key.on then
         local keep = run.combo and run.target_id or (s.sticky:get() and state.target_id or nil)
@@ -1907,7 +2012,7 @@ local function do_skills(me, now)
         local range = s.range:get()
         if reach > 0 then range = math.min(range, reach) end
         state.reach = range
-        target = pick_target(from, range, keep)
+        target = pick_target(from, range, keep, inside)
     end
     if target then
         remember_target(target)
@@ -1916,7 +2021,26 @@ local function do_skills(me, now)
     end
     if run.combo and (not target or run.target_id ~= target.id) then reset_run() end
 
+    local seq, action_name, busy = current_action(me)
+    tick.seq, tick.action_name, tick.target_row, tick.busy = seq, action_name, target, busy
     local eff = effective_rotation(target)
+    local waiting_boss = combat_key.on and target and target.boss == true and s.boss_ready:get() and not boss_ready(target)
+    local waiting_target = combat_key.on and inside and not boss_ready(target)
+    if target and target.boss == true and boss_ready(target) then
+        boss_room_cache.last_id, boss_room_cache.last_room = target.id, room_key
+    end
+    if waiting_boss or waiting_target then
+        local _, old_inst = channeling(active_items())
+        if old_inst then safe(old_inst, "stopAttacking") end
+        if next(held) ~= nil then release_all_held() end
+        if cast.waiting then release_key(cast.waiting.key); cast.waiting = nil end
+        reset_run()
+        if waiting_target and travel_key.on and s.travel_mode:get() ~= 2 and not old_inst then
+            if do_travel(now) then return end
+        end
+        state.status = "Waiting for hittable boss / life bar"
+        return
+    end
     if eff ~= current_rotation then
         if current_rotation then trace("rotation switched to " .. tostring(eff.name)) end
         current_rotation = eff
@@ -1926,8 +2050,6 @@ local function do_skills(me, now)
         rotation.repeat_uid = nil
     end
 
-    local seq, action_name, busy = current_action(me)
-    tick.seq, tick.action_name, tick.target_row, tick.busy = seq, action_name, target, busy
     local want_set = tonumber(eff.set) or 0
     if not (combat_key.on and target) and swap.from == nil then swap.for_uid = nil end
     local for_skill = type(swap.for_uid) == "number" and active_set() == swap.want
@@ -1947,6 +2069,10 @@ local function do_skills(me, now)
     local result, id, started_item = update_waiting(seq, action_name)
     if result == "started" then
         on_started(id)
+        if boss_seq and started_item and boss_seq.pending_uid == started_item.uid then
+            ImpaleBoss.started(boss_seq, id)
+            boss_seq.pending_uid = nil
+        end
         if started_item and rotation.last_item == started_item then
             rotation.done = (rotation.done or 0) + 1
             if rotation.done < (started_item.count or 1) then
@@ -1964,13 +2090,46 @@ local function do_skills(me, now)
         if result ~= "retry" then rejected = {} end
     end
 
+    -- Entry conditions and release conditions are separate: 20 impales to start,
+    -- zero to release. A failed buff read must never be interpreted as zero.
+    if result ~= "waiting" then
+        local ch_item, ch_inst = channeling(items)
+        local rule = ch_item and ch_item.channel_stop
+        if ch_item and ch_item.id == "blade_vortex" and eff.boss_impale_sequence == true and target and target.boss then
+            rule = { enabled = true, buff = "impaled_debuff", count = 0, max_seconds = rule and rule.max_seconds or 0 }
+        end
+        if type(rule) == "table" and rule.enabled == true then
+            local stop_reason = nil
+            if ch_inst.channel_target_id and (not target or target.id ~= ch_inst.channel_target_id) then
+                stop_reason = "channel target lost"
+            elseif target and target.entity and target.id == ch_inst.channel_target_id then
+                local name = clean(rule.buff)
+                local threshold = math.max(0, tonumber(rule.count) or 0)
+                local stacks = name ~= "" and known_buff_stacks(target.entity, name) or nil
+                if stacks ~= nil and stacks <= threshold then stop_reason = name .. " at " .. stacks .. " stacks" end
+            end
+            local max_seconds = tonumber(rule.max_seconds) or 0
+            if not stop_reason and max_seconds > 0 and (safe(ch_inst, "getChannelDurationMs") or 0) >= max_seconds * 1000 then
+                stop_reason = "channel time limit"
+            end
+            if stop_reason or ch_inst.channel_release_at then
+                if not ch_inst.channel_release_at or now - ch_inst.channel_release_at >= 300 then
+                    ch_inst.channel_release_at = now
+                    safe(ch_inst, "releaseSkill")
+                end
+                state.status = "Releasing " .. (ch_item.name or ch_item.id) .. ": " .. (stop_reason or "waiting for release")
+                return
+            end
+        end
+    end
     if combat_key.on then
         each_instance(items, function(inst) safe(inst, "updateTarget", tw) end)
     end
     if result == "waiting" then return end
 
     local moving = action_name ~= nil and tostring(action_name):lower():find("move", 1, true) ~= nil
-    local holding, hold_note = readied:tick(combat_key.on and tw or nil, busy == true and not moving)
+    local boss_mode = combat_key.on and tw and target.boss == true and eff.boss_impale_sequence == true and (eff.auto or 0) == 1
+    local holding, hold_note = readied:tick(not boss_mode and combat_key.on and tw or nil, busy == true and not moving)
     if holding then
         state.status = hold_note
         return
@@ -1985,6 +2144,12 @@ local function do_skills(me, now)
 
     if busy == true and action_name and not tostring(action_name):lower():find("move", 1, true) then
         state.status = "Waiting for " .. tostring(action_name) .. " to finish"
+        return
+    end
+
+    if boss_mode then
+        reset_run()
+        impale_boss_tick(me, tw, target, eff)
         return
     end
 
@@ -2191,6 +2356,8 @@ function on_tick(stage)
 end
 
 function on_area_change(area)
+    boss_room_cache = { at = -math.huge, rooms = {}, completed = {} }
+    boss_seq = nil
     tick.busy, tick.action_name = nil, nil
     bot_call("area", Bot.area_change, area)
     bot_call("pickup area", Picker.on_area)
@@ -2216,6 +2383,11 @@ function on_death()
 end
 
 function on_entity_died(e, killer)
+    if e and boss_room_cache.last_id and e:get_id() == boss_room_cache.last_id then
+        if boss_room_cache.last_room then boss_room_cache.completed[boss_room_cache.last_room] = true end
+        boss_room_cache.last_id, boss_room_cache.last_room = nil, nil
+        boss_seq = nil
+    end
     bot_call("died", Bot.on_entity_died, e)
 end
 
@@ -2456,7 +2628,9 @@ local function draw_conditions(prefix, list)
                 def = CONDITION_BY_LABEL[cond.label]
             end
             kit.same_line()
-            if def.kind == "num" then
+            if def.kind == "flag" then
+                kit.text("Required", { muted = true })
+            elseif def.kind == "num" then
                 local c2, v = kit.number(prefix .. "v" .. i, tonumber(cond.value) or def.default, { min = 0, max = def.max or 500, width = 120 })
                 if c2 then
                     cond.value = v
@@ -2664,6 +2838,28 @@ end
 local function draw_item_options(prefix, item, in_rotation)
     item.conditions = item.conditions or {}
     draw_conditions(prefix .. "c", item.conditions)
+    local inst = instance_for(item)
+    if item.channel_stop or (inst and safe(inst, "isChannelingSkill")) then
+        local rule = item.channel_stop or { enabled = false, buff = "", count = 0, max_seconds = 0 }
+        kit.field("Release channel automatically", function()
+            local changed, v = kit.switch(prefix .. "channel_stop", rule.enabled == true)
+            if changed then rule.enabled = v; item.channel_stop = rule; dirty = true end
+        end, { detail = "Releases the channel before the next rotation skill" })
+        if rule.enabled then
+            kit.field("Release when enemy buff", function()
+                local changed, v = BuffBook.picker(kit, prefix .. "channel_buff", "enemy", rule.buff or "", 190)
+                if changed then rule.buff = v; dirty = true end
+            end)
+            kit.field("Buff stacks at most", function()
+                local changed, v = kit.number(prefix .. "channel_count", tonumber(rule.count) or 0, { min = 0, max = 100 })
+                if changed then rule.count = v; dirty = true end
+            end)
+            kit.field("Maximum channel time (s)", function()
+                local changed, v = kit.number(prefix .. "channel_max", tonumber(rule.max_seconds) or 0, { min = 0, max = 120, step = 0.5, decimals = 1 })
+                if changed then rule.max_seconds = v; dirty = true end
+            end, { detail = "0 = no time limit" })
+        end
+    end
     kit.separator()
     kit.grid(2, function(i)
         if i == 1 then
