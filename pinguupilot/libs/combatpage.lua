@@ -36,6 +36,8 @@ local SAY = {
     ["My life >= %"] = function(v) return "my life is at least " .. num(v) .. "%" end,
     ["My mana <= %"] = function(v) return "my mana is at most " .. num(v) .. "%" end,
     ["My mana >= %"] = function(v) return "my mana is at least " .. num(v) .. "%" end,
+    ["My energy shield <= %"] = function(v) return "my energy shield is at most " .. num(v) .. "%" end,
+    ["My energy shield >= %"] = function(v) return "my energy shield is at least " .. num(v) .. "%" end,
     ["I have buff"] = function(v) return "I have " .. v end,
     ["I don't have buff"] = function(v) return "I don't have " .. v end,
     ["Enemy has buff"] = function(v) return "enemy has " .. v end,
