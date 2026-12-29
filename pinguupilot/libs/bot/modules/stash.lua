@@ -288,6 +288,8 @@ local function currency_tabs_of(all)
     return out
 end
 
+M.currency_tabs = currency_tabs_of
+
 local function add_free_tabs(tabs, all)
     local known = {}
     for _, t in ipairs(tabs) do known[t.record] = true end

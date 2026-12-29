@@ -16,6 +16,7 @@ local WELLS = {
     "Metadata/MiscellaneousObjects/HealingWellG3Town",
     "Metadata/MiscellaneousObjects/HealingWellG4Town",
     "Metadata/Terrain/Gallows/Act5/5_Town/Objects/A5HealingWell",
+    "Metadata/Terrain/Gallows/Act6/6_Town/Objects/A6HealingWell",
 }
 
 local st = { sends = 0 }
@@ -31,7 +32,7 @@ local function short(pool)
 end
 
 local function needs(ctx, mc)
-    if mc.flasks ~= false then
+    if mc.flasks ~= false or ctx.bot.story_on() then
         for _, f in ipairs(core.flasks.get() or {}) do
             if f.max_charges and f.charges and f.charges < f.max_charges then return true end
         end

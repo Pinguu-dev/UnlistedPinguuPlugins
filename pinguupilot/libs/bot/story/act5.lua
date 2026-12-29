@@ -116,10 +116,35 @@ local function busts(S)
         end
     end
     does[#does + 1] = { "icon", "G5_11_Bust" }
-    for i = 1, 4 do
-        if not S.flag("DominusBustHeldBefore" .. i) then does[#does + 1] = room("5_11", "KeyBustDispenser" .. i) end
-    end
+    does[#does + 1] = { "rooms", "5_11/Objects/Key_" }
     return does
+end
+
+local rung = {}
+
+local function bells_done()
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = "5_15/Objects/Bell", max_distance = 150 }) or {}) do
+        local bell = tostring(e:get_path()):match("/Bell(%u%l+)$")
+        local states = bell and e:get_state_machine()
+        if states and tonumber(states.used) == 1 then rung[bell] = true end
+    end
+    if next(rung) == nil then return false end
+    for _, bell in ipairs({ "Chance", "Alchemy", "Regal" }) do
+        if not rung[bell] and #(core.map.get_icons({ icons = { "G5_15_Bell" .. bell .. "Active" } }) or {}) > 0 then return false end
+    end
+    return true
+end
+
+local function bells(S)
+    local clicks, ways = {}, {}
+    for _, bell in ipairs({ "Chance", "Alchemy", "Regal" }) do
+        if not rung[bell] and not S.flag("Act5NobleTerraces" .. bell .. "BellUsed") then
+            clicks[#clicks + 1] = { "click", OBJ .. "5_15/Objects/Bell" .. bell }
+            ways[#ways + 1] = { "icon", "G5_15_Bell" .. bell .. "Active" }
+            ways[#ways + 1] = room("5_15", "Bell" .. bell)
+        end
+    end
+    return table.move(ways, 1, #ways, #clicks + 1, clicks)
 end
 
 local SOCKETS = {}
@@ -226,11 +251,7 @@ A.steps = {
     stage("Defeat Magnus", "G5_15", 7, { boss("TwilightOrder/TwilightOrderTenderizer/TwilightOrderTenderizer.ao", "5_15", "G5_15_BossActive") }),
     patient({
         name = "Tolling Bells", area = "G5_15", flag = "Act5NobleTerracesBellsComplete", option = "bells",
-        does = {
-            { "click", OBJ .. "5_15/Objects/BellChance" }, { "click", OBJ .. "5_15/Objects/BellAlchemy" }, { "click", OBJ .. "5_15/Objects/BellRegal" },
-            { "icon", "G5_15_BellChanceActive" }, { "icon", "G5_15_BellAlchemyActive" }, { "icon", "G5_15_BellRegalActive" },
-            room("5_15", "BellChance"), room("5_15", "BellAlchemy"), room("5_15", "BellRegal"),
-        },
+        does = bells, unless = bells_done,
     }, 420000),
     stage("Open the Sea Gate", "G5_15", 6, { { "click", OBJ .. "5_15/Objects/SeaGateLever" }, room("5_15", "SeaGateLever") }),
     stage("Speak to the Hooded One in the square", "G5_16", 4, { { "talk", NPC .. "HoodedMentorSquare", "Facing the Beast" }, { "click", ELWYN .. "ElwynianSquare" }, room("5_16", "HoodedOne") }),

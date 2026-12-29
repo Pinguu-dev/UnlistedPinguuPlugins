@@ -120,10 +120,29 @@ local function pending(name, offer, option)
     return { name = name, area = "G4_town", option = option, reward = true, when = function(S) return S.pending(offer) ~= nil end, does = { { "pending", offer } } }
 end
 
+local CHIEFTAIN_HIDDEN_MS = 10000
+local CHIEFTAIN_WAIT_MS = 45000
+local CHIEFTAIN_SEEN_MS = 3000
+local chieftain = { since = nil, goal = nil, till = 0 }
+local WITNESS_MS, WITNESS_MAX_MS = 75000, 300000
+local BOSS_ROOMS = { G4_3_2 = "4_3_2/Objects/SirenBossRoomMinimapIcon", G4_1_2 = "4_1_2/Objects/BossRoomMinimapIcon" }
+
+local function waited(since, place, S)
+    local ms = since and core.get_update_time() - since or 0
+    return ms > WITNESS_MAX_MS or ms > WITNESS_MS and S.flag("Act4HoodedMentorSummoned" .. place) == true
+end
+
 local function witness(area, place, where, seen, fight, tile)
+    local since = nil
+    local list = { { "click", SUMMON }, { "click", NPC .. "HoodedMentor" .. place .. "Summon", true }, fight, tile }
+    if BOSS_ROOMS[area] then list[5] = { "room", BOSS_ROOMS[area] } end
     return {
-        name = "Watch the Hooded One " .. where, area = area, flag = seen, unless = function(S) return S.flag(ALL_PIECES) end,
-        does = { { "click", SUMMON }, { "click", NPC .. "HoodedMentor" .. place .. "Summon", true }, fight, tile },
+        name = "Watch the Hooded One " .. where, area = area, flag = seen,
+        unless = function(S) return S.flag(ALL_PIECES) or waited(since, place, S) end,
+        does = function()
+            since = since or core.get_update_time()
+            return list
+        end,
     }
 end
 
@@ -174,7 +193,7 @@ local function krutog_piece_skipped(S)
 end
 
 local function after_cage(step)
-    local rest = step.does
+    local rest = step.does()
     step.unless = krutog_piece_skipped
     step.does = function(S)
         watch.since = watch.since or core.get_update_time()
@@ -311,6 +330,32 @@ A.moves = {
         if forest then return forest, "standing in the forest" end
         local boss = nil
         for _, form in ipairs({ "KaruiChieftainT3.ao", "KaruiChieftainT2.ao", "KaruiChieftainT1.ao" }) do boss = boss or lib.model(CHIEF .. form)[1] end
+        local now, hidden, seen = core.get_update_time(), boss ~= nil, false
+        for _, form in ipairs({ "KaruiChieftainT3.ao", "KaruiChieftainT2.ao", "KaruiChieftainT1.ao" }) do
+            for _, e in ipairs(lib.model(CHIEF .. form)) do
+                local gone = e:has_buff("hidden_monster") == true
+                hidden = hidden and gone
+                seen = seen or not gone
+            end
+        end
+        chieftain.since = hidden and (chieftain.since or now) or nil
+        chieftain.seen = seen and (chieftain.seen or now) or nil
+        if seen and now - chieftain.seen > CHIEFTAIN_SEEN_MS then chieftain.goal, chieftain.over = nil, false end
+        if chieftain.goal and now >= chieftain.till then chieftain.goal, chieftain.over = nil, true end
+        if not chieftain.over and (chieftain.goal or hidden and now - chieftain.since > CHIEFTAIN_HIDDEN_MS) then
+            local far, fy = chieftain.goal, chieftain.goal and chieftain.goal.y or -math.huge
+            for _, e in ipairs(lib.objects(CHIEF .. "objects/KaruiCaptainBossPhase2PathMarker")) do
+                local at = lib.position(e)
+                if at and at.y > fy and lib.reachable(at) then far, fy = { x = at.x, y = at.y }, at.y end
+            end
+            if far then
+                if far ~= chieftain.goal then
+                    chieftain.goal, chieftain.till = far, now + CHIEFTAIN_WAIT_MS
+                    core.log(string.format("Bot: story: following Tavakai outside to %.0f,%.0f", far.x, far.y))
+                end
+                return far, "following Tavakai outside"
+            end
+        end
         local p = boss and lib.position(boss)
         if not p or lib.reachable(p) then return nil end
         for _, door in ipairs(lib.objects(CHIEF .. "objects/KaruiCaptainBossDoorSmash")) do

@@ -521,6 +521,14 @@ end
 local EXPLORE_KEEP_MS = 45000
 local REGION_FRESH_MS = 5000
 
+local function next_frontier(from, links)
+    if links and st.floor then
+        local res = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = false })
+        if res and res.cell then return res end
+    end
+    return core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = links })
+end
+
 local function find_explore(ctx)
     if not st.terrain or ctx.now - (st.terrain_at or 0) > 30000 then
         st.terrain = ctx.area:get_terrain()
@@ -532,14 +540,15 @@ local function find_explore(ctx)
     if st.boss_approach and st.boss and not st.boss.dead then from = { x = st.boss_approach.x, y = st.boss_approach.y } end
     local fr = st.frontier
     if fr and fr.id and (st.tiles_done[fr.id] or ctx.tasks.blacklist["explore:" .. fr.id]) then fr = nil end
+    if fr and st.floor and fr.floor and fr.floor ~= st.floor then fr = nil end
     if not fr or ctx.now - (fr.at or 0) > 1500 then
         Trace.log("clear find_frontier")
         local links = Move.links_work()
-        local res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = links })
+        local res, why = next_frontier(from, links)
         if res and res.id and ctx.tasks.blacklist["explore:" .. res.id] then
             mark_tile(res.id)
             Trace.log("clear find_frontier2")
-            res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = links })
+            res, why = next_frontier(from, links)
         end
         if not res and why ~= st.frontier_why then
             st.frontier_why = why
@@ -557,7 +566,7 @@ local function find_explore(ctx)
             fr.at = ctx.now
             ctx.log_once("explore keep " .. tostring(fr.id), "Bot: keeping explore target " .. fr.cell.x .. "," .. fr.cell.y .. ", the search would turn to " .. res.cell.x .. "," .. res.cell.y)
         elseif res and res.cell then
-            fr = { id = res.id, cell = { x = res.cell.x, y = res.cell.y }, at = ctx.now, since = fr and fr.id == res.id and fr.since or ctx.now }
+            fr = { id = res.id, floor = st.floor, cell = { x = res.cell.x, y = res.cell.y }, at = ctx.now, since = fr and fr.id == res.id and fr.since or ctx.now }
         else
             fr = { at = ctx.now }
         end

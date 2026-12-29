@@ -16,7 +16,7 @@ local Bot = {}
 Bot.MODULE_FILES = {
     "story", "clear", "loot", "chests", "breakables", "shrines", "strongbox", "essence", "breach", "ritual", "expedition", "abyss", "delirium",
     "exiles", "monoliths", "remnants", "doors", "transitions", "checkpoints", "waypoints", "wildwood", "vaal", "revive", "specials", "playerhideout",
-    "questitems", "hideout", "vendor", "guildrestock", "stash", "reforge", "exchange", "merchant", "well", "omens", "vaaltemple", "device",
+    "questitems", "hideout", "flasks", "vendor", "guildrestock", "stash", "reforge", "exchange", "merchant", "well", "omens", "vaaltemple", "device",
 }
 
 Bot.STRATEGIES = {
@@ -64,7 +64,7 @@ Bot.STRATEGIES = {
 
 table.insert(Bot.STRATEGIES, {
     name = "Story",
-    text = "Plays the campaign with a new character. Acts 1 to 4 so far.",
+    text = "Plays the whole campaign with a new character, Acts 1 to 6.",
     apply = function(c)
         c.clearing.kill_rares, c.clearing.kill_nearby, c.clearing.nearby_distance = true, true, 35
         c.clearing.objectives_only, c.clearing.explore_pct, c.clearing.time_limit = false, 0, 0
@@ -73,8 +73,13 @@ table.insert(Bot.STRATEGIES, {
 
 local STORY_ALWAYS = { story = true, clear = true, doors = true, transitions = true, waypoints = true }
 local STORY_OPTIONAL = { loot = true, chests = true, breakables = true, shrines = true, checkpoints = true }
-local STORY_TOWN = { vendor = true, stash = true, well = true, questitems = true }
+local STORY_TOWN = { flasks = true, vendor = true, stash = true, well = true, questitems = true }
 local STORY_TOWN_MS = 60000
+local GUIDE_TOWN_MS = 180000
+local FROZEN_MS = 45000
+local WAKE_KEY = 0x20
+local STORY_RELOGS = 5
+local AREA_CLOSE_MS = 960000
 local PLAYER_PANELS = { "inventory", "passive_tree", "character", "skill_panel", "skill_gem_craft", "support_gem_craft", "spirit_gem_craft" }
 local PLAYER_PANEL_MS = 600000
 
@@ -1146,7 +1151,7 @@ local function story_exit(ctx)
         Bot.stop("died " .. Bot.map.deaths .. " times in " .. tostring(Bot.map.name))
         return nil
     end
-    return story.need_town(ctx) and "inventory full" or nil
+    return story.need_town(ctx)
 end
 
 local GOAL_MINUTES = { ["Breach Farmer"] = "breach_minutes", ["Abyss Farmer"] = "abyss_minutes" }
@@ -1209,14 +1214,29 @@ local EXIT_GAP_MS = 3000
 local exit_state = { bad = {}, sealed_since = nil, blocked_since = nil }
 Bot.relogging = nil
 
-local function start_relog(ctx, why)
-    if Bot.map and (Bot.map.relogs or 0) >= 1 then
+local function start_relog(ctx, why, rest_ms)
+    if Bot.map and (Bot.map.relogs or 0) >= (Bot.story_on() and STORY_RELOGS or 1) then
         Bot.stop("could not leave the map (" .. why .. ")")
         return
     end
     if Bot.map then Bot.map.relogs = (Bot.map.relogs or 0) + 1 end
-    Bot.relogging = { at = ctx.now, why = why, name = ctx.me:get_name() }
+    Bot.relogging = { at = ctx.now, why = why, name = ctx.me:get_name(), rest_ms = rest_ms }
     Bot.event("relogging: " .. why)
+end
+
+local frozen = { since = nil, x = 0, y = 0 }
+
+local function stunned_for_ever(ctx)
+    local act = ctx.me:get_action_state()
+    if not act or act.stunned ~= true or math.abs(ctx.pos.x - frozen.x) + math.abs(ctx.pos.y - frozen.y) > 2 then
+        frozen.since, frozen.x, frozen.y = nil, ctx.pos.x, ctx.pos.y
+        return false
+    end
+    frozen.since = frozen.since or ctx.now
+    if ctx.now - frozen.since < FROZEN_MS then return false end
+    frozen.since = nil
+    start_relog(ctx, "stunned for " .. FROZEN_MS / 1000 .. " s without an end")
+    return true
 end
 
 local function poll_relog(now)
@@ -1229,6 +1249,19 @@ local function poll_relog(now)
         return true
     end
     local stage = core.get_stage()
+    if r.rest_ms and stage == core.stage.CHARACTER_SELECT then
+        if not r.rest_end then
+            r.rest_end = now + r.rest_ms
+            r.ticket = nil
+            Bot.event("waiting " .. math.floor(r.rest_ms / 60000) .. " min at the character selection until the old area closes")
+        end
+        r.at = now
+        if now < r.rest_end then
+            Bot.status = "waiting for the old area to close, " .. math.ceil((r.rest_end - now) / 60000) .. " min left"
+            return true
+        end
+        r.rest_ms = nil
+    end
     if r.ticket ~= nil and stage == core.stage.CHARACTER_SELECT then
         local okP, whyP = core.login.play(type(r.ticket) == "string" and r.ticket or nil)
         Bot.status = "relogging (" .. tostring(okP and "entering" or whyP) .. ")"
@@ -1322,6 +1355,7 @@ local function town_run_possible(ctx)
     local c = ctx.cfg.clearing
     if c.town_when_full == false then return false end
     if stat(ctx.me, "disable_player_portals") >= 1 then return false end
+    if Bot.story_on() then return (Bot.map.town_runs or 0) < 4 end
     if (Bot.map.town_runs or 0) >= 2 then return false end
     local left = core.map.get_portals_left()
     return type(left) == "number" and left >= 1
@@ -1330,7 +1364,7 @@ end
 local function leave_without_portal(ctx, reason)
     local in_arena = stat(ctx.me, "in_active_boss_arena") == 1
     if not in_arena then exit_state.sealed_since = nil end
-    for _, e in ipairs(core.object_manager.get_entities({ kind = "portal", max_distance = 150 }) or {}) do
+    for _, e in ipairs(Act.portals(150)) do
         local id = e:get_id()
         if id and not exit_state.bad["p" .. id] and e:is_targetable() == true then
             local st = Act.interact(ctx, e, "exit_any_portal:" .. id, { retry_ms = 1500 })
@@ -1498,7 +1532,11 @@ end
 
 local function exit_map(ctx, reason)
     Bot.phase = "map"
-    local urgent = reason == "too many deaths" or reason == "time limit (emergency)"
+    if reason == Bot.by_id.story.STUCK_REASON and not Bot.map.resume and Bot.by_id.story.leave_fight(ctx) then
+        Bot.status = "leaving the arena to start the fight again"
+        return
+    end
+    local urgent = reason == "too many deaths" or reason == "time limit (emergency)" or reason == Bot.by_id.story.STUCK_REASON
     if not urgent and ritual_running() then
         Bot.status = "finishing the ritual before leaving"
         return
@@ -1536,10 +1574,16 @@ local function exit_map(ctx, reason)
         end
         return
     end
-    if reason == "inventory full" and not Bot.map.resume and town_run_possible(ctx) then
-        Bot.map.resume = true
-        Bot.map.town_runs = (Bot.map.town_runs or 0) + 1
-        Bot.event("inventory full, going to town and coming back")
+    local Leveling = require("bot.leveling")
+    if (reason == "inventory full" or reason == Leveling.TOWN_REASON or reason == Bot.by_id.story.STUCK_REASON) and not Bot.map.resume then
+        if town_run_possible(ctx) then
+            Bot.map.resume = true
+            Bot.map.town_runs = (Bot.map.town_runs or 0) + 1
+            Bot.event(reason .. ", going to town and coming back")
+        elseif reason == Leveling.TOWN_REASON then
+            Leveling.skip_trip()
+            return
+        end
     end
     if not Bot.map.resume then finish_map(reason) end
     local portal = Act.own_portal(ctx.me, 60)
@@ -1549,7 +1593,7 @@ local function exit_map(ctx, reason)
         Bot.status = "leaving: " .. reason .. " (" .. st .. ")"
         return
     end
-    if core.map.get_portals_left() == 0 and Bot.map.resume then
+    if not Bot.story_on() and core.map.get_portals_left() == 0 and Bot.map.resume then
         Bot.map.resume = false
         finish_map(reason)
     end
@@ -1559,6 +1603,11 @@ local function exit_map(ctx, reason)
     exit_state.asked_at = ctx.now
     if stat(ctx.me, "disable_player_portals") >= 1 or ctx.now - exit_state.asked_since > 20000 then
         Bot.map.resume = false
+        if reason == Leveling.TOWN_REASON then
+            Leveling.skip_trip()
+            Bot.event("no portal opened, going on without the trip to town")
+            return
+        end
         finish_map(reason)
         if leave_without_portal(ctx, reason) then
             exit_state.blocked_since = nil
@@ -1566,7 +1615,7 @@ local function exit_map(ctx, reason)
         end
         exit_state.blocked_since = exit_state.blocked_since or ctx.now
         if ctx.now - exit_state.blocked_since > 20000 then
-            start_relog(ctx, "no way out of the map (" .. reason .. ")")
+            start_relog(ctx, "no way out of the map (" .. reason .. ")", reason == Bot.by_id.story.STUCK_REASON and AREA_CLOSE_MS or nil)
             return
         end
         Bot.status = "no portal, no checkpoint, waiting (" .. reason .. ")"
@@ -1594,6 +1643,7 @@ local function dodge(ctx)
         end
         Bot.holding_still = false
     end
+    if Bot.story_on() and Bot.by_id.story.striking(ctx.now) then return false end
     return evade(ctx)
 end
 
@@ -1653,7 +1703,7 @@ local function map_tick(ctx)
     elseif reason == "map done" and Bot.map.waiting_at and ctx.now - Bot.map.waiting_at < 2500 then
         reason = nil
     end
-    local hostile = reason ~= nil and reason ~= "too many deaths" and reason ~= "time limit (emergency)" and (enemies_near(CLEAR_BEFORE_PORTAL) > 0 or ritual_running())
+    local hostile = reason ~= nil and reason ~= Bot.by_id.story.STUCK_REASON and reason ~= "too many deaths" and reason ~= "time limit (emergency)" and (enemies_near(CLEAR_BEFORE_PORTAL) > 0 or ritual_running())
     if reason and not hostile and not (loot_waiting and reason == "map done") then
         exit_map(ctx, reason)
         return
@@ -1720,12 +1770,33 @@ local function story_town(ctx)
     Bot.status = task.label .. (note and (": " .. note) or "") .. (st and (" [" .. st .. "]") or "")
 end
 
+local function guide_first(ctx)
+    local Leveling = require("bot.leveling")
+    if ctx.now - (visit.arrived or 0) > GUIDE_TOWN_MS or not Leveling.busy(ctx) then return false end
+    return true, Leveling.wants_room()
+end
+
+local function hand_full()
+    local c = core.cursor.get()
+    return c ~= nil and c.empty == false
+end
+
 local function town_module(ctx, m)
-    if m.scope ~= "town" or not Bot.enabled(m) or visit.done[m.id] then return false end
-    if not Bot.story_on() then return true end
+    local story = Bot.story_on()
+    local on = Bot.enabled(m)
+    if story and m.id == "well" then on = Store.module("story").refill ~= false end
+    if m.scope ~= "town" or not on or visit.done[m.id] then return false end
+    if not story then return true end
     if not STORY_TOWN[m.id] then return false end
-    if m.id ~= "well" and m.id ~= "questitems" and not visit.sorting then
-        visit.sorting = Bot.by_id.story.bag_low()
+    if m.id == "well" and Bot.enabled(Bot.by_id.flasks) and not visit.done.flasks then return false end
+    local starts = (m.id == "flasks" or m.id == "well") and not (visit.since and visit.since[m.id])
+    local sorts = m.id ~= "well" and m.id ~= "questitems" and m.id ~= "flasks" and not visit.sorting
+    if starts or sorts then
+        local waits, tidy = guide_first(ctx)
+        if core.npc.get_dialog() or hand_full() or waits and not tidy then return false end
+    end
+    if sorts then
+        visit.sorting = Bot.by_id.story.bag_low(Bot.map ~= nil and Bot.map.resume == true)
         if not visit.sorting then return false end
     end
     visit.since = visit.since or {}
@@ -1791,7 +1862,13 @@ local function town_tick(ctx)
             end
         end
     end
-    if Bot.story_on() then return story_town(ctx) end
+    if Bot.story_on() then
+        if not core.npc.get_dialog() and (guide_first(ctx) or hand_full()) then
+            Bot.status = "changing gear before going on"
+            return
+        end
+        return story_town(ctx)
+    end
     Bot.status = "waiting in " .. ctx.area:get_name()
 end
 
@@ -1806,7 +1883,7 @@ local function hub_tick(ctx)
     Bot.phase = "town"
     Bot.status = "leaving the monastery"
     if ctx.now - visit.arrived > HUB_PORTAL_MS then
-        for _, e in ipairs(core.object_manager.get_entities({ kind = "portal", max_distance = 150 }) or {}) do
+        for _, e in ipairs(Act.portals(150)) do
             if e:is_targetable() == true then
                 Act.interact(ctx, e, "hub_portal", { retry_ms = 1500, force = true })
                 Bot.status = "leaving the monastery through the portal"
@@ -1940,6 +2017,36 @@ function Bot.tick(now)
         Bot.release_dodge = false
         core.movement.set_dodge_roll_state(false)
     end
+    if Bot.running and Act.every("tmp_dump", 5000, now) then
+        local okT, errT = pcall(function()
+            local a = core.object_manager.get_current_area()
+            local me = core.object_manager.get_local_player():get_position()
+            local t = a:get_terrain()
+            local out = { "me " .. me.x .. "," .. me.y .. " region " .. tostring(t.region(math.floor(me.x), math.floor(me.y))) }
+            if not Bot.tmp_rooms then
+                Bot.tmp_rooms = {}
+                for _, r in ipairs(a:get_room_objects({ contains = "6_6_2/Objects/", limit = 400 }) or {}) do
+                    Bot.tmp_rooms[#Bot.tmp_rooms + 1] = "room " .. tostring(r.path) .. " " .. math.floor(r.x) .. "," .. math.floor(r.y) .. " region " .. tostring(t.region(math.floor(r.x), math.floor(r.y)))
+                end
+                for _, r in ipairs(a:get_room_objects({ contains = "Transition", limit = 100 }) or {}) do
+                    Bot.tmp_rooms[#Bot.tmp_rooms + 1] = "room " .. tostring(r.path) .. " " .. math.floor(r.x) .. "," .. math.floor(r.y) .. " region " .. tostring(t.region(math.floor(r.x), math.floor(r.y)))
+                end
+            end
+            for _, r in ipairs(Bot.tmp_rooms) do out[#out + 1] = r end
+            for _, l in ipairs(core.nav.get_links() or {}) do out[#out + 1] = "link " .. tostring(l.source) .. " " .. l.from.x .. "," .. l.from.y .. " > " .. l.to.x .. "," .. l.to.y end
+            for _, e in ipairs(core.object_manager.get_entities({ max_distance = 260 }) or {}) do
+                local k, p, path = e:get_kind(), e:get_position(), tostring(e:get_path())
+                local b = e:get_blockage()
+                if p and k ~= "monster" and k ~= "player" and k ~= "item" and (b or e:is_targetable() == true or path:find("/Objects/", 1, true) or k == "transition") then
+                    local s = {}
+                    for x, v in pairs(e:get_state_machine() or {}) do s[#s + 1] = tostring(x) .. "=" .. tostring(v) end
+                    out[#out + 1] = "ent " .. tostring(k) .. " " .. path .. " " .. math.floor(p.x) .. "," .. math.floor(p.y) .. " region " .. tostring(t.region(math.floor(p.x), math.floor(p.y))) .. " targ " .. tostring(e:is_targetable()) .. " block " .. tostring(b and b.enabled) .. " to " .. tostring(e:get_target_area()) .. " name " .. tostring(e:get_name()) .. " " .. table.concat(s, " ")
+                end
+            end
+            core.storage.export_file("area.txt", table.concat(out, "\n"))
+        end)
+        if not okT then core.log("Bot: tmp " .. tostring(errT)) end
+    end
     if not Bot.running then return end
     if poll_login(now) then return end
     if not Bot.relogging and core.get_stage() == core.stage.CHARACTER_SELECT and not Bot.relog_failed then
@@ -1994,6 +2101,10 @@ function Bot.tick(now)
             if Act.every("close_paused_panels", 5000, now) then
                 local r, why = core.game_ui.close_panels()
                 core.log("Bot: the game is paused for over 20 s, closing the open windows: " .. tostring(r and table.concat(r.shown or {}, ", ") or why))
+                if r and #(r.shown or {}) == 0 then
+                    local ok, whyK = core.input.press_key(WAKE_KEY)
+                    core.log("Bot: no window is open, waking the game with a key: " .. (ok and "sent" or tostring(whyK)))
+                end
             end
         end
         Bot.status = "waiting: game paused"
@@ -2022,6 +2133,7 @@ function Bot.tick(now)
     local okF, in_fog = pcall(deadly_fog, ctx)
     if not okF then log_once("deadly fog", "Bot: fog check error: " .. tostring(in_fog)) end
     if okF and in_fog then return end
+    if Bot.story_on() and stunned_for_ever(ctx) then return end
     if Bot.phase == "map" and Bot.story_on() then
         local okS, hiding, note = pcall(Bot.by_id.story.shelter, ctx)
         if not okS then log_once("story shelter", "Bot: shield check error: " .. tostring(hiding)) end
@@ -2037,7 +2149,8 @@ function Bot.tick(now)
     if Bot.phase == "map" and Bot.survive_watch(ctx) then return end
     if Bot.phase == "map" and Bot.engage_watch(ctx) then return end
     for _, m in ipairs(Bot.modules) do
-        if m.takeover and Bot.enabled(m) and (m.id == "story") == Bot.story_on() then
+        local wanted = m.id == "story"
+        if m.takeover and wanted == Bot.story_on() and (wanted or Bot.enabled(m)) then
             local okT, stT, noteT = pcall(m.takeover, ctx)
             if not Bot.running then return end
             if not okT then

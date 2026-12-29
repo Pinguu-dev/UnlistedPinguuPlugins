@@ -90,7 +90,7 @@ end
 local function nearest_exit(ctx, filter, accept)
     filter.max_distance = EXIT_RANGE
     local best, bd = nil, math.huge
-    for _, e in ipairs(core.object_manager.get_entities(filter) or {}) do
+    for _, e in ipairs(filter.kind == "portal" and ctx.act.portals(EXIT_RANGE) or core.object_manager.get_entities(filter) or {}) do
         local id = e:get_id()
         if id and not st.bad[id] and e:is_targetable() ~= false and (not accept or accept(e)) then
             local p = ctx.act.position(e)
@@ -105,7 +105,7 @@ local function return_portal(ctx)
     local me = ctx.me:get_name()
     return nearest_exit(ctx, { kind = "portal" }, function(e)
         local path = tostring(e:get_path() or "")
-        if not path:find("MultiplexPortal", 1, true) and not path:find("TownPortal", 1, true) then return false end
+        if not ctx.act.player_portal(path) then return false end
         local owner = e:get_portal_owner()
         return owner == nil or owner == "" or owner == me
     end)

@@ -1547,8 +1547,8 @@ function MAP.Simulacrum(ctx, out)
             return
         end
         local portal, pd = nil, math.huge
-        for _, e in ipairs(by_path("Metadata/MiscellaneousObjects/MultiplexPortal", { range = 1000 })) do
-            local d = dist_of(ctx, e)
+        for _, e in ipairs(ctx.act.portals(1000)) do
+            local d = ctx.act.player_portal(tostring(e:get_path())) and dist_of(ctx, e) or math.huge
             if d < pd then portal, pd = e, d end
         end
         if portal and pd >= SIM_PORTAL_RANGE then

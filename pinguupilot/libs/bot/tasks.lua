@@ -266,10 +266,34 @@ local RETURN_MS = 60000
 local STAY_MS, STAY_MAX_MS = 15000, 60000
 local STAY_FACTOR = 4
 local STAY_FAR = 60
+local LAP_MS, LAPS_MAX = 20000, 3
+local LAP_HOLD_MS, LAP_HOLD_MAX_MS = 20000, 60000
 local left = {}
+local laps = {}
 
 function Tasks.forget_returns()
-    left = {}
+    left, laps = {}, {}
+end
+
+local function note_lap(cur, best, now)
+    if cur.label == "Kill mob (nearby)" or best.label == "Kill mob (nearby)" then return end
+    local from = laps[cur.key] or { n = 0, holds = 0 }
+    from.at = now
+    laps[cur.key] = from
+    local back = laps[best.key]
+    if not back then return end
+    back.n = now - back.at < LAP_MS and back.n + 1 or 0
+    if back.n < LAPS_MAX then return end
+    back.n = 0
+    back.hold = now + math.min(LAP_HOLD_MAX_MS, LAP_HOLD_MS * 2 ^ back.holds)
+    back.holds += 1
+    core.log("Bot: going back and forth, finishing this first: " .. tostring(best.label))
+end
+
+local function holding(cur, best, now)
+    if best.label == "Kill mob (nearby)" then return false end
+    local l = laps[cur.key]
+    return l ~= nil and l.hold ~= nil and now < l.hold
 end
 
 local function staying(cur, best, now)
@@ -287,6 +311,7 @@ local function switch(cur, best, now)
             back.stay_until = now + math.min(STAY_MAX_MS, STAY_MS * 2 ^ (back.times - 1))
         end
     end
+    note_lap(cur, best, now)
     return take(best, now)
 end
 
@@ -312,7 +337,7 @@ function Tasks.choose(list)
             cur.unreachable = fresh.unreachable
         end
         local held = now - (cur.chosen_at or 0) < MIN_HOLD_MS
-        if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt) or (not held and best.score > cur.score * SWITCH_MARGIN and not staying(cur, best, now))) then return switch(cur, best, now) end
+        if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt and not holding(cur, best, now)) or (not held and not holding(cur, best, now) and best.score > cur.score * SWITCH_MARGIN and not staying(cur, best, now))) then return switch(cur, best, now) end
         return cur
     end
     return take(best, now)

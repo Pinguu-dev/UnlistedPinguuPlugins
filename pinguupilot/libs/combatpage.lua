@@ -88,6 +88,9 @@ end
 
 local function against_text(ctx, r)
     local auto = r.auto or 0
+    if r.level_from then
+        return "Story, level " .. r.level_from .. " to " .. (r.level_to or 100) .. (auto > 0 and ", " .. AGAINST[auto + 1] or "")
+    end
     local default = r.uid == ctx.config.active_rotation
     if auto > 0 then return AGAINST[auto + 1] .. (default and " and everything else" or "") end
     return default and "Everything else" or AGAINST[1]
@@ -138,6 +141,29 @@ local function rotation_settings(ctx, cur)
                 cur.auto = v - 1
                 ctx.touch()
             end
+        end)
+        kit.field("Only while leveling", function()
+            local c, v = kit.switch("rot_level" .. cur.uid, cur.level_from ~= nil)
+            if c then
+                cur.level_from, cur.level_to = v and 1 or nil, v and 100 or nil
+                ctx.touch()
+            end
+        end, { detail = "The Story bot switches to it by itself at the right level" })
+        kit.reveal("rot_levels" .. cur.uid, cur.level_from ~= nil, function()
+            kit.field("From level", function()
+                local c, v = kit.number("rot_from" .. cur.uid, cur.level_from or 1, { min = 1, max = 100 })
+                if c then
+                    cur.level_from, cur.level_to = v, math.max(v, cur.level_to or 100)
+                    ctx.touch()
+                end
+            end)
+            kit.field("To level", function()
+                local c, v = kit.number("rot_to" .. cur.uid, cur.level_to or 100, { min = 1, max = 100 })
+                if c then
+                    cur.level_to = math.max(v, cur.level_from or 1)
+                    ctx.touch()
+                end
+            end)
         end)
         kit.field("Everything else", function()
             local active = cur.uid == config.active_rotation

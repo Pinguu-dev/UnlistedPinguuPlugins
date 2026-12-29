@@ -40,7 +40,7 @@ local GROUPS = {
     { name = "In every map", ids = { "specials", "breakables", "chests", "checkpoints", "doors", "revive", "transitions", "waypoints" } },
     { name = "Between maps", ids = { "hideout", "omens", "questitems", "vaaltemple", "well" } },
 }
-local ELSEWHERE = { loot = true, clear = true, device = true, stash = true, vendor = true, exchange = true, merchant = true, guildrestock = true, reforge = true }
+local ELSEWHERE = { flasks = true, loot = true, clear = true, device = true, stash = true, vendor = true, exchange = true, merchant = true, guildrestock = true, reforge = true }
 
 C.LOOKS = LOOKS
 

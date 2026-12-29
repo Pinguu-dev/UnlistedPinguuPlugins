@@ -12,6 +12,14 @@ local ASALA_MODEL = NPC .. "MarakethMatriarch.ao"
 local MAIN = "OpenTheDesertGates"
 local ORB = "Metadata/Items/Currency/CurrencyAddEquipmentSocket"
 
+local JAMANRA = { "fight", MON .. "PerennialKing/PerennialKingHuman.ao", gone = "flying_escape" }
+local GATES = {
+    { "click", OBJ .. "2_3/Objects/SummonAsala" }, { "stay", ASALA_MODEL, 50 },
+    { "gate", "Metadata/Terrain/Doodads/Desert/Gates/KethDecoGateDoor.ao", "Metadata/Terrain/Doodads/Desert/Gates/gate_mechanism.ao" },
+    JAMANRA, { "near", OBJ .. "2_3/Objects/SandstormTitle" }, { "tile", DESERT .. "Gates/Features/boss_arena.tdt" },
+}
+local SANDSTORM = { JAMANRA, { "near", OBJ .. "2_3/Objects/SandstormTitle" }, { "room", "2_3/Objects/SandstormTitle" }, { "tile", DESERT .. "Gates/Features/boss_arena.tdt" } }
+
 local A = { act = 2, finish = "Act 2 is finished", start = "G2_1", town = "G2_town", town_flag = "Visited-G2_town", map_table = OBJ .. "2_town/Objects/MapTable" }
 
 A.links = {
@@ -136,7 +144,7 @@ A.steps = {
     },
     {
         name = "Look at the Halani Gates", area = "G2_3a", flag = "LockedGateSeen",
-        does = { { "near", OBJ .. "2_3a/Objects/LockedGateProximityTrigger" } },
+        does = { { "near", OBJ .. "2_3a/Objects/LockedGateProximityTrigger" }, { "click", ASALA, true }, { "person", "Sekhema Asala" }, { "room", "2_3a/Objects/LockedGateProximityTrigger" } },
     },
     flag_talk("Ask Risu about the gates", "DefectorQuestGiveSeen", RISU),
     flag_talk("Ask Risu for another way", "RisuRevealedTraitorsPassage", RISU),
@@ -155,12 +163,7 @@ A.steps = {
     },
     {
         name = "Open the Halani Gates", area = "G2_3", quest = MAIN, min = 21,
-        does = {
-            { "click", OBJ .. "2_3/Objects/SummonAsala" }, { "stay", ASALA_MODEL, 50 },
-            { "gate", "Metadata/Terrain/Doodads/Desert/Gates/KethDecoGateDoor.ao", "Metadata/Terrain/Doodads/Desert/Gates/gate_mechanism.ao" },
-            { "fight", MON .. "PerennialKing/PerennialKingHuman.ao", gone = "flying_escape" }, { "near", OBJ .. "2_3/Objects/SandstormTitle" },
-            { "tile", DESERT .. "Gates/Features/boss_arena.tdt" },
-        },
+        does = function(S) return S.quest(MAIN) == 21 and SANDSTORM or GATES end,
     },
     town("Tell Zarka about the sandstorm", 20, ZARKA),
     town("Speak to Asala about the horn", 19, ASALA),

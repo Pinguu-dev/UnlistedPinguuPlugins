@@ -286,7 +286,7 @@ local function find_rotation(uid)
 end
 
 local function manual_rotation()
-    return find_rotation(config.active_rotation) or config.rotations[1]
+    return require("levelrot").pick(config.rotations) or find_rotation(config.active_rotation) or config.rotations[1]
 end
 
 local own_skills = nil
@@ -311,8 +311,10 @@ local function rotation_matches(r, row)
 end
 
 local function effective_rotation(row)
+    local leveling = require("levelrot").pick(config.rotations, row, rotation_matches)
+    if leveling then return leveling end
     for _, r in ipairs(config.rotations) do
-        if rotation_matches(r, row) then return r end
+        if not r.level_from and rotation_matches(r, row) then return r end
     end
     return manual_rotation()
 end
@@ -1701,7 +1703,9 @@ local function basic_insts()
                 item = { uid = "basic:" .. id, id = id, name = entry.name or id, enabled = true, target = 1, count = 1, conditions = {}, settings = { range = CLOSE_CELLS } }
                 close.basics[id] = item
             end
-            out[#out + 1] = instance_for(item)
+            local inst = instance_for(item)
+            if inst then inst.skillId = row_key(row) or 0 end
+            out[#out + 1] = inst
         end
     end
     return out
@@ -2008,8 +2012,10 @@ Bot.pilot.strike = function(p)
     end
     for _, item in ipairs(SK()) do
         local inst = item.enabled and item.id and not readied:holder_of(item) and instance_for(item)
+        if inst then inst.skillId = key_of(item.id, item.set) end
         local types = inst and safe(inst, "getSkillObject") and safe(inst, "getSkillTypes")
-        if type(types) == "table" and types.Attack and not types.Mark and not safe(inst, "missingCharge") then
+        local passive = type(types) == "table" and (types.Persistent or types.HasReservation or types.Herald or types.Aura or types.Buff and types.OngoingSkill) or inst and inst.shortName == "Aura"
+        if type(types) == "table" and types.Attack and not types.Mark and not passive and not rejected[item.id] and not safe(inst, "missingCharge") then
             safe(inst, "useAt", at)
             if cast.waiting then return true end
         end
@@ -2024,6 +2030,14 @@ Bot.pilot.blink_travel = function()
         end
     end
     return false
+end
+Bot.pilot.ensure_level_rotations = function(guide, again)
+    local made = require("levelrot").ensure(config, guide, new_uid, again)
+    if made > 0 then
+        save()
+        core.log("Co-Pilot: added " .. made .. " leveling rotation(s) for " .. tostring(guide.name))
+    end
+    return made
 end
 Bot.pilot.out_of_reach = function() return state.out_at ~= nil and core.get_update_time() - state.out_at < 300 end
 Bot.pilot.reach = function()

@@ -291,16 +291,38 @@ end
 
 local seen_portals = {}
 
+local PORTAL_PATHS = { "TownPortal", "MultiplexPortal", "/Town_Portals/", "MiscellaneousObjects/Portals/" }
+
+function Act.player_portal(path)
+    for _, part in ipairs(PORTAL_PATHS) do
+        if path:find(part, 1, true) then return true end
+    end
+    return false
+end
+
+function Act.portals(range)
+    local out, seen = {}, {}
+    for _, filter in ipairs({ { kind = "portal", max_distance = range }, { has_type = "portal", max_distance = range } }) do
+        for _, e in ipairs(core.object_manager.get_entities(filter) or {}) do
+            local id = e:get_id()
+            if id and not seen[id] and e:get_kind() ~= "monster" then
+                seen[id] = true
+                out[#out + 1] = e
+            end
+        end
+    end
+    return out
+end
+
 function Act.own_portal(me, range)
     local name = me:get_name()
-    local list = core.object_manager.get_entities({ kind = "portal", max_distance = range or 80 })
-    if type(list) ~= "table" then return nil end
+    local list = Act.portals(range or 80)
     local best, bd = nil, math.huge
     local pos = me:get_position()
     for _, e in ipairs(list) do
         local owner = e:get_portal_owner()
         local path = tostring(e:get_path() or "")
-        local town = path:find("TownPortal", 1, true) ~= nil or path:find("MultiplexPortal", 1, true) ~= nil
+        local town = Act.player_portal(path)
         local pid = e:get_id()
         if pid and not seen_portals[pid] then
             seen_portals[pid] = true
@@ -367,9 +389,23 @@ local function stash_entity(me)
     return best
 end
 
+local stash_spots = nil
+
 function Act.open_stash(ctx)
     if core.game_ui.is_open("stash") == true then return true end
     local chest = stash_entity(ctx.me)
+    stash_spots = stash_spots or core.storage.get("stash_spots") or { G3_town = { x = 484, y = 825 } }
+    local town = ctx.area:is_town() and tostring(ctx.area:get_id()) or nil
+    if town and chest and not stash_spots[town] then
+        local p = Act.position(chest)
+        if p then
+            stash_spots[town] = { x = math.floor(p.x), y = math.floor(p.y) }
+            pcall(core.storage.set, "stash_spots", stash_spots)
+        end
+    elseif town and not chest and stash_spots[town] then
+        local spot = stash_spots[town]
+        if Move.dist(ctx.pos, spot) > 40 and Move.to(ctx, spot, "stash_spot", { near = 15 }) ~= "fail" then return false, "walking to the stash" end
+    end
     if chest then
         local st, why = Act.interact(ctx, chest, "stash", { retry_ms = 1500 })
         return false, "walking to the stash" .. (why and (" (" .. why .. ")") or "")

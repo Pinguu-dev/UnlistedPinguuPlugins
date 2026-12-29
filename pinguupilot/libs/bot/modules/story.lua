@@ -1,7 +1,9 @@
 local Move = require("bot.move")
 local Tasks = require("bot.tasks")
 local Accept = require("bot.accept")
-local ACTS = { require("bot.story.act1"), require("bot.story.act2"), require("bot.story.act3"), require("bot.story.act4"), require("bot.story.act5") }
+local Leveling = require("bot.leveling")
+local Store = require("bot.store")
+local ACTS = { require("bot.story.act1"), require("bot.story.act2"), require("bot.story.act3"), require("bot.story.act4"), require("bot.story.act5"), require("bot.story.act6") }
 
 local M = {
     id = "story",
@@ -10,7 +12,7 @@ local M = {
     scope = "map",
     text = "Plays the campaign: quests, bosses, rewards and the way between the areas.",
     defaults = {
-        enabled = true, charm = "ruby", deaths = 10, empty_bag = true, fight_distance = 0,
+        enabled = true, charm = "ruby", deaths = 10, empty_bag = true, refill = true, fight_distance = 0,
         varric = true, campsite = true, beira = true, devourer = true, areagne = true, brambleghast = true, ervig = true, ritual = true,
         dryadic = true, crowbell = true, lute = true, tools = true, gallows = true, candlemass = true,
         ring = "ruby", warcache = true, bellchest = true, balbala = true, kabala = true, offering = true, bones = true, hollow = true,
@@ -19,10 +21,15 @@ local M = {
         draught = "stone", bog_charm = "thawing",
         doomed = true, blindbeast = true, runeseeker = true, mists = true, medicine = true, ancestors = true, tribes = true, justice = true, prisoner = true, goldbells = true,
         ursea = true, waterwheel = true, veronica = true, blighted = true, den = true, doctrine = true, bells = true,
+        kaladi = true, ivory = true, watcher = true, akoya = true,
         lesson = "kaom", blessing = "life", tawhoa = "resistance", tasalio = "resistance", ngamahu = "resistance",
     },
     priorities = { { key = "story", label = "Story", default = 1.0 } },
 }
+
+for k, v in pairs(Leveling.DEFAULTS) do
+    M.defaults[k] = v
+end
 
 local WAYPOINT = "Metadata/MiscellaneousObjects/Waypoint"
 local GEMS = { "Metadata/Items/Gems/SkillGemUncut", "Metadata/Items/Gems/SupportGemUncut", "Metadata/Items/Gems/ReservationGemUncut" }
@@ -43,6 +50,15 @@ local BASE, TILE_BASE, WAY_BASE, GUARD_BASE, NOW = 300, 300, 250, 30, 1e6
 local DIALOG_IDLE_MS = 1500
 local USE_MS = 800
 local TOWN_FREE_CELLS = 12
+local BAG_CHECK_MS = 2000
+local ROOM_W, ROOM_H = 2, 3
+local MAX_BAG_RUNS = 4
+local POCKET_CELLS, POCKET_JUMP, POCKET_STEP_MS, POCKET_REST_MS = 250, 60, 2000, 120000
+local DULL_CELLS, DULL_MS = 90, 75000
+local LEFT_CELLS, LEAVE_MS, LEAVE_TRIES = 80, 5000, 3
+local GIFT_PRICE_MS = 15000
+local GIFT_MS = 2000
+local GIFT_TRIES = 5
 local RESET_EXPLORE_MS = 20000
 local HOLD_MS = 3000
 local TILE_FAILS = 2
@@ -89,6 +105,12 @@ local BARRIER_REST_MS = 30000
 local HUNT_CELLS = 120
 local TRIAL_CELLS = 80
 local ROOM_REST_MS = 60000
+local ICON_REST_MS = 600000
+local PLACE_REST_MS = 900000
+local HATCH_CELLS = 250
+local PAD_CELLS = 40
+local FRONT_MS, FRONT_STEP, GATE_MS = 20000, 12, 2000
+local LADDER_MS, LADDER_REST_MS, LADDER_FAIL_MS = 9000, 600000, 60000
 local WAIT_NEAR = 10
 local MARKER_MS = 2000
 local FOOT_MS = 1000
@@ -100,6 +122,9 @@ local PASSED_CELLS = 10
 local ARENA_CELLS = 200
 local STRIKE_CELLS = 14
 local STRIKE_MS = 300
+local STRIKE_NEAR = 9
+local STRIKING_MS = 1500
+local BARRIER_CELLS = 60
 local MOVE_NEAR = 3
 
 local quests, flags = {}, {}
@@ -741,6 +766,7 @@ function DO.marker(ctx, out, d, step)
         local id = "marker:" .. m.x .. "," .. m.y
         local cell = not m.hidden and rested(ctx, id) and spot(m, 30)
         local dist = cell and Move.dist(ctx.pos, cell) or math.huge
+        if dist <= WAIT_NEAR and #st.markers.rows > 1 then st.rest[id] = ctx.now + (d.lost and ICON_REST_MS or ROOM_REST_MS) end
         if dist > WAIT_NEAR and dist < bd then best, bd, key = cell, dist, id end
     end
     return best ~= nil and go_once(ctx, out, key, step.name, best, 6, ROOM_REST_MS)
@@ -762,6 +788,152 @@ function DO.seam(ctx, out, d, step)
     local r = room_object(ctx, d[2])
     if r then Move.bridge_seam(ctx, r) end
     return false
+end
+
+function DO.hatch(ctx, out, d, step)
+    local goal = room_object(ctx, d[3])
+    if goal and core.nav.is_reachable({ x = goal.x, y = goal.y }, 25) == true then return false end
+    local best, bd = nil, HATCH_CELLS
+    for _, e in ipairs(listed("hatch:" .. d[2], { path_contains = d[2], max_distance = HATCH_CELLS })) do
+        local p = e:is_targetable() == true and not clicked_enough(ctx, e) and ctx.act.position(e)
+        local dist = p and spot(p, 12) and Move.dist(ctx.pos, p) or math.huge
+        if dist < bd then best, bd = e, dist end
+    end
+    return best ~= nil and add_use(ctx, out, best, "Clear the way")
+end
+
+function DO.pads(ctx, out, d, step)
+    local here = Move.region(ctx.pos)
+    if not here then return false end
+    for _, pad in ipairs(d[2]) do
+        local near = core.nav.find_walkable_cell(pad.x, pad.y, PAD_CELLS)
+        if near and Move.region(near) == here then
+            for _, kind in ipairs({ "portal", "transition" }) do
+                for _, e in ipairs(listed("pads:" .. kind, { kind = kind })) do
+                    local p = ctx.act.position(e)
+                    if p and Move.dist(p, pad) <= PAD_CELLS and e:is_targetable() == true and add_use(ctx, out, e, step.name) then return true end
+                end
+            end
+            return add_goto(ctx, out, "pad:" .. pad.x .. "," .. pad.y, step.name, { x = near.x, y = near.y }, BASE)
+        end
+    end
+    return false
+end
+
+local LADDER = "Metadata/MiscellaneousObjects/Ladder"
+
+local function before_block(ctx, goal)
+    local f = st.front
+    if f and ctx.now - f.at < FRONT_MS then
+        if f.cell and Move.dist(ctx.pos, f.cell) <= 8 then f.cell = nil end
+        return f.cell
+    end
+    st.front = { at = ctx.now }
+    local path = core.nav.find_path(ctx.pos, { x = goal.x, y = goal.y }, { live_blockers = false })
+    if type(path) ~= "table" then return nil end
+    local last = nil
+    for i = 1, #path, FRONT_STEP do
+        local c = path[i]
+        if core.nav.is_reachable({ x = math.floor(c.x), y = math.floor(c.y) }, 2) ~= true then break end
+        last = c
+    end
+    if not last or Move.dist(ctx.pos, last) <= 12 then return nil end
+    core.log(string.format("Bot: story: the way is blocked behind %.0f,%.0f, going there", last.x, last.y))
+    st.front.cell = { x = last.x, y = last.y }
+    return st.front.cell
+end
+
+local function climb_to(ctx, out, goal)
+    local gate = st.gate
+    if not gate or ctx.now - gate.at > GATE_MS then
+        gate = { at = ctx.now, open = core.nav.is_reachable({ x = math.floor(goal.x), y = math.floor(goal.y) }, 25) ~= false }
+        st.gate = gate
+    end
+    if gate.open then return false end
+    local best, bd = nil, math.huge
+    local cell = nil
+    for _, e in ipairs(listed("ladders", { path_contains = "Ladder" })) do
+        local path = plain(e:get_path())
+        local p = (path:find("LadderController", 1, true) or path:find("LadderBlocker", 1, true)) and ctx.act.position(e)
+        local at = p and rested(ctx, "ladder:" .. math.floor(p.x / 10) .. "," .. math.floor(p.y / 10)) and spot(p, 25)
+        local dist = at and Move.dist(ctx.pos, p) or math.huge
+        if dist < bd then best, bd, cell = e, dist, at end
+    end
+    if not best then
+        local front = goal and before_block(ctx, goal)
+        return front ~= nil and add_goto(ctx, out, "front", "Go to what blocks the way", front, WAY_BASE)
+    end
+    if not cell then return false end
+    return add(ctx, out, { key = "climb:" .. best:get_id(), kind = "climb", label = "Climb the ladder", entity_id = best:get_id(), cell = { x = cell.x, y = cell.y } })
+end
+
+local function climb(ctx, task)
+    local e = core.object_manager.get_entity(task.entity_id)
+    local p = e and ctx.act.position(e)
+    if not p then return "done", "gone" end
+    st.climb = st.climb or {}
+    local id = "ladder:" .. math.floor(p.x / 10) .. "," .. math.floor(p.y / 10)
+    local data = st.climb[id] or {}
+    st.climb[id] = data
+    local from = data.from
+    if from and Move.dist(from, ctx.pos) > 14 and Move.dist(p, ctx.pos) > 6 then
+        st.rest[id], st.climb[id] = ctx.now + LADDER_REST_MS, nil
+        ctx.event("story: climbed the ladder")
+        ctx.bot.by_id.clear.reset_explored()
+        return "done", "up"
+    end
+    if Move.dist(ctx.pos, task.cell) > 8 and not from then
+        local res, why = Move.to(ctx, task.cell, task.key, { near = 5 })
+        if res == "fail" then return "fail", why end
+        if res ~= "arrived" then return "running", Move.status end
+    end
+    if not from then
+        data.from, data.since = { x = ctx.pos.x, y = ctx.pos.y }, ctx.now
+        from = data.from
+        core.log(string.format("Bot: story: stepping onto the ladder at %.0f,%.0f", p.x, p.y))
+    end
+    if ctx.now - data.since > LADDER_MS then
+        st.rest[id], st.climb[id] = ctx.now + LADDER_FAIL_MS, nil
+        core.log(string.format("Bot: story: the ladder at %.0f,%.0f does not take me", p.x, p.y))
+        return "fail", "the ladder does not take me"
+    end
+    local far, fd = nil, -1
+    for _, part in ipairs({ "Lower", "Upper" }) do
+        for _, x in ipairs(objects(LADDER .. part)) do
+            local q = ctx.act.position(x)
+            if q and Move.dist(q, p) < 14 and Move.dist(q, from) > fd then far, fd = q, Move.dist(q, from) end
+        end
+    end
+    if far and ctx.act.every("story_climb", 300, ctx.now) then
+        local dx, dy = far.x - from.x, far.y - from.y
+        local n = math.max(1, math.sqrt(dx * dx + dy * dy))
+        Move.urgent(ctx, { x = far.x + dx / n * 12, y = far.y + dy / n * 12 })
+    end
+    return "running", "on the ladder"
+end
+
+function DO.rooms(ctx, out, d, step)
+    st.places = st.places or {}
+    if not st.places[d[2]] then
+        local rows = ctx.area:get_room_objects({ contains = d[2], limit = 60 })
+        if type(rows) ~= "table" then return false end
+        st.places[d[2]] = rows
+    end
+    local best, bd, id = nil, math.huge, nil
+    for _, r in ipairs(st.places[d[2]]) do
+        local key = "place:" .. r.x .. "," .. r.y
+        if rested(ctx, key) and not Tasks.blacklist["story:" .. key] then
+            local cell = spot(r, 30)
+            local at = cell or r
+            local dist = Move.dist(ctx.pos, at) + (cell and 0 or 5000)
+            if cell and dist <= 12 then
+                st.rest[key] = ctx.now + PLACE_REST_MS
+            elseif dist < bd then
+                best, bd, id = { x = at.x, y = at.y }, dist, key
+            end
+        end
+    end
+    return best ~= nil and go_once(ctx, out, id, step.name, best, 8, PLACE_REST_MS)
 end
 
 function DO.room(ctx, out, d, step)
@@ -870,10 +1042,35 @@ function DO.field(ctx, out, d, step)
     return false
 end
 
+local function nearest_segment(ctx)
+    local best, bd = nil, BARRIER_CELLS
+    for _, e in ipairs(listed("barrier", { path_contains = "BarrierSegment", max_distance = BARRIER_CELLS })) do
+        local p = e:is_alive() == true and ctx.act.position(e)
+        local d = p and Move.dist(ctx.pos, p) or math.huge
+        if d < bd then best, bd = p, d end
+    end
+    return best, bd
+end
+
+function M.striking(now)
+    return st.striking ~= nil and now - st.striking < STRIKING_MS
+end
+
 local function strike(ctx, task)
     local e = core.object_manager.get_entity(task.entity_id)
     local b, p = e and e:get_blockage(), e and ctx.act.position(e)
     if not p or not (b and b.enabled) then return "done", "the force field is gone" end
+    local wall, away = nearest_segment(ctx)
+    if wall then
+        if away > STRIKE_NEAR then
+            local res, why = Move.to(ctx, wall, task.key .. ":wall", { near = STRIKE_NEAR })
+            if res == "fail" then return "fail", why end
+            if res ~= "arrived" then return "running", Move.status end
+        end
+        st.striking = ctx.now
+        if not ctx.pilot.target_id() and ctx.act.every("story_strike", STRIKE_MS, ctx.now) then ctx.pilot.strike(wall) end
+        return "running", "attacking the barrier"
+    end
     if Move.dist(ctx.pos, p) > STRIKE_CELLS then
         local res, why = Move.to(ctx, task.cell, task.key, { near = 6 })
         if res == "fail" then return "fail", why end
@@ -987,9 +1184,11 @@ function DO.blocked(ctx, out, d, step)
 end
 
 function DO.icon(ctx, out, d, step)
-    for _, i in ipairs(core.map.get_icons({ icons = { d[2] } }) or {}) do
-        local cell = spot(i, 30)
-        if cell and Move.dist(ctx.pos, cell) > 8 then return add_goto(ctx, out, "icon:" .. i.x .. "," .. i.y, step.name, cell, BASE) end
+    local icons = core.map.get_icons({ icons = { d[2] } }) or {}
+    for _, i in ipairs(icons) do
+        local cell, id = spot(i, 30), "icon:" .. math.floor(i.x) .. "," .. math.floor(i.y)
+        if cell and #icons > 1 and Move.dist(ctx.pos, cell) <= 8 then st.rest[id] = ctx.now + ICON_REST_MS end
+        if cell and Move.dist(ctx.pos, cell) > 8 and (#icons == 1 or rested(ctx, id)) then return add_goto(ctx, out, "icon:" .. i.x .. "," .. i.y, step.name, cell, BASE) end
     end
     return false
 end
@@ -1294,6 +1493,7 @@ local function walk_on(ctx, out, step, to)
         if e and e:is_targetable() == true and (not on_way or spot(ctx.act.position(e) or exit)) then return add_use(ctx, out, e, label) end
     end
     if on_way and run_list(ctx, out, step, on_way) then return true end
+    if exit and climb_to(ctx, out, exit) then return true end
     if exit then
         local e = exit.id and core.object_manager.get_entity(exit.id)
         local cell = exit.id and spot(exit, 40) or not exit.id and next_place(ctx, exit, to)
@@ -1344,23 +1544,122 @@ end
 local function need_town(ctx)
     if S.cfg.empty_bag == false or ctx.area:is_town() then return false end
     local ok, free = pcall(core.inventory.get_free_cells, "main")
-    return ok and type(free) == "number" and free == 0
+    if ok and type(free) == "number" and free == 0 then return true end
+    if ctx.act.every("story_bag", BAG_CHECK_MS, ctx.now) then
+        st.crowded = not ctx.act.has_room(ROOM_W, ROOM_H) and M.clutter() >= TOWN_FREE_CELLS
+    end
+    return st.crowded == true and bot.map ~= nil and (bot.map.resume == true or (bot.map.town_runs or 0) < MAX_BAG_RUNS)
 end
 
-function M.bag_low()
-    if S.cfg.empty_bag == false then return false end
-    local ok, free = pcall(core.inventory.get_free_cells, "main")
-    return ok and type(free) == "number" and free < TOWN_FREE_CELLS
+function M.clutter()
+    local stash = bot.by_id.stash
+    if not stash or not bot.enabled(stash) then return 0 end
+    local cells = 0
+    for _, row in ipairs(stash.to_stash(Store.module("stash"))) do cells += (row.w or 1) * (row.h or 1) end
+    return cells
 end
-M.need_town = need_town
+
+function M.bag_low(trip)
+    if S.cfg.empty_bag == false then return false end
+    if trip or Leveling.wants_room() then return true end
+    local ok, free = pcall(core.inventory.get_free_cells, "main")
+    return ok and type(free) == "number" and free < TOWN_FREE_CELLS or M.clutter() >= TOWN_FREE_CELLS
+end
+
+M.STUCK_REASON = "the boss does not wake up"
+
+local function boss_beside(ctx)
+    local step = M.current(ctx.now)
+    if not step or step.area ~= ctx.area:get_id() then return false end
+    for _, d in ipairs(does_of(step)) do
+        if d[1] == "fight" then
+            for _, e in ipairs(by_model(d[2])) do
+                local p = e:get_kind() == "monster" and e:is_alive() ~= false and e:is_hostile() ~= false and ctx.act.position(e)
+                if p and Move.dist(ctx.pos, p) < DULL_CELLS then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function dull_fight(ctx)
+    if bot.map and bot.map.resume and st.dull_go then return true end
+    if ctx.act.every("story_dull", 1000, ctx.now) then
+        local v = ctx.me:get_vitals()
+        local life = v and v.life and v.life.current or 0
+        if ctx.pilot.target_id() or life < (st.dull_life or life) or not boss_beside(ctx) then st.dull_since = nil else st.dull_since = st.dull_since or ctx.now end
+        st.dull_life = life
+        st.dull_go = st.dull_since ~= nil and ctx.now - st.dull_since > DULL_MS
+    end
+    return st.dull_go == true
+end
+
+function M.leave_fight(ctx)
+    local way = st.way_out
+    if not way then
+        way = { x = ctx.pos.x, y = ctx.pos.y, tries = 0 }
+        st.way_out = way
+    end
+    if not way.gate and Move.dist(ctx.pos, way) > LEFT_CELLS and way.tries > 0 then
+        ctx.event("story: left the arena by checkpoint, starting the fight again")
+        st.way_out, st.dull_since, st.dull_go, st.left_at = nil, nil, nil, ctx.now
+        return true
+    end
+    if not way.gate then
+        for _, e in ipairs(listed("bosscheckpoint", { path_contains = "MiscellaneousObjects/CheckpointBoss" })) do
+            local p = ctx.act.position(e)
+            local cell = p and spot(p, 12)
+            if cell and Move.dist(ctx.pos, cell) > LEFT_CELLS then way.gate = { x = cell.x, y = cell.y } end
+        end
+        if way.gate then core.log(string.format("Bot: story: walking out of the arena to %.0f,%.0f", way.gate.x, way.gate.y)) end
+    end
+    if way.gate then
+        local res = Move.to(ctx, way.gate, "leave_fight", { near = 8 })
+        if res == "arrived" then
+            ctx.event("story: out of the arena, starting the fight again")
+            st.way_out, st.dull_since, st.dull_go = nil, nil, nil
+            return true
+        end
+        if res ~= "fail" then return true end
+        way.gate = nil
+    end
+    if way.tries >= LEAVE_TRIES then return false end
+    if ctx.act.every("story_leave_fight", LEAVE_MS, ctx.now) then
+        way.tries += 1
+        local best, bd = nil, math.huge
+        for _, c in ipairs(core.checkpoints.get() or {}) do
+            local d = c.x and c.y and Move.dist(ctx.pos, c) or math.huge
+            if d > LEFT_CELLS and d < bd then best, bd = c, d end
+        end
+        local r, why = nil, "no checkpoint known"
+        if best then r, why = core.checkpoints.travel(best) end
+        core.log("Bot: story: leaving the arena by checkpoint" .. (best and string.format(" at %.0f,%.0f", best.x, best.y) or "") .. ": " .. (r and "sent" or tostring(why)))
+    end
+    return true
+end
+
+function M.need_town(ctx)
+    if dull_fight(ctx) then return M.STUCK_REASON end
+    if need_town(ctx) then return "inventory full" end
+    if Leveling.wants_town(ctx) then return Leveling.TOWN_REASON end
+    return nil
+end
 
 function M.keeps(row)
-    return row.class == "QuestItem" or tostring(row.id):find("Metadata/Items/QuestItems/", 1, true) == 1 or free_item(row, GEMS)
+    return row.class == "QuestItem" or tostring(row.id):find("Metadata/Items/QuestItems/", 1, true) == 1 or free_item(row, GEMS) or Leveling.keeps(row)
 end
 
 local function put_down(ctx)
     local c = core.cursor.get()
     if not c or c.empty ~= false or not c.item then return false end
+    if (st.arming or 0) > 0 and WEAPONS[c.item.class] and #(core.inventory.get_items("Weapon1") or {}) == 0 then
+        if ctx.act.every("story_weapon", USE_MS, ctx.now) then
+            st.arming -= 1
+            local r, why = core.inventory.place("Weapon1", 0, 0)
+            if not r then ctx.log_once("story weapon", "Bot: story: weapon not equipped: " .. tostring(why)) end
+        end
+        return true, "taking up " .. tostring(c.item.name)
+    end
     if ctx.act.every("story_place", USE_MS, ctx.now) then
         local cell = core.inventory.find_space(c.item.w or 1, c.item.h or 1, "main")
         if cell then core.inventory.place("main", cell.x, cell.y) end
@@ -1378,7 +1677,7 @@ local function equip_weapon(ctx)
         if WEAPONS[row.class] then
             if ctx.act.every("story_weapon", USE_MS, ctx.now) then
                 local r, why = core.inventory.lift("main", row)
-                if r then r, why = core.inventory.place("Weapon1", 0, 0) end
+                if r then st.arming = 3 end
                 if not r then ctx.log_once("story weapon", "Bot: story: weapon not equipped: " .. tostring(why)) end
             end
             return true, "taking up " .. tostring(row.name)
@@ -1427,6 +1726,44 @@ local function close_map(ctx)
     end
 end
 
+local function best_gift(items)
+    local best, value, missing = nil, -1, 0
+    for _, row in ipairs(items) do
+        if Leveling.keeps(row) then return row, 0 end
+        local ok, p = pcall(core.economy.get_price, row)
+        local worth = ok and type(p) == "table" and tonumber(p.exalted or p.chaos) or nil
+        if not worth then missing += 1 end
+        if (worth or 0) > value then best, value = row, worth or 0 end
+    end
+    return best, missing
+end
+
+local function take_gift(ctx, step)
+    local open = core.game_ui.is_open("purchase") == true
+    if not step.gift then
+        if st.gift and open then ctx.act.close_panels(ctx.now) end
+        st.gift = nil
+        return nil
+    end
+    if not open then return nil end
+    st.gift = st.gift or { since = ctx.now, tries = 0 }
+    local items = core.inventory.get_items("vendor") or {}
+    if #items == 0 then return "reading the gifts" end
+    local row, missing = best_gift(items)
+    if missing > 0 and ctx.now - st.gift.since < GIFT_PRICE_MS then return "looking up what the gifts are worth" end
+    if st.gift.tries >= GIFT_TRIES or not ctx.act.has_room(row.w or 1, row.h or 1) then
+        ctx.log_once("story gift", "Bot: story: the gift could not be taken, free bag cells " .. tostring(core.inventory.get_free_cells("main")))
+        ctx.act.close_panels(ctx.now)
+        return "the gift could not be taken"
+    end
+    if ctx.act.every("story_gift", GIFT_MS, ctx.now) then
+        st.gift.tries += 1
+        local r, why = core.vendor.buy(row)
+        core.log("Bot: story: taking the gift " .. tostring(row.unique_name or row.name) .. " (1 of " .. #items .. "): " .. (r and "sent" or tostring(why)))
+    end
+    return "taking " .. tostring(row.unique_name or row.name)
+end
+
 function M.takeover(ctx)
     if not bot or not bot.story_on() then return nil end
     M.refresh(ctx.mcfg(M.id))
@@ -1438,6 +1775,10 @@ function M.takeover(ctx)
         bot.stop(act().finish)
         return "done", "finished"
     end
+    local gift = take_gift(ctx, step)
+    if gift then return "running", gift end
+    local guided = Leveling.step(ctx)
+    if guided then return "running", guided end
     for _, f in ipairs({ put_down, equip_weapon }) do
         local busy, note = f(ctx)
         if busy then return "running", note end
@@ -1766,6 +2107,36 @@ local function run_hop(task, ctx)
     return "running", "using the checkpoint"
 end
 
+local function leave_pocket(ctx, out)
+    local pocket = st.pocket
+    if pocket and Move.dist(ctx.pos, pocket) > POCKET_JUMP and ctx.now - pocket.at < POCKET_STEP_MS then
+        st.pocket, st.pocket_rest = nil, ctx.now + POCKET_REST_MS
+        ctx.event("story: back out of the dead end")
+        ctx.bot.by_id.clear.reset_explored()
+        return false
+    end
+    if ctx.now < (st.pocket_rest or 0) then return false end
+    local best, bd = nil, POCKET_CELLS
+    for _, e in ipairs(listed("doors out", { kind = "transition", max_distance = POCKET_CELLS })) do
+        local t = e:is_targetable() == true and e:get_area_transition()
+        local p = t and t.disabled ~= true and t.ready ~= false and (t["local"] or t.kind == "local" or t.kind == "teleport") and ctx.act.position(e)
+        local d = p and spot(p, 15) and Move.dist(ctx.pos, p) or math.huge
+        if d < bd then best, bd = e, d end
+    end
+    if not best or not add_use(ctx, out, best, "Leave the dead end") then return false end
+    st.pocket = { x = ctx.pos.x, y = ctx.pos.y, at = ctx.now }
+    return true
+end
+
+local function when_lost(ctx, out, step)
+    if st.lost ~= step then return false end
+    for _, d in ipairs(does_of(step)) do
+        local place = type(d[2]) == "string" and d[2]:match("([^/]+/Objects/.+)$")
+        if place and d[1] ~= "room" and DO.room(ctx, out, { "room", place }, step) then return true end
+    end
+    return DO.marker(ctx, out, { "marker", lost = true }, step) == true or leave_pocket(ctx, out)
+end
+
 function M.propose(ctx, out)
     st.explore = false
     if not ctx.bot.story_on() then return end
@@ -1773,7 +2144,7 @@ function M.propose(ctx, out)
     local step = M.current(ctx.now)
     if not step then return end
     if st.step ~= step then
-        st.step, st.rewards = step, 0
+        st.step, st.rewards, st.lost = step, 0, nil
         ctx.event("story: " .. step.name)
     end
     if core.game_ui.is_open("reward") == true or core.npc.get_dialog() then
@@ -1787,13 +2158,13 @@ function M.propose(ctx, out)
     if ctx.area:get_id() ~= step.area then
         found = go(ctx, out, step)
     else
-        found = run_list(ctx, out, step, does_of(step))
+        found = run_list(ctx, out, step, does_of(step)) or when_lost(ctx, out, step)
     end
     found = hold(ctx, out, step, found)
     if found then hop(ctx, out, first) end
     st.explore = not found
     if st.explore and ctx.bot.by_id.clear.explore_exhausted() and ctx.now - st.reset_at > RESET_EXPLORE_MS then
-        st.reset_at = ctx.now
+        st.reset_at, st.lost = ctx.now, step
         ctx.bot.by_id.clear.reset_explored()
         ctx.bot.door_search = true
         ctx.event("story: everything seen here, looking again for: " .. step.name)
@@ -1949,6 +2320,7 @@ function M.run(task, ctx)
     if task.kind == "waypoint" then return use_way(ctx, task) end
     if task.kind == "caravan" then return use_caravan(ctx, task) end
     if task.kind == "strike" then return strike(ctx, task) end
+    if task.kind == "climb" then return climb(ctx, task) end
     if task.kind == "goto" then
         local res, why = Move.to(ctx, task.cell, task.key, { near = task.data.near })
         if res == "fail" then return "fail", why end

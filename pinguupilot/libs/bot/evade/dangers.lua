@@ -24,6 +24,7 @@ local AHEAD_STEP = 4
 local falling = {}
 
 local ATTACKS = { slam = true, nova = true, cone = true, beam = true }
+local DEADLY = { GACountessDreamAngelSwordBlast = true, GTCountessDreamAngelHolyBeams = true, GSCountessDreamAngelHolyBeamSmall = true }
 local RARITY = { normal = "white", white = "white", magic = "magic", rare = "rare", unique = "unique" }
 
 local at = -math.huge
@@ -98,6 +99,7 @@ end
 
 local function wanted(cfg, row)
     local k = row.kind
+    if DEADLY[row.skill or ""] and cfg.attacks ~= false then return true end
     if k == "projectile" then return cfg.projectiles ~= false end
     if k == "delayed" then return cfg.delayed ~= false end
     local basic = tostring(row.skill or ""):find("^MeleeAtAnimationSpeed") ~= nil

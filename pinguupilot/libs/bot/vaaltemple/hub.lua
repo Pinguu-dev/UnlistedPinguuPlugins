@@ -432,7 +432,7 @@ local function portals(ctx)
     local dev = core.endgame.get_map_device()
     local dev_id = dev and dev:get_id()
     local out = {}
-    for _, e in ipairs(core.object_manager.get_entities({ kind = "portal", max_distance = 120 }) or {}) do
+    for _, e in ipairs(ctx.act.portals(120)) do
         if e:get_id() ~= dev_id then out[#out + 1] = e end
     end
     return out

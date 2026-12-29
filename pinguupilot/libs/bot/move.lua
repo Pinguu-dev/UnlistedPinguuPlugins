@@ -195,6 +195,9 @@ local SEARCH_BUDGET_MS = 20
 local shut_regions = {}
 local searches = { ms = 0, n = 0, logged = -math.huge }
 local SPOT_KEEP_MS = 700
+local SPOT_COST_FACTOR, SPOT_KEEP_MAX_MS = 40, 10000
+local GOAL_RANGES = { 20, 45, 90, 150, 250 }
+local GOAL_BUDGET_MS = 150
 local SPOTS_MAX = 200
 local spots, spots_n = {}, 0
 
@@ -235,13 +238,13 @@ function Move.spot(x, y, range, force)
     local started = core.get_update_time()
     local id = x .. ":" .. y .. ":" .. range
     local known = spots[id]
-    if known and started - known.at < SPOT_KEEP_MS then return known.cell end
+    if known and started - known.at < known.keep then return known.cell end
     if not force and searches.ms > SEARCH_BUDGET_MS then return nil, "later" end
     local cell = search(x, y, range)
     local now = core.get_update_time()
     if not known then spots_n += 1 end
     if spots_n > SPOTS_MAX then spots, spots_n = {}, 1 end
-    spots[id] = { at = now, cell = cell }
+    spots[id] = { at = now, cell = cell, keep = math.clamp((now - started) * SPOT_COST_FACTOR, SPOT_KEEP_MS, SPOT_KEEP_MAX_MS) }
     searches.ms += now - started
     searches.n += 1
     if searches.ms > SEARCH_BUDGET_MS and now - searches.logged > 5000 then
@@ -290,6 +293,36 @@ end
 
 function Move.links_work()
     return dead_links() == nil
+end
+
+local SHUT_RADIUS, SHUT_MAX, SHUT_IGNORE_MS = 14, 60, 60000
+local shut = { list = {}, seen = {}, ignore_until = -math.huge }
+
+local function note_shut_thing(e, id, enabled, usable_link)
+    shut.seen[id] = true
+    local old = shut.list[id]
+    if not enabled or usable_link then
+        shut.list[id] = nil
+    elseif not old and not tostring(e:get_path()):find("Smashable", 1, true) then
+        local p = e:get_position()
+        if p then
+            shut.list[id] = { x = math.floor(p.x), y = math.floor(p.y) }
+            core.log(string.format("Bot: remembering a closed %s at %.0f,%.0f", tostring(e:get_path()):match("([^/]+)$") or "door", p.x, p.y))
+        end
+    end
+end
+
+local function shut_away(from, dest, out)
+    if core.get_update_time() < shut.ignore_until then return out, false end
+    local any = false
+    for id, s in pairs(shut.list) do
+        if not shut.seen[id] and dist(from, s) > SHUT_RADIUS + 4 and dist(dest, s) > SHUT_RADIUS + 4 and #(out or {}) < SHUT_MAX then
+            out = out or {}
+            out[#out + 1] = { x = s.x, y = s.y, radius = SHUT_RADIUS }
+            any = true
+        end
+    end
+    return out, any
 end
 
 local WALL_FIRST, WALL_GROW, WALL_MAX, WALL_GAP = 20, 6, 6, 4
@@ -399,16 +432,21 @@ local function check_pace(now, pos, cell)
     return "straight"
 end
 
+local function goal_spot(to)
+    local started = core.get_update_time()
+    for _, range in ipairs(GOAL_RANGES) do
+        local cell = Move.spot(to.x, to.y, range, true)
+        if cell then return cell end
+        if core.get_update_time() - started > GOAL_BUDGET_MS then break end
+    end
+    return core.nav.find_walkable_cell(to.x, to.y, 30) or to
+end
+
 local function request_path(from, to, key, plain)
+    local started = core.get_update_time()
     if pace then pace.ways += 1 end
     from = core.nav.find_walkable_cell(from.x, from.y, 10) or from
-    local dest = Move.spot(to.x, to.y, 20, true)
-        or Move.spot(to.x, to.y, 45, true)
-        or Move.spot(to.x, to.y, 90, true)
-        or Move.spot(to.x, to.y, 150, true)
-        or Move.spot(to.x, to.y, 250, true)
-        or core.nav.find_walkable_cell(to.x, to.y, 30)
-        or to
+    local dest = goal_spot(to)
     local okH, hop = pcall(Stairs.next, from, dest, dead_links())
     if not okH then
         core.log("Bot: stairs not readable: " .. tostring(hop))
@@ -438,6 +476,8 @@ local function request_path(from, to, key, plain)
     local opts = { replaces = job, soft_margin = WALL_MARGIN, blocked = dead_links() }
     if stuck_level > 0 and not plain then opts.live_blockers = true end
     if avoiding() then opts.avoid_danger = { cost = 3000 } end
+    local kept = false
+    if not plain then opts.blocked, kept = shut_away(from, dest, opts.blocked) end
     local around = not plain and walls_between(from, dest)
     local j, why
     if around then
@@ -451,6 +491,7 @@ local function request_path(from, to, key, plain)
     end
     if not j and tostring(why):find("goal_not_walkable", 1, true) then
         for _, r in ipairs({ 3, 6, 9, 12, 16, 20 }) do
+            if core.get_update_time() - started > 2 * GOAL_BUDGET_MS then break end
             for k = 0, 7 do
                 local a = k * math.pi / 4
                 local c = { x = math.floor(dest.x + math.cos(a) * r + 0.5), y = math.floor(dest.y + math.sin(a) * r + 0.5) }
@@ -487,9 +528,12 @@ local function request_path(from, to, key, plain)
             tostring(okS and sr), tostring(why)))
         return false, why
     end
+    if core.get_update_time() - started > GOAL_BUDGET_MS then
+        core.log(string.format("Bot: planning the way to %.0f,%.0f took %.0f ms", to.x, to.y, core.get_update_time() - started))
+    end
     job = j
     if not goal or goal.key ~= key then Move.wait_since = nil end
-    goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, live = opts.live_blockers, around = around or nil }
+    goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, live = opts.live_blockers or kept, kept = kept, around = around or nil }
     path, waypoint = nil, nil
     return true
 end
@@ -596,6 +640,7 @@ local function poll_path()
             core.log("Bot: there is no way around (" .. w .. "), trying straight on again")
             if request_path(goal.from or goal, goal, goal.key, true) then return end
         end
+        if goal and goal.kept and w ~= "stale" and w ~= "cancelled" then shut.ignore_until = core.get_update_time() + SHUT_IGNORE_MS end
         if goal and goal.live and w ~= "stale" and w ~= "cancelled" and request_path(goal.from or goal, goal, goal.key, true) then
             Move.status = "searching without live obstacles (" .. w .. ")"
             return
@@ -1443,7 +1488,9 @@ function Move.update_door_links(ctx)
     if doors.area ~= aid then
         core.nav.clear_offmesh_connections()
         doors = { at = ctx.now, links = {}, area = aid }
+        shut = { list = {}, seen = {}, ignore_until = -math.huge }
     end
+    shut.seen = {}
     local terrain = nil
     for _, e in ipairs(core.object_manager.get_entities({ has_type = "triggerable_blockage", max_distance = 250 }) or {}) do
         local id = e:get_id()
@@ -1480,6 +1527,7 @@ function Move.update_door_links(ctx)
                 d.near_since = nil
             end
         end
+        if id and okB and type(b) == "table" then note_shut_thing(e, id, b.enabled == true, doors.links[id] ~= nil and doors.links[id].link ~= nil) end
     end
 end
 
