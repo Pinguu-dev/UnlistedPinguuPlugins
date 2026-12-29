@@ -41,6 +41,8 @@ local s = {
     key_fallback = ui.checkbox{ id = "key_fallback", label = "Press the skill's key when direct casting is blocked", panel = P_GENERAL, default = true,
         tooltip = "Direct casting (core.combat.use_skill) needs the game's context. While it is refused, a skill or step with a key set is pressed with the mouse on the enemy" },
     hud = ui.checkbox{ id = "hud", label = "Show HUD panel", panel = P_GENERAL, default = true },
+    hide_paused_ui = ui.checkbox{ id = "hide_paused_ui", label = "Hide Co-Pilot and Map Bot overlays while paused or stopped", panel = P_GENERAL, default = true,
+        tooltip = "Hides both game HUDs, rotation and navigation markers while stopped, panic-paused, game-paused, on a break or paused by loss of focus. Settings and inventory locks stay available." },
     range_circle = ui.checkbox{ id = "range_circle", label = "Draw attack range around character", panel = P_GENERAL, default = false },
     target_circle = ui.checkbox{ id = "target_circle", label = "Mark current target", panel = P_GENERAL, default = true },
 
@@ -50,6 +52,8 @@ local s = {
     travel_key = ui.keybind{ id = "travel_key", label = "Travel key (movement skills to the cursor)", panel = P_KEYS, default = 0 },
     orb_key = ui.keybind{ id = "orb_key", label = "Orbwalker (hold: walk to the cursor)", panel = P_ORB, default = 0,
         tooltip = "While held the character keeps walking to the cursor; your rotation keeps casting when the combat key is on" },
+    orb_link_combat = ui.checkbox{ id="orb_link_combat", label="Combat uses Orbwalker key", panel=P_ORB, default=true },
+    orb_link_travel = ui.checkbox{ id="orb_link_travel", label="Travel uses Orbwalker key", panel=P_ORB, default=true },
     orb_roll = ui.checkbox{ id = "orb_roll", label = "Orbwalker: keep dodge rolling", panel = P_ORB, default = false },
     orb_roll_to = ui.dropdown{ id = "orb_roll_to", label = "Orbwalker: roll towards", panel = P_ORB, options = { "Cursor", "Nearest attackable enemy" }, default = 0 },
     orb_stop = ui.slider_int{ id = "orb_stop", label = "Orbwalker: stop within (cells of the cursor)", panel = P_ORB, default = 4, min = 0, max = 30 },
@@ -72,7 +76,7 @@ local s = {
     los = ui.checkbox{ id = "los", label = "Only targets in line of sight", panel = P_TARGET, default = true },
     auto_swap = ui.checkbox{ id = "auto_swap", label = "Swap weapon set for skills that belong to the other set", panel = P_GENERAL, default = true },
     debug_log = ui.checkbox{ id = "debug_log", label = "Log every cast to the runtime log (debugging)", panel = P_GENERAL, default = false },
-    attackable = ui.checkbox{ id = "attackable", label = "Skip targets that cannot be hit (invulnerable, untargetable)", panel = P_TARGET, default = true },
+    attackable = ui.checkbox{ id = "attackable", label = "Skip known no-damage targets (extra filter)", panel = P_TARGET, default = true },
     boss_ready = ui.checkbox{ id = "boss_ready", label = "Wait for a hittable boss and visible life bar", panel = P_TARGET, default = true },
     pause_no_target = ui.checkbox{ id = "pause_no_target", label = "Pause combat and automatic travel in boss rooms until the boss is ready", panel = P_TARGET, default = true },
 
@@ -259,6 +263,76 @@ PRESETS[#PRESETS + 1] = {
     end,
 }
 
+PRESETS[#PRESETS + 1] = {
+    id = "sand_cyclone_sequence_v1",
+    apply = function(cfg)
+        local function item(id, name, target, range, key)
+            local uid = cfg.next_uid
+            cfg.next_uid += 1
+            return {uid=uid, id=id, name=name, enabled=true, handlerName="SandRotationSkillHandler",
+                target=target, key=key, count=1, conditions={}, settings={range=range}, live_ready=true}
+        end
+        local function replace(name, boss)
+            local r
+            for _, candidate in ipairs(cfg.rotations) do if candidate.name == name then r=candidate; break end end
+            if not r then
+                r={name=name,uid=cfg.next_uid}; cfg.next_uid+=1; cfg.rotations[#cfg.rotations+1]=r
+            end
+            r.auto=boss and 1 or 0
+            r.set=0
+            r.boss_impale_sequence=nil
+            r.sand_sequence=true
+            r.skills={
+                item("snipers_mark","Sniper's Mark",1,80,8),
+                item("cyclone","Cyclone",3,55,4),
+                item("ancestral_cry","Ancestral Cry",2,30,9),
+                item("sandblast","Sandblast",2,30,5),
+                item("channelled_sand_scour","Sand Scour",3,24,6),
+            }
+            if not boss then r.skills[#r.skills+1]=item("rending_dash","Rending Dash",1,60,7) end
+            return r
+        end
+        local map=replace("Map Clear",false)
+        local boss=replace("Boss",true)
+        for _, r in ipairs(cfg.rotations) do if r~=map and r~=boss then r.auto=0 end end
+        cfg.active_rotation=map.uid
+    end,
+}
+
+PRESETS[#PRESETS + 1] = {
+    id="separate_mapbot_controls_v1",
+    apply=function(cfg)
+        local function clone(v)
+            if type(v)~="table" then return v end
+            local out={}; for k,x in pairs(v) do out[k]=clone(x) end; return out
+        end
+        local function copy_rotation(name,label,boss)
+            local source
+            for _, r in ipairs(cfg.rotations) do if r.name==name then source=r; break end end
+            if not source then return nil end
+            local r=clone(source)
+            r.uid=cfg.next_uid; cfg.next_uid+=1
+            r.name=label; r.mapbot_only=true; r.auto=boss and 1 or 0
+            for _, it in ipairs(r.skills or {}) do it.uid=cfg.next_uid; cfg.next_uid+=1 end
+            cfg.rotations[#cfg.rotations+1]=r
+            return r.uid
+        end
+        cfg.mapbot_rotation=copy_rotation("Map Clear","Mapbot - Mapping",false)
+        cfg.mapbot_boss_rotation=copy_rotation("Boss","Mapbot - Rare / Boss",true)
+        local travel={uid=cfg.next_uid,name="Orbwalker - Travel",auto=0,travel_only=true,skills={}}
+        cfg.next_uid+=1
+        travel.skills[1]={uid=cfg.next_uid,id="rending_dash",name="Rending Dash",enabled=true,
+            handlerName="TravelSkillHandler",key=7,target=1,count=1,conditions={},live_ready=true,
+            settings={maxRange=45,minRange=22,minGain=10,canFly=false,notNearEnemies=true,notNearEnemiesRange=20}}
+        cfg.next_uid+=1
+        cfg.rotations[#cfg.rotations+1]=travel
+        cfg.travel_rotation=travel.uid
+        s.combat_mode:set(0); s.travel_mode:set(0)
+        local orb=s.orb_key:get()
+        if orb~=0 then s.combat_key:set(orb); s.travel_key:set(orb) end
+    end,
+}
+
 config.presets = config.presets or {}
 for _, preset in ipairs(PRESETS) do
     if not config.presets[preset.id] and preset.apply then
@@ -320,7 +394,12 @@ local function find_rotation(uid)
 end
 
 local function manual_rotation()
-    return find_rotation(config.active_rotation) or config.rotations[1]
+    local r=find_rotation(config.active_rotation)
+    if r and not r.mapbot_only and not r.travel_only then return r end
+    for _, candidate in ipairs(config.rotations) do
+        if not candidate.mapbot_only and not candidate.travel_only then return candidate end
+    end
+    return config.rotations[1]
 end
 
 local own_skills = nil
@@ -345,8 +424,14 @@ local function rotation_matches(r, row)
 end
 
 local function effective_rotation(row)
+    local elite=row and (row.boss==true or row.rarity=="rare" or row.rarity=="unique")
+    if Bot.running then
+        local r=find_rotation(elite and config.mapbot_boss_rotation or config.mapbot_rotation)
+        if r then return r end
+    end
     for _, r in ipairs(config.rotations) do
-        if rotation_matches(r, row) then return r end
+        if not r.mapbot_only and not r.travel_only and
+            (rotation_matches(r,row) or (r.sand_sequence and r.auto==1 and elite)) then return r end
     end
     return manual_rotation()
 end
@@ -405,14 +490,14 @@ do
     end
 end
 
-local function update_hotkey(h, focused)
+local function update_hotkey(h, focused, override_key)
     local mode = h.mode:get()
     if mode == 2 then
         h.user = true
     elseif mode == 3 then
         h.user = false
     else
-        local vk = h.key:get()
+        local vk = override_key or h.key:get()
         local down = focused and vk ~= 0 and core.input.is_key_down(vk)
         if mode == 0 then
             h.user = down
@@ -436,7 +521,7 @@ local function check_area(area)
 end
 
 local function blocked(input)
-    local bg = s.background:get() and not s.key_fallback_only
+    local bg = (Bot.running and Bot.cfg().movement.background or not Bot.running and s.background:get()) and not s.key_fallback_only
     if not input.game_focused and not bg then return "Game not in focus" end
     if input.ui_open and not bg then return "Overlay open" end
     if input.paused then return "Paused (panic key)" end
@@ -591,13 +676,10 @@ end
 
 local function attackable(row)
     local e = row.entity
+    if Bot.encounter_blocked(row) then return false end
     if e and tostring(e:get_path() or ""):find("TormentedSpirits", 1, true) then return false end
-    if not s.attackable:get() then return true end
-    if not e then return false end
-    if e:is_alive() == false or e:is_hostile() == false then return false end
-    if e:is_targetable() ~= true then return false end
-    if e:cannot_be_damaged() == true then return false end
-    if require("bot.immune").skip(row) then return false end
+    if not require("snapshot").attackable_row(row) then return false end
+    if s.attackable:get() and require("bot.immune").skip(row) then return false end
     return true
 end
 
@@ -674,18 +756,13 @@ end
 
 local function orbwalk(now, focused)
     local vk = s.orb_key:get()
-    local down = focused and vk ~= 0 and core.input.is_key_down(vk)
+    local down = not Bot.running and focused and vk ~= 0 and core.input.is_key_down(vk)
     if not down then
         if orb.held then
             orb.held = false
             OrbMove.stop_roll()
-            OrbMove.release_all()
-            OrbMove.reset()
-            pcall(core.combat.stop_action)
-            orb.stop_again = now + 150
-        elseif orb.stop_again and now >= orb.stop_again then
+            OrbMove.stop_moving()
             orb.stop_again = nil
-            pcall(core.combat.stop_action)
         end
         return false
     end
@@ -730,7 +807,7 @@ local function pick_target(from, range, keep, boss_only)
         pack_bonus = function(row)
             local n = 0
             for _, other in ipairs(rows) do
-                if other ~= row and (other.health_percent == nil or other.health_percent > 0) then
+                if other ~= row and other.targetable ~= false and (other.health_percent == nil or other.health_percent > 0) then
                     local dx, dy = other.x - row.x, other.y - row.y
                     if dx * dx + dy * dy <= r2 then n = n + 1 end
                 end
@@ -766,6 +843,7 @@ local function pick_target(from, range, keep, boss_only)
             if value ~= nil then
                 if pack_bonus then value = value + pack_bonus(row) end
                 if keep and row.id == keep then value = value + 500 end
+                if Bot.running and Bot.phase=="map" and row.id==Bot.interaction_guard_id then value=value+100000 end
                 candidates[#candidates + 1] = { row = row, value = value }
             end
         end
@@ -1011,6 +1089,13 @@ local function cd_ready(e)
 end
 
 local function skill_ready(id, key)
+    -- Shroud resets can leave another weapon-set instance on cooldown.
+    -- Prefer the actual current skill key over a same-name inactive instance.
+    if id == "shroud" and key and key ~= 0 then
+        for _, e in ipairs(cds.now) do
+            if e.skill_id == key or e.instance_id == key then return cd_ready(e) end
+        end
+    end
     if not cd_ready(cd_entry(id, key or key_of(id))) then return false end
     for _, e in ipairs(cds.now) do
         if (e.active_skill_id == id or e.id == id) and not cd_ready(e) then return false end
@@ -1205,9 +1290,12 @@ local function press_key_on(vk, target, self_cast)
         local moved, why = core.input.mouse_move(screen.x, screen.y)
         if not moved then return false, why end
         aim.aimed_at = target.id
+        aim.ready_at = core.get_update_time()+math.random(30,60)
         return false, "aiming"
     end
+    if aim.aimed_at==target.id and core.get_update_time()<(aim.ready_at or 0) then return false,"aiming" end
     aim.aimed_at = nil
+    aim.ready_at=nil
     if hovered_id ~= target.id then
         local moved, why = core.input.mouse_move(screen.x, screen.y)
         if not moved then return false, why end
@@ -1291,6 +1379,7 @@ end
 
 local function resolve_target(h, target, location)
     if tick.boss_recovery_item == h.item then return "self" end
+    if tick.shroud_setup_item == h.item and location then return world_of(location) end
     local mode = h.item.target or 1
     if mode == 4 then return front_point(is_actor(target) and target or nil, location) end
     if mode == 5 then return away_point(is_actor(target) and target or nil, location) end
@@ -1399,11 +1488,122 @@ function runner.set_ok(h)
     return true, nil
 end
 
+-- The client's skill verdict can say true even with zero Glory. Read the
+-- exact live instance and the separate Glory tracker before each cast.
+function runner.live_ready(h)
+    local entry=catalog.by_id[h.item.id]
+    if not entry then return false,"skill missing" end
+    local ids={}
+    for _, row in ipairs(entry.rows) do if row.instance_id then ids[#ids+1]=row.instance_id end end
+    if #ids==0 then return false,"skill instance missing" end
+    local rows, why=core.skill_book.get_instances(ids)
+    if type(rows)~="table" then return false,"live skill read: "..tostring(why) end
+    local best, score, reason
+    local me=core.object_manager.get_local_player()
+    local vitals=me and me:get_vitals()
+    for _, row in ipairs(rows) do
+        local key=row.instance_id
+        local available=row.can_use==true and row.weapon_ok~=false and
+            (row.uses_left==nil and (row.cooldown_ms or 0)<=0 or row.uses_left~=nil and row.uses_left>0)
+        local mana=row.cost and row.cost.mana or 0
+        if available and mana>0 and vitals and vitals.mana and vitals.mana.current<mana then
+            available=false; reason="not enough mana ("..math.floor(vitals.mana.current).."/"..mana..")"
+        end
+        if available then
+            local points=(bar.keys[key] and 8 or 0)+(key_set(key)==active_set() and 4 or 0)+(h.item.set and key_set(key)==h.item.set and 32 or 0)
+            if not best or points>score then best,score=row,points end
+        else reason=row.reason or (row.weapon_ok==false and "wrong weapon" or reason or "cooldown / unavailable") end
+    end
+    if not best then return false,reason or "not usable" end
+    h.skillId=best.instance_id
+    h.live_observation={uses=best.uses_left,cd=best.cooldown_ms}
+    if h.item.id=="ancestral_cry" or h.item.id=="sandblast" then
+        local g=core.skill_book.get_glory(h.skillId)
+        h.live_observation.glory=g and g.amount
+        if not g or g.ready~=true then
+            return false,g and string.format("Glory %d/%d",g.amount or 0,g.required or 0) or "Glory unreadable"
+        end
+    end
+    return true
+end
+
 function runner.ready(h)
     return skill_ready(h.item.id, h.skillId)
 end
 
+function tick.loot_blocks(h, target, location)
+    local now = core.get_update_time()
+    if not Bot.running or Bot.phase ~= "map" or now >= (Bot.loot_wait_until or 0) then return false end
+    local id = h.item.id
+    if id == "shroud" then return true end
+    local types = h:getSkillTypes()
+    if id ~= "whirling_blades" and not (types and types.Movement) then return false end
+    -- A close attack remains available in an emergency, but don't dash
+    -- towards distant enemies while the loot needs time to appear.
+    local me = Poe.getLocalPlayer()
+    local origin = me and me:getLocation()
+    local at = location or (is_actor(target) and target:getLocation())
+    if not at and tick.target_row and tick.target_row.entity then
+        local p = tick.target_row.entity:get_position()
+        if p then at = Poe.Loc(p.x,p.y) end
+    end
+    if not origin or not at or origin:getDistanceXY(at) > 10 then return true end
+    if Bot.loot_origin then
+        local chest = Poe.Loc(Bot.loot_origin.x,Bot.loot_origin.y)
+        if chest:getDistanceXY(at) > 14 then return true end
+    end
+    return false
+end
+
+function tick.prison_blocks(target, location)
+    if not Bot.running or Bot.phase~="map" then return false end
+    if is_actor(target) and Bot.encounter_blocked({id=target.e:get_id(),entity=target.e}) then return true end
+    if location and not is_actor(target) then
+        local p={x=location.X or location.x,y=location.Y or location.y}
+        if p.x and p.y and require("bot.crystals").position_blocked(p) then return true end
+    end
+    return false
+end
+
+function tick.essence_blocks(h,target,location)
+    if not Bot.running or Bot.phase~="map" or not Bot.essence_focus then return false end
+    if h.item.id=="shroud" then return true end
+    local types=h:getSkillTypes()
+    if h.item.id~="whirling_blades" and not (types and types.Movement) then return false end
+    -- Let a real nearby attacker be fought, but do not dash away from
+    -- the interaction towards distant enemies or an anonymous ground aim.
+    local me=Poe.getLocalPlayer()
+    if not me or not is_actor(target) or tick.prison_blocks(target,location) then return true end
+    local at=location or target:getLocation()
+    return not at or me:getLocation():getDistanceXY(at)>12
+end
+
+-- Keep the second recovery charge in reserve until ES has recovered.
+function tick.conval_ready(item, now)
+    local es = tick.cond_ctx and tick.cond_ctx.es
+    local threshold
+    for _, cond in ipairs(item.conditions or {}) do
+        if cond.label == "My energy shield <= %" and type(cond.value) == "number" then
+            threshold = math.max(threshold or 0, cond.value)
+        end
+    end
+    if not threshold then return true end
+    if tick.conval_latched and es and es > threshold then tick.conval_latched = nil end
+    return not tick.conval_latched and now >= (tick.conval_pending_until or 0)
+end
+
 function runner.conditions_ok(h, target)
+    if h.item.id == "convalescence_active" and not tick.conval_ready(h.item, core.get_update_time()) then
+        return false, "recovery charge reserved until ES recovers"
+    end
+    if tick.prison_blocks(target,nil) or tick.essence_blocks(h,target,nil) then return false,"opening Essence" end
+    if tick.loot_blocks(h,target,nil) then return false, "waiting for container loot" end
+    if h.item.id == "whirling_blades" and core.get_update_time() < (tick.shroud_reserved_until or 0) then
+        return false, "Shroud has priority"
+    end
+    if h.item.id == "blade_vortex" and tick.target_row and tick.target_row.boss
+        and core.get_update_time() < (tick.vortex_retry_until or 0)
+        and tick.boss_sequence_item ~= h.item then return false, "rebuilding after channel release" end
     if tick.boss_sequence_item == h.item then return true, nil end
     if tick.cond_ctx then tick.cond_ctx.item = h.item end
     return conditions_met(h.item.conditions, tick.cond_ctx)
@@ -1420,6 +1620,12 @@ end
 
 function runner.cast(h, target, location, opts)
     local item = h.item
+    if item.id=="rending_dash" and not (tick.sand_dash_ready and tick.sand_dash_ready()) then return false end
+    if item.live_ready and not runner.live_ready(h) then return false end
+    if item.id=="convalescence_active" and not tick.conval_ready(item,core.get_update_time()) then return false end
+    if tick.prison_blocks(target,location) or tick.essence_blocks(h,target,location) then return false end
+    if tick.loot_blocks(h,target,location) then return false end
+    if item.id == "whirling_blades" and tick.shroud_gate and tick.shroud_gate() then return false end
     local key = h.skillId
     if item.set and active_set() ~= nil and active_set() ~= item.set then
         if s.auto_swap:get() then
@@ -1439,6 +1645,7 @@ function runner.cast(h, target, location, opts)
         if opts and opts.instant then o.path = "instant" end
         local okf, flags = pcall(h.getActionFlag, h)
         if okf and type(flags) == "number" then o.flags = flags end
+        if opts and type(opts.flags) == "number" then o.flags = opts.flags end
         local ok_call, r, err = pcall(core.combat.use_skill, key, tgt, ctx, o)
         if not ok_call then
             err = "bad_arg: " .. tostring(r)
@@ -1451,6 +1658,9 @@ function runner.cast(h, target, location, opts)
             mark_used(item.id)
             h.channel_target_id = tick.target_row and tick.target_row.id or nil
             h.channel_release_at = nil
+            h.channel_release_try = nil
+            h.channel_started_at = core.get_update_time()
+            h.channel_key = r.instance_id or key
             local okc, chan = pcall(h.isChannelingSkill, h)
             if not (okc and chan) then held[key] = true end
             if location then
@@ -1463,6 +1673,16 @@ function runner.cast(h, target, location, opts)
             end
             aims[item.uid] = nil
             cast.waiting = { key = key, set = active_set(), id = item.id, name = item.name, item = item, ticket = r.ticket, seq = tick.seq, grace = false, lockstep = r.mode == "lockstep", at = core.get_update_time(), on_entity = type(tgt) ~= "table" and tgt ~= "self" and tgt ~= nil, auto_aim = (item.target or 1) == 1 }
+            if item.live_ready then cast.waiting.sand_observation=h.live_observation end
+            if item.id=="convalescence_active" then
+                local cd=cd_entry(item.id,key)
+                cast.waiting.recovery_charges=cd and cd.uses_left
+                tick.conval_pending_until=core.get_update_time()+2000
+            end
+            if item.id == "shroud" and tick.shroud_setup_item == item then
+                cast.waiting.shroud_setup = true
+                cast.waiting.shroud_ready_before = skill_ready(item.id,key)
+            end
             state.last_skill = (item.name or item.id) .. " [" .. tostring(h.shortName) .. "]"
             state.last_uid, state.last_at = item.uid, core.get_update_time()
             return true
@@ -1487,6 +1707,9 @@ function runner.cast(h, target, location, opts)
             mark_used(item.id)
             h.channel_target_id = tick.target_row and tick.target_row.id or nil
             h.channel_release_at = nil
+            h.channel_release_try = nil
+            h.channel_started_at = core.get_update_time()
+            h.channel_key = key
             cast.waiting = { id = item.id, name = item.name, item = item, pressed = true, seq = tick.seq }
             state.last_skill = (item.name or item.id) .. " (" .. KEY_OPTIONS[k] .. ")"
             return true
@@ -1500,6 +1723,22 @@ function runner.cast(h, target, location, opts)
 end
 
 function runner.cast_key(key, target, location)
+    local recovery
+    if key and key ~= 0 then
+        for _, item in ipairs(SK()) do
+            if item.enabled and item.id == "convalescence_active" and key == key_of(item.id, item.set) then
+                recovery = item
+                if not tick.conval_ready(item, core.get_update_time()) then return false end
+                break
+            end
+        end
+    end
+    if tick.prison_blocks(target,location) then return false end
+    if Bot.running and Bot.phase=="map" and Bot.essence_focus and key and key~=0
+        and (key==key_of("whirling_blades") or key==key_of("shroud")) then return false end
+    if key and key ~= 0 and key == key_of("whirling_blades") and tick.shroud_gate and tick.shroud_gate() then return false end
+    if Bot.running and Bot.phase == "map" and core.get_update_time() < (Bot.loot_wait_until or 0)
+        and key and key ~= 0 and (key == key_of("whirling_blades") or key == key_of("shroud")) then return false end
     local ctx = core.combat.get_context({ unattended = true })
     if not ctx or not key then return false end
     local tgt = nil
@@ -1511,10 +1750,14 @@ function runner.cast_key(key, target, location)
         tgt = world_of(location)
     end
     local ok_call, r = pcall(core.combat.use_skill, key, tgt, ctx)
+    if recovery and ok_call and r ~= nil then
+        tick.conval_pending_until = core.get_update_time() + 2000
+    end
     return ok_call and r ~= nil
 end
 
 function runner.update_aim(h, target, location)
+    if tick.prison_blocks(target,location) or tick.essence_blocks(h,target,location) then return false end
     local p
     if is_actor(target) then
         p = target.e:get_world_position()
@@ -1535,7 +1778,7 @@ function runner.update_aim(h, target, location)
     if a.p and (a.p.x - p.x) ^ 2 + (a.p.y - p.y) ^ 2 <= 400 then return true end
     local ctx = core.combat.get_context({ unattended = true })
     if not ctx then return false end
-    local r = core.combat.update_action(h.skillId, { x = p.x, y = p.y, z = p.z }, ctx)
+    local r = core.combat.update_action(h.item.id=="cyclone" and (h.channel_key or h.skillId) or h.skillId, { x = p.x, y = p.y, z = p.z }, ctx)
     if not r then return false end
     a.p = p
     a.ticket = r.ticket
@@ -1547,8 +1790,9 @@ function runner.stop(h)
 end
 
 function runner.release(h)
-    local r = core.combat.release_skill(h.skillId)
-    if not r then core.combat.stop_action({ skill = h.skillId }) end
+    local key = h.channel_key or h.skillId
+    local r = core.combat.release_skill(key)
+    if not r or r.sent == false then core.combat.stop_action({ skill = key, queued = true }) end
 end
 
 function runner.note(h, text)
@@ -1631,6 +1875,7 @@ end
 local NO_COMBOS = {}
 
 local function active_combos()
+    if (current_rotation or manual_rotation()).sand_sequence then return NO_COMBOS end
     return s.use_combos:get() and config.combos or NO_COMBOS
 end
 
@@ -1684,9 +1929,44 @@ local function update_waiting(seq, action_name)
     local w = cast.waiting
     if not w then return "idle" end
     local seq_moved = seq ~= nil and w.seq ~= nil and seq ~= w.seq
-    local started = seq_moved and action_is(action_name, w.id, w.name)
+    local started = (seq_moved or (w.id == "blade_vortex" and w.at and core.get_update_time() - w.at >= 200))
+        and action_is(action_name, w.id, w.name)
+    if not started and w.shroud_setup and w.shroud_ready_before then
+        -- Shroud is short enough to finish between receipt samples. The
+        -- actual charge consumption or newly acquired stealth is evidence
+        -- of a cast even when the action sequence has already moved on.
+        for _, e in ipairs(cds.now) do
+            if (e.skill_id == w.key or e.instance_id == w.key) and not cd_ready(e) then started=true; break end
+        end
+        if not started and tick.cond_ctx and tick.cond_ctx.me then
+            local me=tick.cond_ctx.me
+            started=(known_buff_stacks(me,"stealth") or 0)>0 or (known_buff_stacks(me,"shroud_stealth") or 0)>0
+        end
+    end
+    if not started and w.id=="convalescence_active" and w.recovery_charges~=nil then
+        local cd=cd_entry(w.id,w.key)
+        if cd and cd.uses_left~=nil and cd.uses_left<w.recovery_charges then started=true end
+    end
+    if not started and w.sand_observation and w.key then
+        local before=w.sand_observation
+        local live=core.skill_book.get_instances({w.key})
+        for _, row in ipairs(live or {}) do
+            if row.instance_id==w.key then
+                if before.uses~=nil and row.uses_left~=nil and row.uses_left<before.uses then started=true end
+                if (before.cd or 0)<=0 and (row.cooldown_ms or 0)>0 then started=true end
+            end
+        end
+        if not started and before.glory and before.glory>0 then
+            local g=core.skill_book.get_glory(w.key)
+            if g and g.amount~=nil and g.amount<before.glory then started=true end
+        end
+    end
     if w.server_wait and not started then
         if seq_moved then
+            if w.sand_observation and core.get_update_time()-(w.at or 0)<650 then return "waiting" end
+            -- Short Shroud animations sometimes end between samples. Give
+            -- the live charge/stealth reading a short confirmation window.
+            if w.id=="shroud" and core.get_update_time()-(w.at or 0)<450 then return "waiting" end
             trace("receipt " .. tostring(w.id) .. " replaced by " .. tostring(action_name))
             cast.waiting = nil
             release_key(w.key)
@@ -1963,7 +2243,12 @@ local function rotation_tick(tw)
         if item.enabled and item.id and not holder then
             local inst = instance_for(item)
             if inst then
-                local ok, why = safe(inst, "canUse", tw)
+                local setup = item.id == "shroud" and tw ~= nil
+                local ok, why
+                if setup then
+                    if core.get_update_time() < math.max(tick.shroud_retry or 0,tick.shroud_defer_until or 0) then ok, why = false, "Shroud retry delay"
+                    else ok, why = tick.shroud_setup(inst, tw) end
+                else ok, why = safe(inst, "canUse", tw) end
                 if ok and rejected[item.id] then ok, why = false, "ignored by the server, trying the next skill" end
                 if ok and swap.stay and item.set and item.set ~= active_set() then ok, why = false, "staying on the current weapon set" end
                 if ok and Bot.striking() then
@@ -1979,7 +2264,10 @@ local function rotation_tick(tw)
                 inst.lastReason = ok and "ready" or tostring(why)
                 if ok then
                     swap.stay = false
-                    safe(inst, "use", tw, nil)
+                    if setup then
+                        tick.shroud_retry = core.get_update_time() + 350
+                        tick.cast_shroud(inst)
+                    else safe(inst, "use", tw, nil) end
                     if rotation_hold then
                         rotation_hold = false
                         return
@@ -2034,6 +2322,7 @@ end
 local path = { at = -math.huge, dest = nil, from = nil, locs = nil, costs = nil }
 
 local function do_travel(now)
+    if Bot.running then return false end
     local dest = Poe.getCursorLocation()
     local me = Poe.getLocalPlayer()
     if not dest or not me then return false end
@@ -2042,11 +2331,13 @@ local function do_travel(now)
         path.locs, path.costs = Travel.buildPath(dest)
         path.at, path.dest, path.from = now, dest, pLoc
     end
-    for _, item in ipairs(SK()) do
+    local travel=find_rotation(config.travel_rotation)
+    for _, item in ipairs(travel and travel.skills or SK()) do
         if item.enabled and item.id then
             local inst = instance_for(item)
+            if inst then inst.skillId=key_of(item.id,item.set) end
             if inst and safe(inst, "needsPathfinding") then
-                if safe(inst, "travel", dest, path.locs or { dest }, path.costs or { 0 }) then
+                if safe(inst, "travel", dest, path.locs or { dest }, path.costs or { 0 }) and cast.waiting then
                     state.status = "Travel: " .. (item.name or item.id) .. " [" .. tostring(inst.shortName) .. "]"
                     return true
                 end
@@ -2065,8 +2356,15 @@ end
 local function channeling(items)
     for _, item in ipairs(items) do
         local inst = instance_for(item)
-        if inst and inst.thisActionInitiatedByThis and safe(inst, "isChannelingSkill") and safe(inst, "isCurrentAction") then
-            return item, inst
+        if inst then
+            local current = safe(inst, "isCurrentAction")
+            if current and ((inst.thisActionInitiatedByThis and safe(inst, "isChannelingSkill"))
+                or ((item.id == "blade_vortex" or item.id == "cyclone") and inst.channel_started_at)) then
+                return item, inst
+            end
+            if not current and inst.channel_started_at and core.get_update_time() - inst.channel_started_at > 1500 then
+                inst.channel_started_at = nil
+            end
         end
     end
     return nil
@@ -2082,7 +2380,7 @@ local function boss_recovery_ready(target, eff, now)
         or not tick.cond_ctx or tick.cond_ctx.es == nil
         or now < (tick.boss_recovery_retry_at or 0) then return nil end
     for _, item in ipairs(SK()) do
-        if item.enabled and item.id == "convalescence_active" and not rejected[item.id] then
+        if item.enabled and item.id == "convalescence_active" and not rejected[item.id] and tick.conval_ready(item, now) then
             local has_es_rule = false
             for _, cond in ipairs(item.conditions or {}) do
                 if cond.label == "My energy shield <= %" and type(cond.value) == "number"
@@ -2103,39 +2401,146 @@ local function boss_recovery_ready(target, eff, now)
     return nil
 end
 
-function tick.shroud_priority(me, tw, now)
-    if not tw or now < (tick.shroud_retry or 0) or rejected.shroud then return false end
+function tick.shroud_candidate(me, tw, now)
+    if not tw then return nil end
+    if Bot.running and Bot.phase=="map" and Bot.essence_focus then return nil end
+    if Bot.running and Bot.phase == "map" and now < (Bot.loot_wait_until or 0) then return nil end
     local a,b=known_buff_stacks(me,"stealth"),known_buff_stacks(me,"shroud_stealth")
-    if a==nil or b==nil or a>0 or b>0 then return false end
+    if a==nil or b==nil or a>0 or b>0 then
+        tick.shroud_window_at=nil
+        return nil
+    end
     local whirling=false
     for _,item in ipairs(SK()) do if item.enabled and item.id=="whirling_blades" then whirling=true; break end end
-    if not whirling then return false end
-    if tick.target_row and tick.target_row.boss then
-        local n=known_buff_stacks(tick.target_row.entity,"impaled_debuff")
-        if n~=nil and n>=20 then
-            for _,item in ipairs(SK()) do if item.enabled and item.id=="blade_vortex" then return false end end
-        end
-    end
+    if not whirling then return nil end
     for _,item in ipairs(SK()) do
         if item.enabled and item.id=="shroud" then
             local inst=instance_for(item)
-            local ok=inst and safe(inst,"canUse",tw)
+            -- Reserve the cast slot from actual readiness first. A failed
+            -- landing search must not give Whirling Blades a new slot
+            -- immediately; try another safe setup in the bounded window.
+            if inst then inst.skillId=key_of(item.id,item.set) end
+            local ready=inst and inst.skillId and inst.skillId~=0 and skill_ready(item.id,inst.skillId)
+            -- A newly available charge (including a reset) cancels any
+            -- leftover bounded retry delay from the preceding cast.
+            if tick.shroud_was_ready==false and ready then
+                tick.shroud_defer_until=nil
+                tick.shroud_retry=nil
+                tick.shroud_window_at=nil
+            end
+            tick.shroud_was_ready=ready==true
+            if now < (tick.shroud_defer_until or 0) then return nil end
+            local ok, why=false,"handler unavailable"
+            if inst and inst.skillId and inst.skillId~=0 then ok,why=safe(inst,"baseCanUse",tw) end
             if ok then
-                safe(inst,"use",tw,nil)
-                tick.shroud_retry=now+500
-                if cast.waiting then state.status="Priority: Shroud before Whirling Blades"; return true end
+                return inst
+            else
+                if inst then inst.lastReason=tostring(why) end
+                if inst and inst.skillId and inst.skillId~=0 and skill_ready(item.id,inst.skillId) then
+                    tick.shroud_note(now,why or "not usable")
+                end
             end
         end
+    end
+    tick.shroud_window_at=nil
+    return nil
+end
+
+function tick.shroud_note(now,why)
+    if now-(tick.shroud_logged_at or -math.huge)>=2000 then
+        tick.shroud_logged_at=now
+        core.log("Co-Pilot: Shroud priority: "..tostring(why))
+    end
+end
+
+function tick.shroud_priority(me, tw, now)
+    local inst = tick.shroud_candidate(me, tw, now)
+    if not inst then tick.shroud_reserved_until=nil; tick.shroud_window_at=nil; return false end
+    -- Give Shroud a short exclusive retry window starting at the first
+    -- available cast slot. Never hold combat indefinitely for a refusal.
+    tick.shroud_window_at=tick.shroud_window_at or now
+    if now-tick.shroud_window_at>=1000 then
+        tick.shroud_window_at=nil
+        tick.shroud_reserved_until=nil
+        tick.shroud_defer_until=now+300
+        tick.shroud_note(now,"setup retry window expired; continuing rotation")
+        return false
+    end
+    tick.shroud_reserved_until = now + 1200
+    if now<(tick.shroud_retry or 0) then
+        state.status="Priority: waiting for Shroud retry"
+        return true
+    end
+    local ok,why=tick.shroud_setup(inst,tw)
+    tick.shroud_retry = now + 100
+    if ok and tick.cast_shroud(inst) then
+        tick.shroud_retry = now + 150
+        state.status = "Priority: Shroud before Whirling Blades"
+        return true
+    end
+    tick.shroud_note(now,ok and (cast.blocked or "cast refused") or (why or "no safe setup"))
+    state.status="Priority: retrying Shroud"
+    return true
+end
+
+function tick.shroud_setup(inst, tw)
+    if not inst then return false, "handler unavailable" end
+    local H = require("handlers.custom.ShroudSkillHandler")
+    local ok, ready, why = pcall(H.canUseSetup, inst, tw)
+    if not ok then return false, tostring(ready) end
+    return ready, why
+end
+
+function tick.cast_shroud(inst)
+    local spot = inst.setupSpot
+    inst.setupSpot = nil
+    if not spot then return false end
+    -- Explicit safe ground point, even if the generic handler would use the
+    -- target's position. Use the dedicated Shroud action flags.
+    tick.shroud_setup_item = inst.item
+    local ok, sent = pcall(runner.cast, inst, nil, spot, { flags = 0x0400 })
+    tick.shroud_setup_item = nil
+    if ok and sent then safe(inst, "onUse"); return true end
+    return false
+end
+
+function tick.shroud_gate()
+    local now = core.get_update_time()
+    if Bot.running and Bot.phase=="map" and (Bot.essence_focus or now<(Bot.loot_wait_until or 0)) then
+        tick.shroud_reserved_until=nil
+        tick.shroud_window_at=nil
+        return false
+    end
+    if action_is(tick.action_name,"blade_vortex","Blade Vortex") then return false end
+    if now < (tick.shroud_reserved_until or 0) then return true end
+    -- The map bot runs before the combat rotation and can issue a strike
+    -- directly. Check the live cooldown again at that last send boundary.
+    if not combat_key.on or not tick.target_row or not tick.cond_ctx
+        or now - (tick.context_at or -math.huge) > 500 then return false end
+    local me = core.object_manager.get_local_player()
+    local row = tick.target_row
+    if not me or not row.entity or not row.entity:is_valid() or not row.entity:is_alive() then return false end
+    read_cds(me)
+    local tw = Poe.wrap(row.entity,row)
+    if tick.shroud_candidate(me,tw,now) then
+        tick.shroud_reserved_until = now + 1200
+        return true
     end
     return false
 end
 
-local function impale_boss_tick(me, tw, target, eff)
-    if not boss_seq or boss_seq.id ~= target.id then boss_seq = ImpaleBoss.new(target.id) end
+function tick.boss_frame(me, target, eff)
     local own_stealth = known_buff_stacks(me, "stealth")
     local shroud_stealth = known_buff_stacks(me, "shroud_stealth")
     local despair = known_buff_stacks(target.entity, "curse_chaos_weakness")
-    local decay_ready = true
+    local decay_ready, shroud_ready = true, false
+    for _, it in ipairs(SK()) do
+        if it.enabled and it.id == "shroud" then
+            local key = key_of(it.id,it.set)
+            shroud_ready = key ~= 0 and skill_ready(it.id,key)
+            break
+        end
+    end
     for _, it in ipairs(SK()) do
         if it.enabled and it.id == "herald_of_chayula_active" then
             for _, cond in ipairs(it.conditions or {}) do
@@ -2147,7 +2552,7 @@ local function impale_boss_tick(me, tw, target, eff)
             break
         end
     end
-    local id, note = ImpaleBoss.next(boss_seq, {
+    return {
         decay_ready = decay_ready,
         ready = boss_ready(target),
         impales = known_buff_stacks(target.entity, "impaled_debuff"),
@@ -2157,7 +2562,283 @@ local function impale_boss_tick(me, tw, target, eff)
         blade_goal = tonumber(eff.boss_blade_goal) or 40,
         stealth = (own_stealth or 0) > 0 or (shroud_stealth or 0) > 0,
         despair = despair ~= nil and despair > 0,
-    })
+        shroud_ready = shroud_ready,
+    }
+end
+
+function tick.release_channel(inst, now)
+    if not inst.channel_release_at then inst.channel_release_at = now end
+    if now - (inst.channel_release_try or -math.huge) < 300 then return end
+    inst.channel_release_try = now
+    safe(inst, "releaseSkill")
+    if now - inst.channel_release_at >= 650 then
+        core.combat.stop_action({ skill = inst.channel_key or inst.skillId, queued = true })
+    end
+end
+
+-- A confirmed action advances the setup. Unavailable conditional attacks
+-- are remembered and retried once their actual resource gate opens.
+tick.sand = {}
+tick.sand_needs_open=true
+tick.sand_setup={}
+function tick.sand_state(eff,target,now)
+    local q=tick.sand
+    local boss=(eff.auto or 0)==1 or (target and (target.boss==true or target.rarity=="rare" or target.rarity=="unique"))
+    if q.uid~=eff.uid or (boss and target and q.target~=target.id)
+        or (q.last and now-q.last>12000) then
+        q={uid=eff.uid,target=target and target.id,step=1,pending={},retry={},boss=boss}
+        local me=core.object_manager.get_local_player()
+        local remaining=me and tick.sand_buff and tick.sand_buff(me)
+        if remaining and remaining>=5 then q.step=6 end
+        if tick.sand_setup.blast_due and (not remaining or remaining<5) then q.pending.sandblast=true end
+        tick.sand=q
+    end
+    if target then q.target=target.id; q.last=now end
+    return q
+end
+
+function tick.sand_buff(me)
+    local buffs=me:get_buffs()
+    if type(buffs)~="table" then return nil end
+    local remaining=0
+    for _, b in ipairs(buffs) do
+        local label=tostring(b.name or ""):lower()
+        local visual=tostring(b.buff_visual or ""):lower()
+        local display=tostring(b.display_name or b.definition_name or ""):lower()
+        local linked=b.skill_instance_id
+        local blast=catalog.by_id.sandblast
+        local by_skill=false
+        for _, row in ipairs(blast and blast.rows or {}) do
+            if linked and linked==row.instance_id then by_skill=true; break end
+        end
+        if by_skill or label=="sand_vortex" or visual=="sand_vortex" or label=="sandblast" or label:find("sand_disk",1,true) or label:find("sandblast",1,true)
+            or visual:find("sandblast",1,true) or visual:find("sand_disk",1,true)
+            or display:find("sand disk",1,true) or display:find("sandblast",1,true) then
+            local t=tonumber(b.time_left)
+            if t and t<math.huge then remaining=math.max(remaining,t) end
+        end
+    end
+    return remaining
+end
+
+-- This is a shared disk lifecycle, not tied to a particular target or rotation.
+function tick.sand_frenzy(me)
+    local n=0
+    for _, b in ipairs(me and me:get_buffs() or {}) do
+        if tostring(b.name or ""):lower()=="frenzy_charge" then
+            n+=tonumber(b.stacks or b.stack_count or b.count or b.charges) or 1
+        end
+    end
+    return n
+end
+
+function tick.sand_monitor(me,now)
+    local s=tick.sand_setup
+    local remaining=tick.sand_buff(me)
+    if remaining==nil then return nil end
+    if remaining<5 and (not s.blast_at or now-s.blast_at>1600) then
+        s.primed=false; s.scour_confirmed=false; s.scour_due=false
+    elseif remaining>=5 then
+        s.blast_due=false
+        if s.scour_confirmed and remaining>=68 and not s.primed then
+            s.primed=true; s.scour_due=false
+            core.log("Co-Pilot: Sandblast + Scour ready for mobility ("..string.format("%.1fs",remaining)..")")
+        elseif not s.primed and now-(s.scour_at or -math.huge)>1500 then
+            s.scour_due=true
+        end
+    end
+    return remaining
+end
+
+function tick.sand_dash_ready()
+    local me=core.object_manager.get_local_player()
+    local r=me and tick.sand_monitor(me,core.get_update_time())
+    return tick.sand_setup.primed==true and r~=nil and r>=5
+end
+
+function tick.sand_item(id,tw,now,q)
+    for _, item in ipairs(SK()) do
+        if item.enabled and item.id==id then
+            local h=instance_for(item)
+            if not h then return nil end
+            if now<(q.retry[id] or 0) then return nil,"retry delay" end
+            if id=="sandblast" then
+                local me=core.object_manager.get_local_player()
+                local remaining=me and tick.sand_buff(me)
+                if remaining and remaining>=5 then h.lastReason="Sand Disk "..string.format("%.1fs",remaining); return nil end
+            end
+            if id=="channelled_sand_scour" then
+                local me=core.object_manager.get_local_player()
+                local remaining=me and tick.sand_buff(me)
+                if not remaining or remaining<5 then return nil,"Sandblast not active" end
+                local charges=tick.sand_frenzy(me)
+                if charges<1 or (charges<3 and remaining>=12) then return nil,"waiting for full Frenzy charges" end
+                if not tick.sand_setup.scour_due then return nil,"Scour already applied" end
+            end
+            local ok,why=safe(h,"canUse",tw)
+            h.lastReason=ok and "ready" or tostring(why)
+            if ok then return h end
+            return nil,why
+        end
+    end
+end
+
+function tick.sand_started(q,item,now)
+    if not item then return end
+    local s=tick.sand_setup
+    if item.handlerName=="SandRotationSkillHandler" then
+        if item.id=="ancestral_cry" then
+            s.cry_at=now
+        elseif item.id=="sandblast" then
+            s.blast_at=now; s.blast_due=false; s.scour_due=true; s.primed=false; s.scour_confirmed=false
+            core.log("Co-Pilot: Sandblast confirmed; Scour queued")
+        elseif item.id=="channelled_sand_scour" then
+            s.scour_at=now; s.scour_confirmed=true; s.scour_due=false
+            tick.sand_scour_until=now+1100
+            core.log("Co-Pilot: Sand Scour confirmed; checking actual disk duration")
+        end
+    end
+    if not q or q.pending_uid~=item.uid then return end
+    q.pending_uid=nil
+    q.retry[item.id]=nil
+    if item.id=="snipers_mark" then
+        q.mark_target=q.pending_target; tick.sand_needs_open=false
+        core.log("Co-Pilot: automated Sniper's Mark confirmed on target "..tostring(q.mark_target))
+    end
+    q.pending_target=nil
+    if q.setup_step==q.step then
+        q.pending[item.id]=nil
+        q.step+=1
+    elseif q.pending[item.id] then q.pending[item.id]=nil end
+    q.setup_step=nil
+    if item.id=="sandblast" then q.blast_at=now; q.refreshed=false end
+    if item.id=="channelled_sand_scour" then q.scour_at=now end
+end
+
+function tick.sand_prepare(q,me,tw,now)
+    local remaining=tick.sand_monitor(me,now)
+    if not tw or remaining==nil then return end
+    local s=tick.sand_setup
+    if remaining>=5 then
+        q.step=6; q.pending.sandblast=nil; q.pending.ancestral_cry=nil
+    elseif q.step>=6 and not q.refreshed and now-(s.blast_at or -math.huge)>1600 then
+        q.step=1; q.refreshed=true; q.pending={}
+        s.blast_due=true
+    end
+end
+
+function tick.sand_sustain_set(q,now)
+    if active_set()==1 then
+        tick.sand_swap_until=nil
+        if swap.for_uid=="sand:sustain" then swap.for_uid=nil end
+        return true
+    end
+    if not active_set() then return false end
+    tick.sand_swap_until=now+850
+    if swap_pending() then return false end
+    if tick.busy and tostring(tick.action_name or ""):lower():find("move",1,true) then
+        OrbMove.stop_moving()
+        state.status="Stopping movement to switch to weapon set I"
+        return false
+    end
+    if swap_to(1,"sand:sustain") then core.log("Co-Pilot: Sand setup complete; switching to weapon set I") end
+    return false
+end
+
+-- Spend banked Glory and Frenzy before entering the next pack.
+function tick.sand_idle(q,me,now)
+    if cast.waiting or swap_pending() or now<(tick.sand_scour_until or 0) then return false end
+    local remaining=tick.sand_monitor(me,now)
+    if remaining==nil then return false end
+    local s=tick.sand_setup
+    local function send(id)
+        local h=tick.sand_item(id,nil,now,q)
+        if not h then return false end
+        local pos=me:get_position()
+        if not pos then return false end
+        safe(h,"use",nil,Poe.Loc(pos.x,pos.y))
+        if cast.waiting then
+            q.pending_uid=h.item.uid; q.setup_step=nil; q.pending_target=nil
+            state.status="Pre-buff: "..h.item.name
+            core.log("Co-Pilot: pre-buff "..h.item.name.." without a target")
+            return true
+        end
+        q.retry[id]=now+700
+        return false
+    end
+    if remaining<5 then
+        if now-(s.cry_at or -math.huge)>8000 and send("ancestral_cry") then return true end
+        if send("sandblast") then return true end
+    elseif s.scour_due and send("channelled_sand_scour") then return true end
+    return false
+end
+
+function tick.sand_tick(q,me,tw,now)
+    if not tw then return end
+    tick.sand_prepare(q,me,tw,now)
+    local order={"snipers_mark","cyclone","ancestral_cry","sandblast","channelled_sand_scour"}
+    local function send(h,step)
+        if not h then return false end
+        safe(h,"use",tw,nil)
+        if cast.waiting then
+            q.pending_uid=h.item.uid; q.setup_step=step; q.pending_target=tw.e:get_id()
+            state.status=(q.boss and "Boss" or "Mapping")..": "..h.item.name
+            return true
+        end
+        q.retry[h.item.id]=now+500
+        return false
+    end
+    local setup=tick.sand_setup
+    if now<(tick.sand_scour_until or 0) then return end
+    if setup.scour_due and send(tick.sand_item("channelled_sand_scour",tw,now,q),nil) then return end
+    if setup.blast_due and q.step>=3 and send(tick.sand_item("sandblast",tw,now,q),nil) then return end
+    while q.step<=5 do
+        local id=order[q.step]
+        local h,why=tick.sand_item(id,tw,now,q)
+        if id=="snipers_mark" and tw:hasBuff("snipers_mark") then
+            q.mark_target=tw.e:get_id(); tick.sand_needs_open=false; q.step+=1
+        elseif id=="cyclone" and not q.boss and q.mark_target~=tw.e:get_id() then
+            q.step=1; break
+        elseif send(h,q.step) then return
+        elseif id=="snipers_mark" and not q.boss and (h or why=="retry delay" or why=="target out of range") then
+            if why=="target out of range" then state.out_at=now end
+            state.status="Opening with Sniper's Mark: "..tostring(why or "waiting for cast")
+            return
+        elseif id=="cyclone" or (id=="snipers_mark" and not q.boss) then break
+        else
+            if id=="sandblast" then
+                local remaining=tick.sand_buff(me)
+                if remaining and remaining<5 then
+                    setup.blast_due=true
+                    if now-(setup.wait_log or -math.huge)>4000 then
+                        setup.wait_log=now; core.log("Co-Pilot: Sandblast deferred: "..tostring(why or "not ready"))
+                    end
+                end
+            end
+            if id~="snipers_mark" or not tw:hasBuff("snipers_mark") then q.pending[id]=true end
+            q.step+=1
+        end
+    end
+    if q.step>=6 then
+        -- Retry a skipped resource-gated setup in the original order.
+        for i=1,5 do
+            local id=order[i]
+            if q.pending[id] and send(tick.sand_item(id,tw,now,q),nil) then return end
+        end
+    end
+    if q.boss or ((setup.blast_due or setup.scour_due) and (q.mark_target==tw.e:get_id() or tw:hasBuff("snipers_mark"))) then
+        if send(tick.sand_item("cyclone",tw,now,q),nil) then return end
+    elseif (setup.blast_due or setup.scour_due) and not q.boss then
+        if send(tick.sand_item("snipers_mark",tw,now,q),nil) then return end
+    end
+    if not setup.blast_due and not setup.scour_due and (q.step>=6 or not q.boss) and not tick.sand_sustain_set(q,now) then return end
+    if not q.boss and tw:getDistanceToPlayer()-tw:getObjectSize()<=CLOSE_CELLS and basic_attack(tw) then return end
+    state.status="Sand rotation: waiting for range, cooldown or Glory"
+end
+
+local function impale_boss_tick(me, tw, target, eff)
+    if not boss_seq or boss_seq.id ~= target.id then boss_seq = ImpaleBoss.new(target.id) end
+    local id, note = ImpaleBoss.next(boss_seq, tick.boss_frame(me, target, eff))
     state.status = note
     if not id then return end
     if id == "whirling_blades" and tick.shroud_priority(me,tw,core.get_update_time()) then return end
@@ -2166,13 +2847,21 @@ local function impale_boss_tick(me, tw, target, eff)
             local inst = instance_for(item)
             if not inst then state.status = note .. " (handler unavailable)"; return end
             tick.boss_sequence_item = item
-            local ok, why = safe(inst, "canUse", tw)
+            local ok, why
+            if id == "shroud" then ok, why = tick.shroud_setup(inst, tw)
+            else ok, why = safe(inst, "canUse", tw) end
             inst.lastReason = ok and "ready" or tostring(why)
             if ok then
-                safe(inst, "use", tw, nil)
+                if id == "shroud" then tick.cast_shroud(inst) else safe(inst, "use", tw, nil) end
                 if cast.waiting then boss_seq.pending_uid = item.uid end
             else
                 state.status = note .. " (" .. tostring(why) .. ")"
+                if id == "shroud" and boss_seq.phase == "shroud" then
+                    -- If no safe setup point is available, keep building Impales;
+                    -- retry Shroud before another Whirling Blades when usable.
+                    boss_seq.phase = "impale"
+                    tick.shroud_retry = core.get_update_time() + 350
+                end
             end
             tick.boss_sequence_item = nil
             return
@@ -2210,13 +2899,14 @@ local function do_skills(me, now)
 
     local seq, action_name, busy = current_action(me)
     tick.seq, tick.action_name, tick.target_row, tick.busy = seq, action_name, target, busy
-    if Bot.running and Bot.phase == "map" and not target and now < (Bot.encounter_wait_until or 0) then
+    if not target then tick.context_at=nil; tick.shroud_reserved_until=nil; tick.shroud_window_at=nil end
+    if Bot.running and Bot.phase == "map" and not target and (Bot.essence_focus or now < math.max(Bot.encounter_wait_until or 0, Bot.loot_wait_until or 0)) then
         local _, old_inst = channeling(active_items())
         if old_inst then safe(old_inst, "stopAttacking") end
         if next(held) ~= nil then release_all_held() end
         if cast.waiting then release_key(cast.waiting.key); cast.waiting = nil end
         reset_run()
-        state.status = "Waiting for encounter to activate"
+        state.status = now < (Bot.loot_wait_until or 0) and "Waiting for container loot" or "Waiting for encounter to activate"
         return
     end
     local eff = effective_rotation(target)
@@ -2225,7 +2915,9 @@ local function do_skills(me, now)
     if target and target.boss == true and boss_ready(target) then
         boss_room_cache.last_id, boss_room_cache.last_room = target.id, room_key
     end
-    if waiting_boss or waiting_target then
+    if (waiting_boss or waiting_target) and eff.sand_sequence then
+        target=nil; reset_target()
+    elseif waiting_boss or waiting_target then
         local _, old_inst = channeling(active_items())
         if old_inst then safe(old_inst, "stopAttacking") end
         if next(held) ~= nil then release_all_held() end
@@ -2238,6 +2930,14 @@ local function do_skills(me, now)
         return
     end
     if eff ~= current_rotation then
+        if current_rotation and current_rotation.sand_sequence then
+            local old_item, old_inst=channeling(active_items())
+            if old_item and old_item.id=="cyclone" then
+                tick.release_channel(old_inst,now)
+                state.status="Releasing Cyclone before rotation switch"
+                return
+            end
+        end
         if current_rotation then trace("rotation switched to " .. tostring(eff.name)) end
         current_rotation = eff
         rotation.last = 0
@@ -2253,6 +2953,10 @@ local function do_skills(me, now)
         swap_to(want_set, "rotation:" .. tostring(eff.uid))
     end
     tick.cond_ctx = make_context(me, target, me:get_vitals())
+    for _, item in ipairs(SK()) do
+        if item.enabled and item.id == "convalescence_active" then tick.conval_ready(item, now) end
+    end
+    tick.context_at = now
     local tw = target and Poe.wrap(target.entity, target) or nil
     if not tw and next(held) ~= nil then release_all_held() end
 
@@ -2263,7 +2967,22 @@ local function do_skills(me, now)
     end)
     detect_execute(items)
     local result, id, started_item = update_waiting(seq, action_name)
+    local sand = eff.sand_sequence and tick.sand_state(eff,target,now) or nil
+    if sand and result=="retry" and id then
+        sand.retry[id]=now+900; sand.pending_uid=nil; sand.pending_target=nil; rejected[id]=nil
+        if id=="rending_dash" then aim_at_ground[id]=true end
+    end
     if result == "started" then
+        if sand then tick.sand_started(sand,started_item,now) end
+        if id=="shroud" then
+            tick.shroud_was_ready=false
+            tick.shroud_defer_until=nil
+            tick.shroud_window_at=nil
+        end
+        if id == "convalescence_active" or (started_item and started_item.id == "convalescence_active") then
+            tick.conval_latched = true
+            tick.conval_pending_until = now + 2000
+        end
         on_started(id)
         if boss_seq and started_item and boss_seq.pending_uid == started_item.uid then
             ImpaleBoss.started(boss_seq, id)
@@ -2299,16 +3018,15 @@ local function do_skills(me, now)
         local ch_item, ch_inst = channeling(items)
         if recovery_item and ch_item and ch_item.id == "blade_vortex" then
             tick.boss_recovery_resume = { target_id = target.id, uid = ch_item.uid }
-            if not ch_inst.channel_release_at or now - ch_inst.channel_release_at >= 300 then
-                ch_inst.channel_release_at = now
-                safe(ch_inst, "releaseSkill")
-            end
+            tick.release_channel(ch_inst, now)
             state.status = "Releasing Blade Vortex for Convalescence"
             return
         end
         local rule = ch_item and ch_item.channel_stop
-        if ch_item and ch_item.id == "blade_vortex" and eff.boss_impale_sequence == true and target and target.boss then
-            rule = { enabled = true, buff = "impaled_debuff", count = 0, max_seconds = rule and rule.max_seconds or 0 }
+        local boss_vortex = ch_item and ch_item.id == "blade_vortex" and target and target.boss
+        if boss_vortex then
+            local limit = rule and tonumber(rule.max_seconds) or 0
+            rule = { enabled = true, buff = "impaled_debuff", count = 0, max_seconds = limit > 0 and limit or 8 }
         end
         if type(rule) == "table" and rule.enabled == true then
             local stop_reason = nil
@@ -2321,18 +3039,38 @@ local function do_skills(me, now)
                 if stacks ~= nil and stacks <= threshold then stop_reason = name .. " at " .. stacks .. " stacks" end
             end
             local max_seconds = tonumber(rule.max_seconds) or 0
-            if not stop_reason and max_seconds > 0 and (safe(ch_inst, "getChannelDurationMs") or 0) >= max_seconds * 1000 then
+            local elapsed = math.max(safe(ch_inst, "getChannelDurationMs") or 0, now - (ch_inst.channel_started_at or now))
+            if boss_vortex and eff.boss_impale_sequence == true and not ch_inst.channel_release_at then
+                if not boss_seq or boss_seq.id ~= target.id then boss_seq = ImpaleBoss.new(target.id); boss_seq.phase = "channel" end
+                local frame = tick.boss_frame(me, target, eff)
+                local end_reason = ImpaleBoss.channel_stop(boss_seq, frame, now, elapsed, max_seconds * 1000)
+                if end_reason then
+                    stop_reason = end_reason
+                    ImpaleBoss.channel_end(boss_seq, frame, end_reason)
+                end
+            end
+            if not stop_reason and max_seconds > 0 and elapsed >= max_seconds * 1000 then
                 stop_reason = "channel time limit"
             end
             if stop_reason or ch_inst.channel_release_at then
-                if not ch_inst.channel_release_at or now - ch_inst.channel_release_at >= 300 then
-                    ch_inst.channel_release_at = now
-                    safe(ch_inst, "releaseSkill")
-                end
+                if boss_vortex and stop_reason and not ch_inst.channel_release_at then tick.vortex_retry_until = now + 1200 end
+                tick.release_channel(ch_inst, now)
                 state.status = "Releasing " .. (ch_item.name or ch_item.id) .. ": " .. (stop_reason or "waiting for release")
                 return
             end
         end
+    end
+    -- Reserve even while Whirling Blades is executing, but never cancel
+    -- a channel, an emergency recovery, or a legitimate in-flight cast.
+    local scripted = combat_key.on and tw and target.boss == true and eff.boss_impale_sequence == true and (eff.auto or 0) == 1
+    local _, active_channel = channeling(items)
+    if combat_key.on and tw and not scripted and not active_channel and not recovery_item
+        and tick.shroud_candidate(me,tw,now) then
+        tick.shroud_reserved_until = now + 1200
+    elseif cast.waiting and cast.waiting.id == "shroud" and now - (cast.waiting.at or now) < 1500 then
+        tick.shroud_reserved_until = now + 200
+    else
+        tick.shroud_reserved_until = nil
     end
     if combat_key.on then
         each_instance(items, function(inst) safe(inst, "updateTarget", tw) end)
@@ -2341,6 +3079,14 @@ local function do_skills(me, now)
 
     local moving = action_name ~= nil and tostring(action_name):lower():find("move", 1, true) ~= nil
     local boss_mode = combat_key.on and tw and target.boss == true and eff.boss_impale_sequence == true and (eff.auto or 0) == 1
+    -- Reserve the very first free combat slot before new readied skills or
+    -- combos can claim it. Active channels/holds and survival still win.
+    local early_shroud_checked=false
+    if combat_key.on and tw and not boss_mode and not recovery_item and not active_channel
+        and not readied:holding() and (busy~=true or moving) then
+        early_shroud_checked=true
+        if tick.shroud_priority(me,tw,now) then return end
+    end
     local holding, hold_note = readied:tick(not boss_mode and combat_key.on and tw or nil, busy == true and not moving)
     if holding then
         state.status = hold_note
@@ -2348,6 +3094,24 @@ local function do_skills(me, now)
     end
 
     local ch_item, ch_inst = channeling(items)
+    if sand and ch_item and ch_item.id=="cyclone" then
+        tick.sand_prepare(sand,me,tw,now)
+        local elapsed=now-(ch_inst.channel_started_at or now)
+        local release=not tw or not combat_key.on or ch_inst.channel_release_at~=nil
+        if elapsed>=1250 and tw then
+            if sand.boss and sand.step<6 then release=true end
+            if not sand.boss then
+                if (sand.mark_target~=tw.e:get_id() and not tw:hasBuff("snipers_mark")) or (sand.step>=6 and not tick.sand_setup.blast_due and not tick.sand_setup.scour_due) then release=true end
+                if sand.step>=3 and (tick.sand_item("ancestral_cry",tw,now,sand) or tick.sand_item("sandblast",tw,now,sand)) then release=true end
+            end
+            if tick.sand_setup.blast_due and tick.sand_item("sandblast",tw,now,sand) then release=true end
+            if tick.sand_setup.scour_due and tick.sand_item("channelled_sand_scour",tw,now,sand) then release=true end
+            for _, sid in ipairs({"snipers_mark","ancestral_cry","sandblast","channelled_sand_scour"}) do
+                if sand.pending[sid] and tick.sand_item(sid,tw,now,sand) then release=true end
+            end
+        end
+        if release then tick.release_channel(ch_inst,now); state.status="Releasing Cyclone for next step"; return end
+    end
     if ch_item then
         trace("blocked by channel " .. tostring(ch_item.id) .. " (action " .. tostring(action_name) .. ")")
         state.status = "Channeling " .. (ch_item.name or ch_item.id) .. " [" .. tostring(ch_inst.shortName) .. "]"
@@ -2400,6 +3164,15 @@ local function do_skills(me, now)
         end
     end
 
+    if sand and combat_key.on and not tw then
+        if tick.sand_idle(sand,me,now) then return end
+        if Bot.running and tick.sand_dash_ready() and not tick.sand_sustain_set(sand,now) then return end
+    end
+    if sand and combat_key.on and tw then
+        reset_run()
+        if not swap_pending() then tick.sand_tick(sand,me,tw,now) end
+        return
+    end
     if boss_mode then
         reset_run()
         impale_boss_tick(me, tw, target, eff)
@@ -2407,28 +3180,88 @@ local function do_skills(me, now)
     end
 
     if combat_key.on and tw then
-        if tick.shroud_priority(me,tw,now) then return end
+        if not early_shroud_checked and tick.shroud_priority(me,tw,now) then return end
         if not run.combo then try_start_combo(tw, target) end
         if run.combo and combo_tick(tw, busy) then return end
     end
     if travel_key.on and (not combat_key.on or not tw) then
         if do_travel(now) then return end
     end
-    if combat_key.on then rotation_tick(tw) end
+    if combat_key.on and not sand then rotation_tick(tw) end
+end
+
+Bot.pilot.interrupt_channel = function(reason)
+    local me=core.object_manager.get_local_player()
+    if not me then return false end
+    local _,action,busy=current_action(me)
+    if not busy or not action_is(action,"cyclone","Cyclone") then return false end
+    local now=core.get_update_time()
+    Bot.hold_combat_until=math.max(Bot.hold_combat_until or 0,now+450)
+    local key
+    for _, slot in pairs(instances) do
+        local inst=slot.inst
+        if inst and inst.item.id=="cyclone" and inst.channel_started_at then
+            if not key or inst.channel_started_at>key.at then key={id=inst.channel_key or inst.skillId,at=inst.channel_started_at,inst=inst} end
+        end
+    end
+    if now-(tick.sand_interrupt_at or -math.huge)<150 then return true end
+    tick.sand_interrupt_at=now
+    local k=key and key.id or key_of("cyclone",1)
+    if key then key.inst.channel_release_at=now; key.inst.channel_release_try=now end
+    if k and k~=0 then
+        pcall(core.combat.release_skill,k,{queued=true})
+        pcall(core.combat.stop_action,{skill=k,queued=true})
+    else pcall(core.combat.stop_action) end
+    if cast.waiting and cast.waiting.id=="cyclone" then cast.waiting=nil end
+    core.log("Co-Pilot: released Cyclone for "..tostring(reason or "dodge"))
+    return true
 end
 
 Bot.pilot.casting = function()
     if state.area_block or Bot.phase ~= "map" or not combat_key.on then return false end
-    if cast.waiting and core.get_update_time() - (cast.waiting.at or 0) < 350 then return true end
+    if core.get_update_time() < math.max(tick.shroud_reserved_until or 0,tick.sand_swap_until or 0,tick.sand_scour_until or 0) then return true end
+    if cast.waiting and core.get_update_time() - (cast.waiting.at or 0) < (cast.waiting.sand_observation and 850 or 350) then return true end
     if readied:holding() then return true end
     local _, inst = channeling(active_items())
     if inst and safe(inst, "shouldPreventMovement", nil) then return true end
     return false
 end
-Bot.pilot.target_id = function() return state.target_id end
+-- Rending Dash is path mobility only; never a combat filler.
+Bot.pilot.travel_dash = function(ctx,p)
+    if not Bot.running or Bot.phase~="map" or not combat_key.on or state.area_block or cast.waiting
+        or Bot.essence_focus or not tick.sand_dash_ready() or ctx.now<(tick.sand_dash_at or 0) then return false end
+    if tick.target_row and (tick.target_row.boss or tick.target_row.rarity=="rare" or tick.target_row.rarity=="unique") then return false end
+    if active_set()~=1 or Bot.pilot.casting() then return false end
+    local r=find_rotation(config.mapbot_rotation)
+    for _,item in ipairs(r and r.skills or {}) do
+        if item.enabled and item.id=="rending_dash" then
+            local h=instance_for(item)
+            if h and runner.live_ready(h) then
+                tick.sand_dash_at=ctx.now+700
+                safe(h,"useAt",Poe.Loc(p.x,p.y))
+                if cast.waiting then
+                    core.log("Co-Pilot: Rending Dash (path mobility; extended Sandblast active)")
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+Bot.pilot.target_id = function()
+    local id = state.target_id
+    if id and require("snapshot").attackable(core.object_manager.get_entity(id)) then
+        local row = tick.target_row
+        if row and row.id == id and row.boss == true and s.boss_ready:get() and not boss_ready(row) then return nil end
+        return id
+    end
+    return nil
+end
 Bot.pilot.boss_contact = function(id) return tick.target_row and tick.target_row.id==id and state.zar_vali_contact(tick.target_row) end
 Bot.pilot.strike = function(p)
     if cast.waiting or state.area_block then return false end
+    if Bot.running and Bot.phase=="map" and (Bot.essence_focus or require("bot.crystals").position_blocked(p)) then return false end
+    if tick.shroud_gate() then return false end
     local at = Poe.Loc(p.x, p.y)
     for _, inst in ipairs(basic_insts()) do
         safe(inst, "useAt", at)
@@ -2491,13 +3324,13 @@ function on_tick(stage)
     local in_game = stage == core.stage.IN_GAME
     local input = core.input.get_state()
     local focused = in_game and input.game_focused
-    local bot_fight = Bot.combat_wanted()
-    combat_key.forced = bot_fight
-    flask_key.forced = bot_fight
-    update_hotkey(combat_key, focused)
-    update_hotkey(travel_key, focused)
-    local okO, errO = pcall(orbwalk, core.get_update_time(), focused)
-    if not okO then trace("orbwalker error: " .. tostring(errO)) end
+    local orb_vk=s.orb_key:get()
+    update_hotkey(combat_key,focused,s.orb_link_combat:get() and orb_vk~=0 and orb_vk or nil)
+    update_hotkey(travel_key,focused,s.orb_link_travel:get() and orb_vk~=0 and orb_vk or nil)
+    local bot_fight=Bot.combat_wanted()
+    combat_key.on=Bot.running and bot_fight or (not Bot.running and combat_key.user==true)
+    travel_key.on=not Bot.running and travel_key.user==true
+    flask_key.forced=bot_fight
     update_hotkey(flask_key, focused)
     if in_game then
         local me0 = core.object_manager.get_local_player()
@@ -2516,11 +3349,15 @@ function on_tick(stage)
     local rk = s.rotation_key:get()
     local rdown = focused and rk ~= 0 and core.input.is_key_down(rk)
     if rdown and not state.rot_key_prev and #config.rotations > 1 then
-        local idx = 1
-        for k, r in ipairs(config.rotations) do
-            if r.uid == config.active_rotation then idx = k end
+        local choices={}
+        local idx=1
+        for _, r in ipairs(config.rotations) do
+            if not r.mapbot_only and not r.travel_only then
+                choices[#choices+1]=r
+                if r.uid==config.active_rotation then idx=#choices end
+            end
         end
-        local nxt = config.rotations[idx % #config.rotations + 1]
+        local nxt=choices[idx % math.max(1,#choices)+1] or manual_rotation()
         config.active_rotation = nxt.uid
         save()
         core.log("Co-Pilot: active rotation is now " .. tostring(nxt.name))
@@ -2529,8 +3366,16 @@ function on_tick(stage)
     local now = core.get_update_time()
     bot_call("hotkey", Bot.poll_hotkey, focused)
     bot_call("remote", Bot.poll_remote, core.get_update_time())
+    -- A changed Mapbot state owns movement immediately, not on the next frame.
+    if Bot.running and orb.held then pcall(orbwalk,now,false) end
     bot_call("tick", Bot.tick, now)
     bot_call("profiles", Profiles.tick, now)
+    local wants=Bot.combat_wanted()
+    combat_key.on=Bot.running and wants or (not Bot.running and combat_key.user==true)
+    travel_key.on=not Bot.running and travel_key.user==true
+    flask_key.forced=wants; flask_key.on=flask_key.user==true or wants
+    local okO,errO=pcall(orbwalk,now,focused and not input.paused and not input.game_paused and not input.ui_open)
+    if not okO then trace("orbwalker error: "..tostring(errO)) end
     if in_game and not Bot.running then bot_call("pickup", Picker.tick, now, focused) end
     Share.set("alive_at", now)
     Share.set("combat_on", combat_key.on)
@@ -2591,6 +3436,8 @@ function on_tick(stage)
     end
     if flask_key.on then do_flasks(me, now) end
     if was.combat and not combat_key.on then
+        if Bot.running then Bot.pilot.interrupt_channel("evasion") end
+        if not Bot.running then tick.sand={} end
         Poe.begin_tick(me, now)
         release_all_held()
         stop_all("stopAttacking")
@@ -2611,9 +3458,12 @@ function on_tick(stage)
 end
 
 function on_area_change(area)
+    tick.sand={}; tick.sand_setup={}; tick.sand_needs_open=true; tick.sand_swap_until=nil; tick.sand_scour_until=nil
     boss_room_cache = { at = -math.huge, rooms = {}, completed = {} }
     boss_seq = nil
     tick.busy, tick.action_name = nil, nil
+    tick.context_at, tick.shroud_reserved_until, tick.shroud_retry = nil, nil, nil
+    tick.shroud_window_at,tick.shroud_defer_until=nil,nil
     bot_call("area", Bot.area_change, area)
     bot_call("pickup area", Picker.on_area)
     check_area(area)
@@ -2821,6 +3671,11 @@ local function draw_overlay(theme)
     end
 end
 
+function state.hide_automation_ui(input, running, phase, background)
+    return not running or phase == "break" or input.paused == true
+        or input.game_paused == true or (input.game_focused == false and not background)
+end
+
 local function draw_pinguu_overlay()
     if core.get_stage() ~= core.stage.IN_GAME then return end
     local theme = core.ui.theme()
@@ -2833,6 +3688,16 @@ local function draw_pinguu_overlay()
             aim.screen = { id = state.target_id, x = sx, y = sy, on = on_screen }
         end
     end
+    -- Keep the aim projection above this guard: fallback casting depends on it,
+    -- and hiding a HUD must never alter how combat or navigation works.
+    if s.hide_paused_ui:get() then
+        local input = core.input.get_state()
+        local cfg = require("bot.store").cfg()
+        if state.hide_automation_ui(input, Bot.running, Bot.phase, cfg.movement.background) then
+            bot_call("render", BotUI.render, theme, true)
+            return
+        end
+    end
     local rings = s.range_circle:get() and combat_key.on or s.target_circle:get() and state.target_id
     local world = rings and core.render.world()
     if world then
@@ -2843,7 +3708,7 @@ local function draw_pinguu_overlay()
         end
         if s.target_circle:get() and state.target_id then
             local e = core.object_manager.get_entity(state.target_id)
-            local p = e and e:get_world_position()
+            local p = Bot.pilot.target_id() == state.target_id and e and e:get_world_position()
             if p then world:ring(p.x, p.y, 60, { width = 6, glow = 10, gradient = { theme.accent, theme.accent2 } }) end
         end
     end
@@ -3310,7 +4175,7 @@ function on_workspace()
         return
     end
     if tab == "Settings" then
-        require("settingspage").draw(s)
+        require("settingspage").draw(s,config,function() dirty=true end)
         if dirty then save() end
         return
     end
