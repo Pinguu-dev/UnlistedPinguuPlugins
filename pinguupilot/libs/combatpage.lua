@@ -90,6 +90,8 @@ function C.header(ctx)
 end
 
 local function against_text(ctx, r)
+    if r.mapbot_only then return "Mapbot only" end
+    if r.travel_only then return "Manual travel only" end
     local auto = r.auto or 0
     local default = r.uid == ctx.config.active_rotation
     if auto > 0 then return AGAINST[auto + 1] .. (default and " and everything else" or "") end
@@ -135,6 +137,7 @@ local function rotation_settings(ctx, cur)
                 ctx.touch()
             end
         end)
+        if not cur.mapbot_only and not cur.travel_only then
         kit.field("Use against", function()
             local c, v = kit.dropdown("rot_auto" .. cur.uid, AGAINST, (cur.auto or 0) + 1)
             if c then
@@ -150,7 +153,8 @@ local function rotation_settings(ctx, cur)
                 ctx.touch()
             end
         end)
-        if cur.auto == 1 then
+        end
+        if cur.auto == 1 and not cur.sand_sequence then
             kit.field("Impale boss sequence", function()
                 local c, v = kit.switch("boss_impale" .. cur.uid, cur.boss_impale_sequence == true)
                 if c then cur.boss_impale_sequence = v; ctx.touch() end

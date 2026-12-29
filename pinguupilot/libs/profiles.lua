@@ -4,7 +4,7 @@ local P = { MAX = 20 }
 
 local KEY = "profile_sets"
 local OLD_KEY = "character_rotations"
-local PILOT_KEYS = { "rotations", "combos", "active_rotation" }
+local PILOT_KEYS = { "rotations", "combos", "active_rotation", "mapbot_rotation", "mapbot_boss_rotation", "travel_rotation" }
 local CAPTURE_MS = 5000
 local TRASH_MAX = 5
 

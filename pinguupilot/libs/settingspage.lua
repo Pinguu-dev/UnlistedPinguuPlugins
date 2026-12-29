@@ -45,9 +45,34 @@ end
 
 local function keys_card(s)
     kit.card("Keys", function()
-        hotkey(s.combat_key, s.combat_mode, "Combat", "Casts your skills")
-        hotkey(s.travel_key, s.travel_mode, "Travel", "Uses movement skills towards the mouse")
-        kit.field("Next rotation", function() W.setting_key(s.rotation_key) end, { detail = "Switches the rotation used for everything else", wide = true })
+        hotkey(s.combat_key, s.combat_mode, "Manual combat", "Orbwalker / manual combat only")
+        hotkey(s.travel_key, s.travel_mode, "Manual travel", "Cursor-directed travel only; Mapbot has its own navigation")
+        kit.field("Next rotation", function() W.setting_key(s.rotation_key) end, { detail = "Switches the manual combat rotation only", wide = true })
+        W.setting_toggle(s.orb_link_combat,"Combat follows Orbwalker key")
+        W.setting_toggle(s.orb_link_travel,"Travel follows Orbwalker key")
+    end)
+end
+
+local function routing_card(config,touch)
+    if not config then return end
+    kit.card("Independent rotations",function()
+        local function pick(field,label,filter)
+            local names,ids,index={}, {}, 1
+            for _, r in ipairs(config.rotations) do
+                if filter(r) then
+                    names[#names+1]=r.name or "Rotation"; ids[#ids+1]=r.uid
+                    if r.uid==config[field] then index=#ids end
+                end
+            end
+            if #ids==0 then return end
+            kit.field(label,function()
+                local ch,i=kit.dropdown(field,names,index)
+                if ch then config[field]=ids[i]; touch() end
+            end)
+        end
+        pick("mapbot_rotation","Mapbot mapping",function(r) return not r.travel_only end)
+        pick("mapbot_boss_rotation","Mapbot rares / bosses",function(r) return not r.travel_only end)
+        pick("travel_rotation","Manual travel rotation",function(r) return not r.mapbot_only end)
     end)
 end
 
@@ -111,10 +136,11 @@ local function reset_row(s)
     if kit.button("Keep them", { kind = "ghost" }) then confirm = false end
 end
 
-function S.draw(s)
+function S.draw(s,config,touch)
     kit.columns({ 1, 1 }, function(col)
         if col == 1 then
             keys_card(s)
+            routing_card(config,touch)
             target_card(s)
         else
             fight_card(s)

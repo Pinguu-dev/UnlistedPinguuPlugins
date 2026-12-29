@@ -5,23 +5,52 @@ function M.new(id)
     return { id = id, phase = "shroud" }
 end
 
+function M.burst_ready(f)
+    return f.hp ~= nil and f.hp <= f.hp_goal and f.blades ~= nil
+        and f.blades >= f.blade_goal and f.decay_ready == true
+end
+
+-- Called on deliberate channel completion, not on an emergency interruption.
+function M.channel_end(s, f, reason)
+    if M.burst_ready(f) then
+        s.phase, s.refresh = "whispers", nil
+    else
+        s.phase, s.refresh = "shroud", reason ~= "depleted"
+    end
+end
+
+function M.channel_stop(s, f, now, elapsed, max_ms)
+    if f.impales == 0 then return "depleted" end
+    if M.burst_ready(f) then return "burst ready" end
+    if s.last_impales ~= f.impales or s.last_blades ~= f.blades or not s.progress_at then
+        s.last_impales, s.last_blades, s.progress_at = f.impales, f.blades, now
+    end
+    if elapsed >= max_ms then return "time limit" end
+    if elapsed >= 3000 and now - s.progress_at >= 3000 then return "no stack progress" end
+    return nil
+end
+
 function M.next(s, f)
     if not f.ready then return nil, "Waiting for hittable boss" end
-    if f.impales == nil or f.blades == nil then return nil, "Waiting for readable Impale / Blade Vortex stacks" end
+    if f.blades == nil or (f.impales == nil and (s.phase == "shroud" or s.phase == "impale" or s.phase == "channel") and not M.burst_ready(f)) then
+        return nil, "Waiting for readable Impale / Blade Vortex stacks"
+    end
     local phase = s.phase
     if phase == "channel" then
-        if f.impales > 0 then return "blade_vortex", "Resume Blade Vortex until Impale is depleted" end
-        if f.hp ~= nil and f.hp <= f.hp_goal and f.blades >= f.blade_goal and f.decay_ready ~= false then
-            s.phase = "whispers"
+        if M.burst_ready(f) then
+            M.channel_end(s, f, "burst ready")
+            phase = s.phase
+        elseif f.impales > 0 then return "blade_vortex", "Resume Blade Vortex until Impale is depleted"
         else
-            s.phase = "shroud"
+            M.channel_end(s, f, "depleted")
+            phase = s.phase
         end
-        phase = s.phase
     end
     if phase == "shroud" or phase == "impale" then
-        if f.impales >= 20 then return "blade_vortex", "20 Impales: channel Blade Vortex" end
+        if f.impales == nil then return nil, "Waiting for readable Impale stacks" end
+        if f.impales >= 20 and not s.refresh then return "blade_vortex", "20 Impales: channel Blade Vortex" end
         if phase == "shroud" then
-            if not f.stealth then return "shroud", "Enter stealth for Impale setup" end
+            if not f.stealth and f.shroud_ready ~= false then return "shroud", "Enter stealth for Impale setup" end
             s.phase = "impale"
         end
         return "whirling_blades", "Build 20 Impales (" .. f.impales .. "/20)"
@@ -54,7 +83,9 @@ function M.next(s, f)
 end
 
 function M.started(s, id)
-    if id == "blade_vortex" then s.phase = "channel"
+    if id == "blade_vortex" then
+        s.phase, s.progress_at, s.last_impales, s.last_blades = "channel", nil, nil, nil
+    elseif id == "whirling_blades" then s.refresh = nil
     elseif id == "shroud" and s.phase == "shroud" then s.phase = "impale"
     elseif id == "whispers_of_the_damned" and s.phase == "whispers" then s.phase = "despair"
     elseif id == "war_banner" and s.phase == "banner" then s.phase = "stealth"

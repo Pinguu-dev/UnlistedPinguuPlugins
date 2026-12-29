@@ -1,5 +1,20 @@
 local Snap = {}
 
+-- Live entity flags, not apparent Life or cached threat membership.
+function Snap.attackable(e)
+    if not e then return false end
+    local ok, alive, hostile, targetable, immune = pcall(function()
+        return e:is_alive(), e:is_hostile(), e:is_targetable(), e:cannot_be_damaged()
+    end)
+    return ok and alive == true and hostile == true and targetable == true and immune ~= true
+end
+
+function Snap.attackable_row(r)
+    return r ~= nil and r.targetable ~= false
+        and (r.health_percent == nil or r.health_percent > 0)
+        and Snap.attackable(r.entity)
+end
+
 local rows, rows_range, rows_limit = nil, 0, 0
 local keyed = {}
 local skills = nil

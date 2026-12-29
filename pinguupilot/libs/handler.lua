@@ -242,6 +242,7 @@ function SkillHandler:isBearStanding()
 end
 
 function SkillHandler:checkCost()
+    if self.item.live_ready and self.runner.live_ready then return self.runner.live_ready(self) end
     local row = self:getSkillObject()
     if row == nil then return false, "skill not found" end
     if row.can_use == false then return false, row.reason or "cannot use" end
