@@ -120,11 +120,13 @@ local function item_details(row, list)
     local rarity = tostring(row.rarity or "normal")
     kit.text(tostring(item.name or item.base or "?"), { color = RARITY_COLORS[rarity] })
     kit.text((rarity:gsub("^%l", string.upper)) .. "  " .. (row.class and Editor.class_name(row.class) or ""), { muted = true })
-    local rule = Rules.first(list, item)
-    local stays = require("bot.modules.stash").stays(Store.module("stash"), row)
-    local tab = rule and rule.tabs and rule.tabs ~= "" and rule.tabs or "dump tabs"
+    local sm = Store.module("stash")
+    local stays = require("bot.modules.stash").stays(sm, row)
+    local rest = tostring(sm.stasher_rest or "1")
+    local fallback = rest == "" and "keep in inventory" or ("tab " .. rest)
+    local tab = sm.stasher_affinity ~= false and ("In-game affinity, else " .. fallback) or fallback
     kit.kv("Goes to", stays and "stays in your bag" or tab)
-    kit.kv("Because", stays or rule and Editor.title(rule) or "no rule fits")
+    kit.kv("Because", stays or "Stasher routing")
     local ex = Items.value_ex(row)
     kit.kv("Worth", ex and short_number(ex) .. " ex" or "no price")
     local locked = Lock.is_locked(row)
@@ -135,15 +137,6 @@ local function item_details(row, list)
         if kit.button(kept and "Stash it again" or "Never stash this item", { kind = "secondary", icon = "package" }) then
             Lock.set_kept(item.base, not kept)
             if kept and row.name then Lock.set_kept(tostring(row.name), false) end
-        end
-    end
-    if row.class and kit.button("Rule for all of this kind", { kind = "primary", icon = "plus" }) then
-        add_item_rule(list, Rules.rule({ row.class }, {}, {}, { tabs = "" }))
-    end
-    if item.base then
-        if row.class then kit.same_line() end
-        if kit.button("Rule for this item", { kind = "secondary", icon = "plus" }) then
-            add_item_rule(list, Rules.rule({}, { item.base }, {}, { tabs = "" }))
         end
     end
     Parts.more("item", "All details", function()
@@ -198,16 +191,15 @@ local function draw_stash(sm)
     kit.columns({ 2, 1 }, function(col)
         if col == 1 then
             kit.card("What goes where", function()
-                kit.text("The first rule that fits decides. Everything else goes to the dump tabs.", { muted = true })
-                Editor.list("stash_rules", sm.rules, nil, { tabs = true })
+                kit.text("Uses the game's current tab affinities first, then the imported Stasher rest tab. Existing Pinguu keep and lock settings still apply.", { muted = true })
+                kit.text("Routing defaults were copied from Stasher; changes to Stasher's rest tab must also be entered here.", { muted = true })
             end)
             return
         end
         kit.card("Stashing", function()
             W.toggle(sm, "enabled", "Stash after every map")
-            W.tabs(sm, "dump_tabs", "Dump tabs", "For everything without a rule")
-            W.tabs(sm, "currency_tabs", "Currency tabs", nil, "Dump tabs")
-            W.toggle(sm, "any_tab", "Use other tabs when full")
+            W.toggle(sm, "stasher_affinity", "Use in-game tab affinities")
+            W.text(sm, "stasher_rest", "Stasher rest tab", "Exact tab name; blank keeps unmatched items")
             W.toggle(sm, "identify", "Identify first", "With Scrolls of Wisdom")
             if #W.stash_tabs() == 0 then kit.callout("info", "Open your stash once in the game, then you can pick your tabs here.") end
         end)
