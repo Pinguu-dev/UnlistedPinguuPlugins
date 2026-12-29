@@ -13,6 +13,7 @@ return {
     "GasArrowCustomSkillHandler",
     "MirageArcherCustomSkillHandler",
     "SandblastSkillHandler",
+    "SandRotationSkillHandler",
     "ShroudSkillHandler",
     "SiegeOfSandsSkillHandler",
     "StormblastBoltCustomSkillHandler",

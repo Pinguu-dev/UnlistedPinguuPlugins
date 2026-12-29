@@ -158,6 +158,42 @@ function H:canUse(target)
     return true, nil
 end
 
+-- Rotation setup is not a defensive dodge. Keep the cooldown/resource/condition
+-- checks, but do not require an incoming hit or a nearby enemy.
+function H:canUseSetup(target)
+    local ok, why = self:baseCanUse(target)
+    if not ok then return false, why end
+    local me = Poe.getLocalPlayer()
+    if not me then return false, "no player" end
+    local origin = me:getLocation()
+    local enemy = target and target:getLocation()
+    local dx, dy = enemy and (enemy.X - origin.X) or 1, enemy and (enemy.Y - origin.Y) or 0
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len < 1 then dx, dy, len = 1, 0, 1 end
+    dx, dy = dx / len, dy / len
+    self.setupSpot = nil
+    for _, length in ipairs({12,8,5}) do
+        for _, angle in ipairs({90, -90, 135, -135, 180, 0, 45, -45}) do
+            local r = math.rad(angle)
+            local step = math.min(length, self.settings.range or 12)
+            local spot = Poe.Loc(origin.X + (dx * math.cos(r) - dy * math.sin(r)) * step,
+                origin.Y + (dx * math.sin(r) + dy * math.cos(r)) * step)
+            if step>=4 and S.walkable(math.floor(spot.X), math.floor(spot.Y))
+                and Poe.hasLineOfSight(origin, spot, false) and not S.highDanger(spot) then
+                self.setupSpot = spot
+                return true
+            end
+        end
+    end
+    return false, "no safe Shroud setup point"
+end
+
+function H:useSetup()
+    local spot = self.setupSpot
+    self.setupSpot = nil
+    if spot then self:castAt(spot) end
+end
+
 function H:castAt(spot)
     self.castTick = Poe.now()
     self.lastSpot = spot
