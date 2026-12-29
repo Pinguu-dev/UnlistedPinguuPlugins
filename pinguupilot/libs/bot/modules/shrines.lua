@@ -84,6 +84,7 @@ return Pickup.module({
         return sh ~= nil and sh.available == false
     end,
     max_sends = 6,
+    calm = 4,
     settings = function(mc, W)
         local ids = all_shrines()
         if #ids > 0 then

@@ -354,6 +354,29 @@ function Bot.ignore(id)
     if id then ignore.ignored[id] = true end
 end
 
+local DECOYS = { G6_6_2 = "Metadata/Monsters/TheBeast/Phase1/TheBeastPhase1" }
+local DECOY_MS, DECOY_CELLS = 500, 60
+
+function Bot.mark_decoys(ctx)
+    local path = DECOYS[ctx.area:get_id()]
+    if not path or not Act.every("decoys", DECOY_MS, ctx.now) then return end
+    local rows = {}
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = path }) or {}) do
+        local id, p = e:get_id(), e:get_position()
+        if id and p and tostring(e:get_path()):gsub("@%d+$", "") == path then rows[#rows + 1] = { id = id, x = p.x, y = p.y } end
+    end
+    for _, r in ipairs(rows) do
+        local alone = #rows > 2
+        for _, o in ipairs(rows) do
+            if o ~= r and Move.dist(o, r) < DECOY_CELLS then alone = false end
+        end
+        if alone and not ignore.ignored[r.id] then
+            ignore.ignored[r.id] = true
+            core.log(string.format("Bot: the one at %.0f,%.0f is only a dummy, leaving it alone", r.x, r.y))
+        end
+    end
+end
+
 function Bot.is_ignored(id)
     return ignore.ignored[id] == true or Immune.has(id)
 end
@@ -1211,6 +1234,7 @@ local function stat(me, key)
 end
 
 local EXIT_GAP_MS = 3000
+local PORTAL_USE_MS = 40000
 local exit_state = { bad = {}, sealed_since = nil, blocked_since = nil }
 Bot.relogging = nil
 
@@ -1587,6 +1611,17 @@ local function exit_map(ctx, reason)
     end
     if not Bot.map.resume then finish_map(reason) end
     local portal = Act.own_portal(ctx.me, 60)
+    if exit_state.portal_map ~= Bot.map then exit_state.portal_map, exit_state.portal_since = Bot.map, nil end
+    if portal then exit_state.portal_since = exit_state.portal_since or ctx.now end
+    if exit_state.portal_since and ctx.now - exit_state.portal_since > PORTAL_USE_MS then
+        if reason == Leveling.TOWN_REASON then
+            exit_state.portal_since, Bot.map.resume = nil, false
+            Leveling.skip_trip()
+            Bot.event("the portal leads nowhere, going on without the trip to town")
+            return
+        end
+        portal = nil
+    end
     if portal then
         exit_state.blocked_since = nil
         local st = Act.interact(ctx, portal, "exit_portal")
@@ -1682,6 +1717,8 @@ local function map_tick(ctx)
     end
     update_ignore(ctx.now)
     pcall(Move.update_door_links, ctx)
+    local okD, errD = pcall(Bot.mark_decoys, ctx)
+    if not okD then log_once("decoys", "Bot: dummies not readable: " .. tostring(errD)) end
     if not ctx.dodged and dodge(ctx) then return end
     if unstuck(ctx) then return end
     local reason = want_exit(ctx)
@@ -2016,36 +2053,6 @@ function Bot.tick(now)
     if Bot.release_dodge then
         Bot.release_dodge = false
         core.movement.set_dodge_roll_state(false)
-    end
-    if Bot.running and Act.every("tmp_dump", 5000, now) then
-        local okT, errT = pcall(function()
-            local a = core.object_manager.get_current_area()
-            local me = core.object_manager.get_local_player():get_position()
-            local t = a:get_terrain()
-            local out = { "me " .. me.x .. "," .. me.y .. " region " .. tostring(t.region(math.floor(me.x), math.floor(me.y))) }
-            if not Bot.tmp_rooms then
-                Bot.tmp_rooms = {}
-                for _, r in ipairs(a:get_room_objects({ contains = "6_6_2/Objects/", limit = 400 }) or {}) do
-                    Bot.tmp_rooms[#Bot.tmp_rooms + 1] = "room " .. tostring(r.path) .. " " .. math.floor(r.x) .. "," .. math.floor(r.y) .. " region " .. tostring(t.region(math.floor(r.x), math.floor(r.y)))
-                end
-                for _, r in ipairs(a:get_room_objects({ contains = "Transition", limit = 100 }) or {}) do
-                    Bot.tmp_rooms[#Bot.tmp_rooms + 1] = "room " .. tostring(r.path) .. " " .. math.floor(r.x) .. "," .. math.floor(r.y) .. " region " .. tostring(t.region(math.floor(r.x), math.floor(r.y)))
-                end
-            end
-            for _, r in ipairs(Bot.tmp_rooms) do out[#out + 1] = r end
-            for _, l in ipairs(core.nav.get_links() or {}) do out[#out + 1] = "link " .. tostring(l.source) .. " " .. l.from.x .. "," .. l.from.y .. " > " .. l.to.x .. "," .. l.to.y end
-            for _, e in ipairs(core.object_manager.get_entities({ max_distance = 260 }) or {}) do
-                local k, p, path = e:get_kind(), e:get_position(), tostring(e:get_path())
-                local b = e:get_blockage()
-                if p and k ~= "monster" and k ~= "player" and k ~= "item" and (b or e:is_targetable() == true or path:find("/Objects/", 1, true) or k == "transition") then
-                    local s = {}
-                    for x, v in pairs(e:get_state_machine() or {}) do s[#s + 1] = tostring(x) .. "=" .. tostring(v) end
-                    out[#out + 1] = "ent " .. tostring(k) .. " " .. path .. " " .. math.floor(p.x) .. "," .. math.floor(p.y) .. " region " .. tostring(t.region(math.floor(p.x), math.floor(p.y))) .. " targ " .. tostring(e:is_targetable()) .. " block " .. tostring(b and b.enabled) .. " to " .. tostring(e:get_target_area()) .. " name " .. tostring(e:get_name()) .. " " .. table.concat(s, " ")
-                end
-            end
-            core.storage.export_file("area.txt", table.concat(out, "\n"))
-        end)
-        if not okT then core.log("Bot: tmp " .. tostring(errT)) end
     end
     if not Bot.running then return end
     if poll_login(now) then return end

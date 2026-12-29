@@ -523,8 +523,9 @@ local REGION_FRESH_MS = 5000
 
 local function next_frontier(from, links)
     if links and st.floor then
-        local res = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = false })
+        local res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = false })
         if res and res.cell then return res end
+        if not res and tostring(why) ~= "no_frontier" then return nil, why end
     end
     return core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = links })
 end
@@ -987,6 +988,19 @@ local function run_boss(task, ctx)
     return "fail", why
 end
 
+local STAND_NEAR = 6
+local STANDS = { ["Metadata/Monsters/TheBeast/Phase1/"] = { x = 0, y = -147 }, ["Metadata/Monsters/TheBeast/Phase2/"] = { x = 0, y = -69 } }
+
+local function stand_for(path, p)
+    for prefix, off in pairs(STANDS) do
+        if path:find(prefix, 1, true) == 1 then
+            local c = core.nav.find_walkable_cell(p.x + off.x, p.y + off.y, 10, { reachable = true })
+            return c and { x = c.x, y = c.y } or nil
+        end
+    end
+    return nil
+end
+
 local function run_fight(task, ctx)
     local id = task.entity_id
     local e = core.object_manager.get_entity(id)
@@ -1025,7 +1039,8 @@ local function run_fight(task, ctx)
         task.state.immune_at = task.state.immune_at or ctx.now
         if ctx.now - task.state.immune_at > IMMUNE_WAIT_MS then
             task.state.immune_at = nil
-            rare.parked = ctx.now + IMMUNE_PARK_MS
+            rare.immune_tries = (rare.immune_tries or 0) + 1
+            rare.parked = ctx.now + IMMUNE_PARK_MS * 2 ^ (rare.immune_tries - 1)
             st.req_at = -math.huge
             core.log("Bot: " .. tostring(rare.name) .. " cannot be damaged, doing something else first")
             return "running", "immune, coming back later"
@@ -1101,6 +1116,14 @@ local function run_fight(task, ctx)
         st.req_at = -math.huge
         core.log("Bot: trying something else first (" .. parked .. " x " .. tostring(name) .. " put off)")
         return "done", "does not wake up"
+    end
+    local stand = bossish and (dormant or e:cannot_be_damaged() == true) and stand_for(tostring(e:get_path()), p)
+    if stand then
+        if Move.dist(ctx.pos, stand) > STAND_NEAR then
+            local res = Move.to(ctx, stand, task.key .. ":stand", { near = STAND_NEAR - 2, urgent = true })
+            if res == "fail" then return "fail", "no way to the safe side" end
+        end
+        return "running", "waiting on the safe side"
     end
     local waking = bossish and (dormant or (idle_ms > 1200 and d <= reach) or (idle_ms > WAKE_FAR_MS and Move.dist(ctx.pos, dest) <= 8))
     if waking or (bossish and task.state.wander) then

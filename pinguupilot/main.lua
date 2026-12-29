@@ -836,7 +836,7 @@ local function key_of(id, want)
     return row and (row.skill_key or row.instance_id) or 0
 end
 
-local NO_ATTACK = { "townportal", "interact", "^move", "dodge", "sprint", "^melee", "^walk", "swap", "resurrect" }
+local NO_ATTACK = { "townportal", "interact", "^move", "dodge", "sprint", "^melee", "^walk", "swap", "resurrect", "parry", "raise_shield", "shield_block" }
 local own = { text = nil, list = nil, at = -math.huge, use = false }
 
 local function is_attack(id)
@@ -863,7 +863,8 @@ own_skills = function(rot)
     for id, entry in pairs(catalog.by_id) do
         local row = pick_row(entry)
         if row and bar.keys[row_key(row)] then
-            local list = is_attack(id) and ids or id:lower():find("^melee") and basic or nil
+            local melee = id:lower():find("^melee") or id:lower():find("^player_melee")
+            local list = melee and basic or is_attack(id) and ids or nil
             if list then list[#list + 1] = id end
         end
     end
