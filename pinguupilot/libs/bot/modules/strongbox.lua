@@ -244,9 +244,15 @@ return Pickup.module({
                 return "running", "walking to the box"
             end
             if ctx.act.every("craft:" .. task.key, 300, ctx.now) then
-                core.inventory.use_on_entity("main", item, e, { queued = true })
-                s.rolled_at, s.rolled_mods, s.rolled_id = ctx.now, nmods, c.identified
-                s.last_action = ctx.now
+                -- This task may be interrupted at any time; use the bounded
+                -- immediate send rather than leaking an unpolled ticket.
+                local r,why=core.inventory.use_on_entity("main", item, e)
+                if r then
+                    s.rolled_at, s.rolled_mods, s.rolled_id = ctx.now, nmods, c.identified
+                    s.last_action = ctx.now
+                else
+                    ctx.log_once("strongbox currency "..tostring(why),"Bot: strongbox currency refused: "..tostring(why))
+                end
             end
             return "running", cur.label
         end

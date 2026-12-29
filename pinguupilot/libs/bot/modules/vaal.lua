@@ -1,4 +1,5 @@
 local Move = require("bot.move")
+local Tasks = require("bot.tasks")
 
 local M = {
     id = "vaal",
@@ -33,7 +34,8 @@ local REFRESH_MS = 400
 local BASE = 100
 
 local function fresh()
-    return { tasks = {}, at = -math.huge, tiles = nil, frontier = nil, frontier_at = -math.huge, objective = nil, objective_at = -math.huge }
+    return { tasks = {}, at = -math.huge, tiles = nil, frontier = nil, frontier_at = -math.huge, objective = nil, objective_at = -math.huge,
+        seen_beacons={}, cleared_beacons={} }
 end
 
 local st = fresh()
@@ -110,7 +112,8 @@ end
 local function beacon_monsters(ctx, beacon)
     local out = {}
     for _, e in ipairs(core.object_manager.get_entities({ kind = "monster" }) or {}) do
-        if alive(e) and not is_spirit(e) then
+        if alive(e) and targetable(e) and not is_spirit(e)
+            and e:is_hostile()==true and e:cannot_be_damaged()~=true then
             local id = e:get_id()
             local hit = false
             local okB, has = pcall(e.has_buff, e, BEACON_BUFF)
@@ -132,6 +135,7 @@ local function beacon_monsters(ctx, beacon)
                 end
             end
             local p = hit and pos_of(e)
+            if p and beacon and dist(p,beacon)>150 then p=nil end
             if p and id and not ctx.bot.is_ignored(id) then out[#out + 1] = { id = id, pos = p } end
         end
     end
@@ -143,35 +147,44 @@ local function refresh(ctx)
     local out = {}
     local prio = ctx.priority("vaal")
     if mc.clear_beacons ~= false then
-        local cleared = {}
+        local cleared, known = {}, {}
+        for _,p in pairs(st.seen_beacons) do known[#known+1]=p end
+        for _,p in pairs(st.cleared_beacons) do cleared[#cleared+1]=p end
         local function near_cleared(p)
             for _, c in ipairs(cleared) do
                 if dist(p, c) <= CLEARED_SKIP then return true end
             end
             return false
         end
+        local function near_known(p,radius)
+            for _,c in ipairs(known) do if dist(p,c)<=radius then return true end end
+            return false
+        end
         local handled = false
         for _, b in ipairs(core.object_manager.get_entities({ path_contains = BEACON_PATH }) or {}) do
             local p = pos_of(b)
             if p then
+                st.seen_beacons[b:get_id()]=p
+                known[#known+1]=p
                 if activated(b) == 3 then
+                    st.cleared_beacons[b:get_id()]=p
                     cleared[#cleared + 1] = p
                 else
+                    local group="vaal_beacon:"..tostring(b:get_id())
                     local mobs = beacon_monsters(ctx, p)
                     for _, m in ipairs(mobs) do
                         out[#out + 1] = {
                             key = "vaal_mob:" .. m.id, kind = "fight", label = "Fighting Vaal Beacon monster", entity_id = m.id, cell = m.pos,
-                            score = ctx.score(BASE, prio),
+                            score = ctx.score(BASE, prio), recovery_key=group,
                         }
                     end
                     if #mobs == 0 then
                         out[#out + 1] = {
                             key = "vaal_beacon:" .. tostring(b:get_id()), kind = "beacon", label = "Clearing Vaal Beacon", entity_id = b:get_id(),
-                            cell = p, repeatable = true, score = ctx.score(BASE, prio),
+                            cell = p, repeatable = true, score = ctx.score(BASE, prio), recovery_key=group,
                         }
                     end
-                    handled = true
-                    break
+                    if not Tasks.is_deferred(group,ctx.now) then handled = true end
                 end
             end
         end
@@ -181,10 +194,10 @@ local function refresh(ctx)
             for _, i in ipairs(okI and type(icons) == "table" and icons or {}) do
                 local p = { x = i.x, y = i.y }
                 local key = "vaal_icon:" .. i.x .. "," .. i.y
-                if not near_cleared(p) and not ctx.tasks.blacklist[key] then
+                if not near_known(p,10) and not near_cleared(p) and not ctx.tasks.blacklist[key] and not ctx.tasks.done[key] and not Tasks.is_deferred(key,ctx.now) then
                     out[#out + 1] = {
                         key = key, kind = "goto", label = "Clearing Vaal Beacon (Minimap Icon)", cell = p,
-                        data = { near = 10 }, repeatable = true, score = ctx.score(BASE, prio),
+                        data = { near = 10 }, score = ctx.score(BASE, prio),
                     }
                     done = true
                     break
@@ -193,10 +206,10 @@ local function refresh(ctx)
             if not done then
                 for _, t in ipairs(waygate_tiles(ctx)) do
                     local key = "vaal_tile:" .. t.key
-                    if not near_cleared(t) and not ctx.tasks.blacklist[key] and not ctx.tasks.done[key] then
+                    if not near_known(t,CLEARED_SKIP) and not near_cleared(t) and not ctx.tasks.blacklist[key] and not ctx.tasks.done[key] and not Tasks.is_deferred(key,ctx.now) then
                         out[#out + 1] = {
                             key = key, kind = "goto", label = "Finding Vaal Beacon", cell = { x = t.x, y = t.y },
-                            data = { near = 23 }, score = ctx.score(BASE, prio),
+                            data = { near = 23 }, score = ctx.score(BASE, ctx.priority("vaal_explore")),
                         }
                         done = true
                         break
@@ -205,7 +218,7 @@ local function refresh(ctx)
             end
             if not done then
                 local f = frontier(ctx)
-                if f and not ctx.tasks.blacklist["vaal_explore:" .. tostring(f.id)] then
+                if f and not near_known(f.cell,20) and not ctx.tasks.blacklist["vaal_explore:" .. tostring(f.id)] and not Tasks.is_deferred("vaal_explore:"..tostring(f.id),ctx.now) then
                     out[#out + 1] = {
                         key = "vaal_explore:" .. tostring(f.id), kind = "goto", label = "Exploring for Vaal Beacon", cell = f.cell,
                         data = { near = 23 }, score = ctx.score(BASE, ctx.priority("vaal_explore")),
@@ -268,10 +281,33 @@ function M.run(task, ctx)
         if activated(e) == 3 then return "done", "beacon cleared" end
         local p = pos_of(e)
         if not p then return "done", "gone" end
-        local res, why = Move.to(ctx, p, task.key, { near = 6 })
-        if res == "fail" then return "fail", why end
-        if res == "arrived" then return "done", "at the beacon" end
-        return "running", task.label
+        local state=task.state
+        if dist(ctx.pos,p)>6 then
+            local res, why = Move.to(ctx, p, task.key, { near = 4, no_sprint=true })
+            if res == "fail" then return "defer", why end
+            if res == "arrived" and dist(ctx.pos,p)>6 then return "defer","closest walkable point cannot reach beacon" end
+            if res~="arrived" then return "running",task.label end
+        end
+        if not state.arrived_at then
+            state.arrived_at=ctx.now
+            Move.stop_moving()
+        end
+        local okS, ss=pcall(e.get_state_machine,e)
+        if okS and type(ss)=="table" then
+            local sig=table.concat({tostring(ss.activated),tostring(ss.progress),tostring(ss.alive_mons),tostring(ss.alive_bosses)},":")
+            if state.beacon_sig~=sig then state.beacon_sig=sig;state.arrived_at=ctx.now end
+        end
+        local mobs=beacon_monsters(ctx,p)
+        if #mobs>0 then return "done","beacon monsters present; returning to combat" end
+        local okI, it=pcall(e.get_interaction,e)
+        if targetable(e) and okI and type(it)=="table" and it.available==true and it.enabled==true then
+            local res, why=ctx.act.interact(ctx,e,task.key,{retry_ms=700})
+            if res=="fail" then return "defer",why end
+        end
+        -- Arrival is not completion. Unavailable/untargetable beacons must
+        -- yield without keeping the player trapped at their coordinates.
+        if ctx.now-state.arrived_at>=5000 then return "defer","beacon state did not confirm activation" end
+        return "running", "waiting for beacon activation"
     end
     if task.kind == "chest" then
         if not targetable(e) then return "done", "opened" end

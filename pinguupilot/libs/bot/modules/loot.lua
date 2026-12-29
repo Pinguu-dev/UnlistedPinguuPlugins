@@ -52,8 +52,8 @@ local GOLD_NEAR = 10
 local GOLD_OVERSHOOT = 20
 local BOSS_LOOT_DISTANCE = 60
 local CLEAR_AROUND_RANGE = 60
-local BOSS_REACHED_AT = 100
-local BOSS_QUERY_RANGE = 200
+local BOSS_REACHED_AT = 35
+local BOSS_QUERY_RANGE = 80
 local BOSS_EXTRA_WAIT_MS = 2000
 local BOSS_LAST_LOOT_MS = 1000
 local DROP_DELAY_STAT = "monster_delay_item_drops_millis"
@@ -177,6 +177,7 @@ end
 local BOSS_GONE_CELLS = 60
 
 local function track_boss_loot(b, now)
+    if st.dead[b.id] then return end
     if b.multi == 1 and (b.final or 0) == 0 then
         core.log("Bot: boss loot waiting ignores a non-final boss of a multi-boss fight: " .. tostring(b.path))
         st.bosses[b.id] = nil
@@ -188,6 +189,12 @@ local function track_boss_loot(b, now)
         id = b.id, x = b.x, y = b.y, path = b.path, start = now, last_loot = nil,
         limit = (b.delay or 0) + BOSS_EXTRA_WAIT_MS,
     }
+end
+
+local function boss_candidate(e,delay)
+    if delay>0 then return true end
+    local ok,t=pcall(e.get_threat,e)
+    return ok and type(t)=="table" and t.boss==true
 end
 
 local function boss_states(b, e)
@@ -204,7 +211,7 @@ local function scan_bosses(ctx)
         if id and not st.checked[id] and not st.dead[id] then
             st.checked[id] = true
             local delay = stat(e, DROP_DELAY_STAT)
-            if delay > 0 and e:is_alive() ~= false then
+            if boss_candidate(e,delay) and e:is_alive() ~= false and e:is_hostile()==true then
                 local p = pos_of(e)
                 if p then
                     local b = { id = id, x = p.x, y = p.y, delay = delay, path = tostring(e:get_path() or "") }
@@ -234,6 +241,11 @@ end
 function M.on_entity_died(e)
     local id = e and e:get_id()
     local b = id and st.bosses[id]
+    if not b and id and not st.dead[id] then
+        local delay=stat(e,DROP_DELAY_STAT)
+        local p=pos_of(e)
+        if p and boss_candidate(e,delay) then b={id=id,x=p.x,y=p.y,delay=delay,path=tostring(e:get_path() or "")} end
+    end
     if not b then return end
     local p = pos_of(e)
     if p then b.x, b.y = p.x, p.y end
@@ -253,8 +265,8 @@ function M.on_entity_added(e)
         if dist(p, b) <= BOSS_LOOT_DISTANCE then
             local be = core.object_manager.get_entity(id)
             if be and be:is_alive() == false then
-                core.log("Bot: boss loot dropped instantly, not waiting: " .. tostring(b.path))
-                st.bosses[id] = nil
+                track_boss_loot(b,now)
+                if st.dead[id] then st.dead[id].last_loot=now end
             end
         end
     end
@@ -262,7 +274,9 @@ end
 
 local function scan(ctx, mc)
     local r = tonumber(mc.radius) or 0
-    local list = core.object_manager.get_entities({ kind = "item", max_distance = r > 0 and r or nil }) or {}
+    local list,info = core.object_manager.get_entities({ kind = "item", max_distance = r > 0 and r or nil, report=true })
+    st.scan_complete=type(info)=="table" and info.complete==true and type(list)=="table"
+    list=list or {}
     local found, golds = {}, {}
     for _, e in ipairs(list) do
         local id = e:get_id()
@@ -287,10 +301,10 @@ local function scan(ctx, mc)
     end
     st.list = shown
     for id, f in pairs(st.memory) do
-        if not seen[id] and Move.dist(ctx.pos, f) < 25 then st.used[id] = true end
+        if st.scan_complete and not seen[id] and Move.dist(ctx.pos, f) < 25 then st.used[id] = true end
     end
     for id, g in pairs(st.gold) do
-        if not seen[id] and Move.dist(ctx.pos, g) < 25 then st.gold_used[id] = true end
+        if st.scan_complete and not seen[id] and Move.dist(ctx.pos, g) < 25 then st.gold_used[id] = true end
     end
 end
 
@@ -577,26 +591,22 @@ local function run_bossloot(task, ctx)
     local d = task.data
     if not d or st.dead[d.id] ~= d then return "done", "no longer waiting" end
     local now = ctx.now
-    if dist(ctx.pos, d) <= BOSS_REACHED_AT then
-        if now - d.start > d.limit then
-            core.log(string.format("Bot: finished waiting for boss loot, exceeded wait limit (%.1fs > %.1fs)", (now - d.start) / 1000, d.limit / 1000))
-            st.dead[d.id] = nil
-            return "done", "wait limit reached"
-        end
-        if d.last_loot and now - d.last_loot > BOSS_LAST_LOOT_MS then
-            core.log(string.format("Bot: finished waiting for boss loot, last loot was %.1fs ago", (now - d.last_loot) / 1000))
-            st.dead[d.id] = nil
-            return "done", "boss loot dropped"
-        end
-    end
     local okR, reach = pcall(core.nav.is_reachable, { x = math.floor(d.x + 0.5), y = math.floor(d.y + 0.5) }, 1)
-    if okR and reach == false then return "fail", "boss location is no longer reachable" end
-    local left = string.format("%.1fs", math.max(0, d.limit - (now - d.start)) / 1000)
-    local mob = nearest_mob(ctx)
-    if mob then
-        Move.to(ctx, { x = mob.x, y = mob.y }, "bossloot:mob:" .. tostring(mob.id), { near = math.max(4, ctx.pilot.reach() * 0.5) })
-        return "running", "clearing nearby mobs while waiting for boss loot (limit " .. left .. ")"
+    if okR and reach == false then st.dead[d.id]=nil;return "fail", "boss location is no longer reachable" end
+    if not d.reached and dist(ctx.pos,d)>BOSS_REACHED_AT then
+        local res,why=Move.to(ctx,d,task.key,{near=20})
+        if res=="fail" then st.dead[d.id]=nil;return "fail",why end
+        return "running","returning to the boss loot"
     end
+    d.reached=true
+    local clear,note,timeout=ctx.act.clear_area(ctx,d,task.key)
+    if not clear then
+        d.safe_at=nil
+        if timeout then st.dead[d.id]=nil;return "fail",note end
+        return "running",note
+    end
+    d.safe_at=d.safe_at or now
+    ctx.bot.encounter_pause(now,350)
     local sub = task.state.sub
     if sub and (ctx.tasks.done[sub.key] or ctx.tasks.blacklist[sub.key]) then sub = nil end
     if not sub then
@@ -615,8 +625,24 @@ local function run_bossloot(task, ctx)
         end
         return "running", "looting near the boss: " .. tostring(sub.label) .. (note and (" (" .. tostring(note) .. ")") or "")
     end
+    -- Only end after loot has been drained and the spawn/quiet window elapsed.
+    local quiet=now-d.safe_at>=BOSS_LAST_LOOT_MS and (not d.last_loot or now-d.last_loot>=BOSS_LAST_LOOT_MS)
+    if quiet and now>=d.start+d.limit and now-st.at<=SCAN_MS+100 and st.scan_complete then
+        if st.full then
+            core.log("Bot: boss loot check ended; inventory full, some items may remain")
+            st.dead[d.id]=nil
+            return "done","inventory full; normal loot town-run rules apply"
+        end
+        st.dead[d.id]=nil
+        core.log("Bot: boss loot checked and eligible nearby loot collected")
+        return "done","boss loot checked"
+    end
+    if not st.scan_complete and now>math.max(d.start+d.limit,d.safe_at)+5000 then
+        st.dead[d.id]=nil;return "fail","boss loot scan stayed incomplete"
+    end
+    local left=string.format("%.1fs",math.max(0,math.max(d.start+d.limit,d.safe_at+BOSS_LAST_LOOT_MS)-now)/1000)
     local res, why = Move.to(ctx, d, task.key, { near = 3 })
-    if res == "fail" then return "fail", why end
+    if res == "fail" then st.dead[d.id]=nil;return "fail", why end
     if res == "arrived" then return "running", "waiting for boss loot (limit " .. left .. ")" end
     return "running", "going to the boss location (limit " .. left .. ")"
 end

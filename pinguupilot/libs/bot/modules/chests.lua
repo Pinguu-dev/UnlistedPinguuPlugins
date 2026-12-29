@@ -69,7 +69,7 @@ return Pickup.module({
         local ok, c = pcall(e.get_chest, e)
         return ok and type(c) == "table" and c.locked == true
     end,
-    finish_after_send = true,
+    quick_chest = true,
     max_sends = 4,
     settings = function(mc, W)
         W.choice(mc, "min_rarity", "Min chest rarity", RARITIES)

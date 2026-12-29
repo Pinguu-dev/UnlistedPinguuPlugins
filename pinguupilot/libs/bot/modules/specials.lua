@@ -1672,13 +1672,63 @@ local function map_scripts(ctx, out)
         end
     end
 
-    local balbala = first("Balbala", { kind = "monster", alive = true })
-    if balbala and not seal_open then
-        local okH, h = pcall(balbala.get_health_percent, balbala)
-        if okH and type(h) == "number" and h < 100 then
-            live(out, "balbala", balbala:get_position(), "Fight Balbala", math.max(6, ctx.pilot.reach() * 0.6), { urgent = true })
-        end
+    -- Match the boss, NOT the nearby fog daemon which is also a monster.
+    local balbala=nil
+    for _,e in ipairs(core.object_manager.get_entities({path_contains="Metadata/Monsters/Balbala/Balbala",kind="monster",max_distance=200}) or {}) do
+        local path=tostring(e:get_path())
+        if not path:find("BalbalaFog",1,true) and e:is_alive() then balbala=e; break end
     end
+    if balbala and not seal_open then
+        local okH,h=pcall(balbala.get_health_percent,balbala)
+        local bp=balbala:get_position()
+        if okH and type(h)=="number" and h<99.5 and bp then
+            local a=tostring(anim_name(balbala) or ""):lower()
+            local hidden=balbala:is_targetable()==false
+            for _,b in ipairs(balbala:get_buffs() or {}) do
+                local name=tostring(b.name or ""):lower()
+                if name=="hidden_monster" or name:find("invulnerable",1,true) then hidden=true end
+            end
+            local fog=hidden or a:find("fog",1,true) or a:find("vanish",1,true) or a:find("hide",1,true) or a:find("disappear",1,true)
+            if fog then
+                local f=st.balbala_fog
+                local center=first("BalbalaFogMarker",{range=200})
+                center=center and center:get_position()
+                if not f then
+                    f={i=1,last_at=0}; st.balbala_fog=f
+                    core.log("Bot: Balbala poison phase — release Cyclone and search arena perimeter")
+                end
+                ctx.bot.hold_combat_until=math.max(ctx.bot.hold_combat_until or 0,ctx.now+700)
+                if ctx.pilot.interrupt_channel then ctx.pilot.interrupt_channel("Balbala poison phase") end
+                local points={}
+                for _,e in ipairs(core.object_manager.get_entities({path_contains="BalbalaArenaMarker",max_distance=180}) or {}) do
+                    local p=e:get_position()
+                    if p and (not center or Move.dist(p,center)>30) then table.insert(points,p) end
+                end
+                if center then table.sort(points,function(a,b) return math.atan2(a.y-center.y,a.x-center.x)<math.atan2(b.y-center.y,b.x-center.x) end) end
+                local goal
+                -- Hidden boss coordinates are useful only if away from the fog centre.
+                if bp and (not center or Move.dist(bp,center)>25) and Move.dist(bp,ctx.pos)>7 and reachable(bp,3) then goal=bp end
+                if not goal and #points>0 then
+                    if not f.initialized then
+                        local best=math.huge
+                        for i,p in ipairs(points) do local d=Move.dist(ctx.pos,p); if d<best then best=d; f.i=i end end
+                        f.initialized=true
+                    end
+                    local p=points[f.i]
+                    if not p or Move.dist(ctx.pos,p)<8 or ctx.now-f.last_at>2200 then
+                        f.i=f.i%#points+1; f.last_at=ctx.now; p=points[f.i]
+                    end
+                    goal=p and (walkable_near(p.x,p.y,8) or p)
+                end
+                if goal then live(out,"balbala_fog",goal,"Balbala: search poison phase",3,{urgent=true}) end
+            else
+                if st.balbala_fog then
+                    st.balbala_fog=nil; core.log("Bot: Balbala visible again — resuming boss combat")
+                end
+                live(out,"balbala",bp,"Fight Balbala",math.max(6,ctx.pilot.reach()*0.6),{urgent=true})
+            end
+        end
+    else st.balbala_fog=nil end
 
     local levers, pulled = 0, 0
     for _, e in ipairs(core.object_manager.get_entities({ path_contains = "Maps/Augury/Objects/DoorLever", max_distance = 400 }) or {}) do

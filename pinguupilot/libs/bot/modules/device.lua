@@ -192,6 +192,8 @@ local function block_refused(nodes)
 end
 local sends = {}
 local stuck = {}
+local refused_apply = {}
+local pending_apply
 local omen_toggled = {}
 local rows_cache = { at = nil, rows = nil }
 local bloomed = {}
@@ -206,6 +208,7 @@ function M.on_area(area)
     st = fresh(st.pins)
     sends = {}
     stuck = {}
+    refused_apply = {}
     omen_toggled = {}
     rows_cache = { at = nil, rows = nil }
 end
@@ -530,6 +533,7 @@ local function omens_ready(ctx, mc, names)
 end
 
 local function apply_actions(ctx, mc, row, target_inv, actions, sig)
+    if pending_apply then return "wait","waiting for currency receipt" end
     local missing_tabs = nil
     for _, a in ipairs(actions) do
         local key = tostring(sig) .. "|" .. a.key
@@ -542,16 +546,26 @@ local function apply_actions(ctx, mc, row, target_inv, actions, sig)
                 if ready == "need_stash" or ready == "wait" then return ready, why end
                 if ready == true then
                     if ctx.act.every("device_apply", 900, ctx.now) then
-                        sends[key] = (sends[key] or 0) + 1
-                        if sends[key] > MAX_SENDS then
+                        if (sends[key] or 0) >= MAX_SENDS then
                             stuck[key] = true
                             ctx.log_once("stuck " .. key, "Bot: " .. tostring(a.name) .. " did not change " .. tostring(row.name) .. ", giving up on it")
                         else
                             local r, w = core.inventory.apply(src, cur, target_inv, row, { queued = true })
                             if not r then
                                 core.log("Bot: using " .. tostring(a.name) .. " refused: " .. tostring(w))
+                                if w=="queue_full" or w=="queue_stalled" or w=="busy" then
+                                    st.queue_busy_at=st.queue_busy_at or ctx.now
+                                else
+                                    refused_apply[key]=(refused_apply[key] or 0)+1
+                                    if refused_apply[key]>=MAX_SENDS then stuck[key]=true end
+                                end
                             else
-                                st.at = ctx.now
+                                if r.ticket then
+                                    pending_apply={ticket=r.ticket,key=key,name=a.name}
+                                elseif r.sent~=false then
+                                    sends[key]=(sends[key] or 0)+1
+                                    st.queue_busy_at=nil
+                                end
                             end
                         end
                     end
@@ -568,6 +582,26 @@ local function apply_actions(ctx, mc, row, target_inv, actions, sig)
         if r then return "wait", note end
     end
     return nil
+end
+
+local function poll_apply(ctx)
+    if not pending_apply then return false end
+    local p=pending_apply
+    local r,why=core.inventory.poll_message(p.ticket)
+    if not r and why=="pending" then return true end
+    pending_apply=nil
+    if r and r.sent~=false then
+        sends[p.key]=(sends[p.key] or 0)+1
+        st.queue_busy_at=nil
+    else
+        core.log("Bot: currency receipt "..tostring(p.name).." refused: "..tostring(why or (r and r.sent)))
+        if why=="queue_full" or why=="queue_stalled" or why=="busy" or why=="timeout" then st.queue_busy_at=st.queue_busy_at or ctx.now end
+        if why~="queue_full" and why~="queue_stalled" and why~="busy" and why~="timeout" then
+            refused_apply[p.key]=(refused_apply[p.key] or 0)+1
+            if refused_apply[p.key]>=MAX_SENDS then stuck[p.key]=true end
+        end
+    end
+    return false
 end
 
 local function craftable(mc, tabs, global)
@@ -594,6 +628,17 @@ end
 
 local function preroll_stash(ctx, mc)
     if mc.preroll_stash ~= true or st.preroll_done then return nil end
+    st.preroll_at=st.preroll_at or ctx.now
+    local reason
+    if st.queue_busy_at and ctx.now-st.queue_busy_at>=1500 then reason="currency queue busy"
+    elseif ctx.now-st.preroll_at>=15000 then reason="optional pre-roll time budget" end
+    if reason then
+        st.preroll_done=true
+        st.prefer_ready=true
+        st.at=ctx.now -- mandatory waystone preparation has its own time budget
+        core.log("Bot: skipping optional pre-roll: "..reason.."; using a ready eligible waystone")
+        return nil
+    end
     local open, note = ctx.act.open_stash(ctx)
     if not open then return "running", note end
     local tabs = waystone_tab_names(mc)
@@ -692,6 +737,14 @@ end
 local function prepare_waystone(ctx, mc)
     local global = global_words(mc)
     local best = best_of(mc.specs or {}, main_rows(ctx), nil, global, nil, nil)
+    if st.prefer_ready and (not best or not best.evaluation.met) then
+        local ready
+        for _,row in ipairs(main_rows(ctx)) do
+            local c=tostring(row.class or "")=="Map" and W.candidate(mc.specs or {},W.facts(row),nil,global,nil)
+            if c and c.evaluation.met and (not ready or W.is_better(c,ready)) then ready=c end
+        end
+        best=ready
+    end
     if not best then
         local open, note = ctx.act.open_stash(ctx)
         if not open then return "running", note end
@@ -703,10 +756,14 @@ local function prepare_waystone(ctx, mc)
         for _, s in ipairs(rows) do
             if tostring(s.row.class or "") == "Map" and page_open(s.tab, s.row) then
                 local c = W.candidate(mc.specs or {}, W.facts(s.row), s.tab, global, nil)
-                if c and (best == nil or W.is_better(c, best)) then best = c end
+                if c and (not st.prefer_ready or c.evaluation.met) and (best == nil or W.is_better(c, best)) then best = c end
             end
         end
         if not best then
+            if st.prefer_ready then
+                st.prefer_ready=nil
+                return "running","no ready eligible waystone; preparing one normally"
+            end
             local res, why = craft_one(ctx, mc, tabs, global)
             if res then return res, why end
             if not st.more_ways then
@@ -959,7 +1016,7 @@ end
 
 function M.hub_portal(e)
     local ok, target = pcall(e.get_target_area, e)
-    if ok and target == Atlas.MONASTERY then return true end
+    if ok and (target == Atlas.MONASTERY or (type(target) == "table" and target.id == Atlas.MONASTERY)) then return true end
     return tostring(e:get_name() or ""):lower():find("monastery of the keepers", 1, true) ~= nil
 end
 
@@ -1388,9 +1445,74 @@ local D = {
     stash_open = stash_open,
 }
 
+-- The quest stone is consumed by the Atlas Breach region action, not by
+-- inventory.use or by opening Monastery as a map. Confirm the league flag.
+local breach_reveal_last = -math.huge
+local function breach_reveal(ctx, mc)
+    if mc.strategy ~= "Atlas Progression" or st.node or st.breach_checked then return nil end
+    local p = require("bot.progression").settings(mc)
+    if p.groups["Keepers of the Flame"] ~= true
+        or not (p.states["Keepers of the Flame"] or {})["Use the Breachstone"] then return nil end
+    if core.quests.is_league_flag_set("EndgameQuestBreachCityRevealed") == true then
+        if st.breach_sent then ctx.event("Breach City revealed; progressing to Hive Colony") end
+        st.breach_checked = true
+        return nil
+    end
+    if st.breach_sent then
+        if ctx.now - st.breach_sent < 8000 then return "waiting for Breach City quest confirmation" end
+        st.breach_checked = true
+        ctx.event("Breach reveal did not confirm; continuing other Atlas quests")
+        return nil
+    end
+    if ctx.now - breach_reveal_last < 120000 then return nil end
+    local q = core.quests.get_state("EndgameLeagueBreach")
+    if not q or not tostring(q.text or ""):find("Use the Breachstone", 1, true) then return nil end
+    local stone = false
+    for _, item in ipairs(core.inventory.get_items("main") or {}) do
+        if item.id == "Metadata/Items/QuestItems/Gallows/Endgame/Breachstone" then stone = true; break end
+    end
+    if not stone then st.breach_checked = true; return nil end
+    st.breach_started = st.breach_started or ctx.now
+    if ctx.now - st.breach_started > 6000 then
+        st.breach_checked = true
+        ctx.event("No quest Breach region action yet; continuing other Atlas quests")
+        return nil
+    end
+    if not ctx.act.every("quest_breach_region", 600, ctx.now) then return "locating quest Breach region" end
+    for _, b in ipairs(core.endgame.get_region_actions({ visible = true }) or {}) do
+        if b.action == 1 and b.node_id then
+            local n = core.endgame.get_node(b.node_id)
+            -- The initial quest hand may report can_use=false even when the
+            -- server accepts it. Require the exact quest and locked region;
+            -- never spend a repeat-run stone or click a different region.
+            if n and n.x == b.x and n.y == b.y and n.texts
+                and n.texts.blocked == "Reveal the Breach City to access" then
+                breach_reveal_last = ctx.now
+                local r, why = core.endgame.node_action(b.x, b.y, b.action)
+                if r and r.sent ~= false then
+                    st.breach_sent = ctx.now
+                    ctx.event("Quest Breachstone: requested Breach City reveal")
+                    return "waiting for Breach City quest confirmation"
+                end
+                st.breach_checked = true
+                ctx.event("Quest Breachstone action refused: " .. tostring(why))
+                return nil
+            end
+        end
+    end
+    if not st.breach_centered then
+        st.breach_centered = true
+        local loc = core.endgame.get_starting_locations("AtlasLeagueBreachCentralNode")
+        if loc then pcall(core.endgame.center_camera, { x = loc.x, y = loc.y }) end
+        pcall(core.endgame.load_tiles)
+    end
+    return "locating quest Breach region"
+end
+
 function M.run(ctx)
     local mc = ctx.mcfg(M.id)
     Trace.log("device step " .. tostring(st.step))
+    if poll_apply(ctx) then return "running","waiting for currency receipt" end
     if st.node and ctx.act.every("device_sync_node", 300, ctx.now) then M.sync_node(st.node) end
     if st.step == "waystone" then
         if not st.old_portals then
@@ -1481,11 +1603,21 @@ function M.run(ctx)
             end
             return "running", "putting the held item back"
         end
+        local note = breach_reveal(ctx, mc)
+        if note then return "running", note end
         local okB, errB = pcall(apply_bloom, ctx, mc)
         if not okB then ctx.log_once("bloom error", "Bot: Sacred Bloom error: " .. tostring(errB)) end
         if not st.node then
             if not ctx.act.every("device_nodes", 1000, ctx.now) then return "running", "reading the Atlas" end
             local node, index, count, info, mode = choose_node(mc, st.waystone and st.waystone.tier or 16)
+            if node then
+                local allowed, reason = Atlas.quest_ok(node)
+                if not allowed or node.area == Atlas.MONASTERY then
+                    ban(node)
+                    ctx.event("Atlas node skipped: " .. tostring(node.name or node.area_name) .. " - " .. tostring(reason or "non-map hub"))
+                    return "running", "choosing another Atlas node"
+                end
+            end
             if not node and mode == "wait" then return "running", tostring(info) end
             if not node and mode == "stop" then return "fail", tostring(info) end
             if not node and mode == "ocean" and EF then
@@ -1532,7 +1664,7 @@ function M.run(ctx)
                 table.sort(lines)
                 core.storage.export_file("atlas_last_node.txt", table.concat(lines, string.char(10)))
             end)
-            if ns.completed then Atlas.revisits[node.id] = (Atlas.revisits[node.id] or 0) + 1 end
+            if ns.completed then local key = Atlas.revisit_key(node); Atlas.revisits[key] = (Atlas.revisits[key] or 0) + 1 end
             pcall(core.storage.set, "wisp_map", { area = st.node.area or node.area, wisps = node.state ~= nil and node.state.wisps == true, at = os.time() })
             ctx.event("next map: " .. st.node.name .. ((mc.strategy and mc.strategy ~= "Default") and (" (" .. tostring(info) .. ")") or ""))
         end
@@ -1624,6 +1756,12 @@ function M.run(ctx)
         if res == "fail" then return "fail", note end
         if res then return res, note end
         step("activate_map")
+    end
+    if (st.step == "activate_map" or st.step == "activate") and st.quest_msgs == nil then
+        st.quest_msgs = 0
+        for _, m in ipairs(core.chat.get_messages(30) or {}) do
+            if tostring(m.text or ""):lower():find("required quest state", 1, true) then st.quest_msgs += 1 end
+        end
     end
     if st.step == "activate_map" and st.node.player_hideout and timed_out(ctx, 15000) then
         core.log("Bot: the Player Hideout did not open with a waystone (" .. tostring(st.note) .. "), trying without one")
@@ -1771,7 +1909,7 @@ function M.run(ctx)
         if ctx.act.every("device_questmsg", 800, ctx.now) then
             local n = 0
             for _, m in ipairs(core.chat.get_messages(30) or {}) do
-                if tostring(m.text or ""):find("required quest state", 1, true) then n = n + 1 end
+                if tostring(m.text or ""):lower():find("required quest state", 1, true) then n = n + 1 end
             end
             if st.quest_msgs == nil then
                 st.quest_msgs = n

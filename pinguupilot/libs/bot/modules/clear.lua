@@ -301,7 +301,9 @@ local function scan_entities(ctx)
                             st.uniques[id] = u
                         end
                         u.x, u.y = p.x, p.y
-                        u.targetable = e:is_targetable() == true
+                        local active = require("snapshot").attackable(e)
+                        if active and u.targetable == false then u.parked, u.tried, u.tried_at = nil, 0, nil end
+                        u.targetable = active
                     else
                         local r = st.rares[id]
                         if not r then
@@ -310,7 +312,9 @@ local function scan_entities(ctx)
                             st.rares[id] = r
                         end
                         r.x, r.y, r.alive = p.x, p.y, true
-                        r.attackable = e:is_targetable() == true and e:cannot_be_damaged() ~= true
+                        local active = require("snapshot").attackable(e)
+                        if active and r.attackable == false then r.parked = nil end
+                        r.attackable = active
                         r.encased = Crystals.holds(id, p, r.attackable)
                     end
                 end
@@ -449,7 +453,7 @@ end
 local function request_rares(ctx)
     local out = {}
     for id, r in pairs(st.rares) do
-        if r.alive and not r.skip and not r.child and not r.encased and not (r.parked and ctx.now < r.parked) and not ctx.bot.is_ignored(id) then
+        if r.alive and r.attackable and not r.skip and not r.child and not r.encased and not (r.parked and ctx.now < r.parked) and not ctx.bot.is_ignored(id) then
             local cell, ok = closest_reachable(r, 3)
             if ok then out[#out + 1] = { id = id, cell = cell, label = "Kill rare " .. tostring(r.name) } end
         end
@@ -488,7 +492,7 @@ local function request_nearby(ctx, c)
     for _, r in ipairs(rows) do
         if r.id and r.entity and not r.minion and (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false
             and not ctx.bot.is_ignored(r.id) and not ctx.bot.encounter_blocked(r) and not is_spirit(r.entity:get_path()) and reachable(r, 0)
-            and (r.entity:cannot_be_damaged() ~= true or proximal_tangible(r.entity)) then
+            and require("snapshot").attackable_row(r) then
             cand[#cand + 1] = r
         end
     end
@@ -784,7 +788,10 @@ end
 local function emit_fight(ctx, out, r, pri)
     if r.icon then
         out[#out + 1] = { key = "icon:" .. r.icon, kind = "icon", label = r.label, cell = r.cell, icon = r.icon, score = score(ctx, pri, r.cell) }
-    elseif not ctx.bot.encounter_blocked({ id = r.id, entity = core.object_manager.get_entity(r.id) }) then
+    else
+        local e = core.object_manager.get_entity(r.id)
+        if ctx.bot.encounter_blocked({ id = r.id, entity = e }) then return end
+        if not r.boss and e and not require("snapshot").attackable(e) then return end
         out[#out + 1] = { key = "fight:" .. r.id, kind = "fight", retry_path = not r.boss, label = r.label, entity_id = r.id, cell = r.cell, boss = r.boss, score = score(ctx, pri, r.cell) }
     end
 end
@@ -920,6 +927,7 @@ function M.propose(ctx, out)
         }
     end
     local lw = st.loot_wait
+    if lw and ctx.bot.by_id.loot and ctx.bot.allows(ctx.bot.by_id.loot) then st.loot_wait=nil;lw=nil end
     if lw then
         if ctx.now > lw["until"] then
             st.loot_wait = nil
@@ -991,6 +999,15 @@ local function run_fight(task, ctx)
         st.uniques[id] = nil
         return "done", "killed"
     end
+    local bossish = task.boss or (e and e:get_rarity() == "unique") or (st.boss and st.boss.ids[id])
+    -- A cached task yields when a regular monster is dormant; never mark it killed.
+    if e and not bossish and not require("snapshot").attackable(e) then
+        if st.rares[id] then st.rares[id].attackable = false end
+        st.req_at, st.near_at = -math.huge, -math.huge
+        task.repeatable = true
+        Move.stop_moving()
+        return "done", "waiting for target activation; clearing elsewhere"
+    end
     if ctx.bot.is_ignored(id) then return "fail", "ignored" end
     local p = e and e:get_position()
     if not p then
@@ -1005,7 +1022,9 @@ local function run_fight(task, ctx)
     end
     local d = Move.dist(ctx.pos, p)
     local reach = ctx.pilot.reach()
-    local fighting = ctx.pilot.target_id() ~= nil
+    local tid = ctx.pilot.target_id()
+    local fighting = tid ~= nil
+    local on_target = tid == id
     local ds = task.state.dest
     if not ds or ctx.now - ds.at > 2000 or Move.dist(ds.p, p) > 6 then
         local c, ok = closest_reachable(p, 80)
@@ -1014,8 +1033,7 @@ local function run_fight(task, ctx)
     end
     local dest = ds.cell or p
     local okT, targetable = pcall(e.is_targetable, e)
-    local dormant = okT and targetable == false
-    local bossish = task.boss or e:get_rarity() == "unique" or (st.boss and st.boss.ids[id])
+    local dormant = not require("snapshot").attackable(e)
     if bossish and ctx.pilot.boss_contact and ctx.pilot.boss_contact(id) and ctx.pilot.target_id()==id and not dormant
         and ctx.now >= (task.state.zar_retry or 0) then
         local hp=e:get_health()
@@ -1042,7 +1060,7 @@ local function run_fight(task, ctx)
     else
         task.state.immune_at = nil
     end
-    if not ds.cell and bossish then
+    if not ds.cell and bossish and not dormant then
         local fr = task.state.front
         if not fr or Move.dist(fr.boss, p) > 15 or (not fr.spot and ctx.now - fr.at > 2000) then
             local okT, t = pcall(ctx.area.get_terrain, ctx.area)
@@ -1102,13 +1120,14 @@ local function run_fight(task, ctx)
             tostring(e:cannot_be_damaged()), table.concat(states, " ")))
         own.tried = 0
         for _, u in pairs(st.uniques) do
-            if u.name == name and Move.dist(u, p) < PARK_RANGE then
+            if u.name == name and Move.dist(u, p) < PARK_RANGE and (u.id == id or u.targetable == false) then
                 u.parked = ctx.now + PARK_MS
                 parked += 1
             end
         end
         st.req_at = -math.huge
         core.log("Bot: trying something else first (" .. parked .. " x " .. tostring(name) .. " put off)")
+        task.repeatable = true -- parked, not defeated; re-evaluate on activation
         return "done", "does not wake up"
     end
     local waking = bossish and (dormant or (idle_ms > 1200 and d <= reach) or (idle_ms > WAKE_FAR_MS and Move.dist(ctx.pos, dest) <= 8))
@@ -1150,7 +1169,7 @@ local function run_fight(task, ctx)
     local ex, ey = Poe.edge(ctx.pos.x, ctx.pos.y, p.x, p.y, size)
     local okR, ray = pcall(core.nav.raycast, ctx.pos, { x = ex, y = ey }, { layer = "sight" })
     local hidden = okR and type(ray) == "table" and ray.blocked == true
-    local no_damage = fighting and task.state.hp_at and ctx.now - task.state.hp_at > 2500
+    local no_damage = on_target and task.state.hp_at and ctx.now - task.state.hp_at > 2500
     if d > 10 + (size >= 8 and size or 0) and (hidden or no_damage) then
         local res, why = Move.to(ctx, dest, task.key .. ":los", { near = 8, urgent = true })
         if res == "fail" then return "fail", why end
@@ -1166,7 +1185,7 @@ local function run_fight(task, ctx)
         return "running", "closing in"
     end
     if fighting then
-        Move.circle(ctx, p, reach * 0.7)
+        if on_target then Move.circle(ctx, p, reach * 0.7) end
         return "running", "fighting"
     end
     local idle = ctx.now - task.state.idle_since
@@ -1196,6 +1215,8 @@ function M.run(task, ctx)
             return "fail", why
         end
         if res == "moving" then return "running", "walking to the boss loot" end
+        local safe,note,timeout=ctx.act.clear_area(ctx,task.cell,task.key)
+        if not safe then return timeout and "fail" or "running",note end
         return "running", string.format("waiting for the loot (%.1f s)", (lw["until"] - ctx.now) / 1000)
     end
     if task.kind == "boss" then return run_boss(task, ctx) end

@@ -11,11 +11,13 @@ local M = {
     icon = "package",
     scope = "town",
     order = 1,
-    text = "Identifies items, then puts everything into the stash: into the tabs of every matching rule, currency into the currency tabs, then the dump tabs.",
+    text = "Identifies items, then follows Stasher routing: in-game affinities first, then the configured rest tab. Keeps and locks still apply.",
     defaults = {
         enabled = true,
         identify = true,
         dump_tabs = "1, 2",
+        stasher_affinity = true,
+        stasher_rest = "1",
         currency_tabs = "",
         any_tab = true,
         keep_waystones = 10,
@@ -34,6 +36,9 @@ local M = {
 }
 
 local KEEP_CLASSES = { Map = "keep_waystones", TowerAugmentation = "keep_tablets" }
+-- Imported from the installed Stasher config: affinity=true, rest="1".
+-- No category rules/groups were configured. Storage is per plugin, not shared.
+local AFFINITY_TRIES = 3
 local MAX_TRIES = 5
 local REQUEST_GAP_MS = 500
 local TAB_LOAD_TIMEOUT_MS = 10000
@@ -46,7 +51,7 @@ local IDENTIFY_NPC_BLACKLIST = { "BalbalaNPC" }
 
 local function fresh(tabs)
     return {
-        tabs = tabs, ignored = {}, tries = {}, last_req = {}, same = {}, tab_fail = {}, any_tries = {},
+        tabs = tabs, ignored = {}, tries = {}, last_req = {}, same = {}, tab_fail = {}, any_tries = {}, affinity_tries = {}, affinity_wait = {}, affinity_done = {},
         tab_wait = {}, bad_tab = {}, id_failed = {}, id_tries = {}, read_done = {}, restock_fail = {},
     }
 end
@@ -625,6 +630,12 @@ function M.ensure_identified(ctx)
     local mc = ctx.mcfg(M.id)
     local list = M.unidentified()
     if #list == 0 then
+        -- An identified item can update before the queued receipt is read.
+        -- Collect that receipt before dropping the ticket.
+        if st.id_pending and st.id_pending.ticket and not st.id_pending.done then
+            local _,why=core.inventory.poll_message(st.id_pending.ticket)
+            if why=="pending" then return "running","finishing identify receipt" end
+        end
         st.id_pending = nil
         st.wis_withdraw = nil
         if st.id_npc_used then
@@ -655,7 +666,7 @@ function M.identify_one(mc)
         st.id_failed[k] = true
         return false
     end
-    local r = core.inventory.apply("main", scroll, "main", row, { queued = true })
+    local r = core.inventory.apply("main", scroll, "main", row)
     if not r then st.id_failed[k] = true end
     return true
 end
@@ -673,7 +684,47 @@ local function stash_item(ctx, mc, row, all)
     local k = item_key(row)
     local last = st.last_req[k]
     if last and ctx.now - last < REQUEST_GAP_MS then return "busy", "waiting for the stash" end
-    local tabs = M.targets_of(mc, row, all)
+    -- Let the client's own resolver choose the affinity, regardless of which
+    -- stash tab is on screen. Never force a dump tab before this step.
+    if mc.stasher_affinity ~= false and not st.affinity_done[k] then
+        local resolved, route = core.stash.resolve_deposit(row, { affinity = "only" })
+        if resolved and type(resolved.targets) == "table" and #resolved.targets > 0 then
+            local n = st.affinity_tries[k] or 0
+            if n < AFFINITY_TRIES then
+                local r, why = core.stash.deposit(row, { affinity = "only" })
+                if r then
+                    st.affinity_tries[k] = n + 1
+                    st.last_req[k] = ctx.now
+                    return "sent", "stashing " .. tostring(row.unique_name or row.name) .. " by in-game affinity"
+                end
+                if why == "cursor_not_empty" then return "wait", "the cursor holds an item" end
+                st.affinity_tries[k] = n + 1
+                st.last_req[k] = ctx.now
+                ctx.log_once("affinity refuse " .. tostring(why), "Bot: affinity deposit refused: " .. tostring(why))
+                return "busy", "retrying affinity deposit"
+            end
+            ctx.log_once("affinity full " .. k, "Bot: affinity deposit did not complete; trying Stasher rest tab")
+            st.affinity_done[k] = true
+        elseif route == "no_affinity" or route == "affinity_off" then
+            if route == "affinity_off" then ctx.log_once("affinity off", "Bot: in-game stash affinities are disabled") end
+            st.affinity_done[k] = true
+        elseif route == "cursor_not_empty" then
+            return "wait", "the cursor holds an item"
+        else
+            -- An unreadable/closed window is not evidence of no affinity.
+            -- Keep the item if the resolver cannot make a reliable decision.
+            st.affinity_wait[k] = st.affinity_wait[k] or ctx.now
+            if ctx.now - st.affinity_wait[k] < TAB_LOAD_TIMEOUT_MS then
+                st.last_req[k] = ctx.now
+                return "busy", "reading item affinity"
+            end
+            st.ignored[k] = true
+            ctx.event("could not resolve stash affinity for " .. tostring(row.name) .. ": " .. tostring(route) .. "; leaving in inventory")
+            return "skip"
+        end
+    end
+    local rest = mc.stasher_rest == nil and "1" or tostring(mc.stasher_rest)
+    local tabs = rest ~= "" and find_tabs(all, rest) or {}
     st.tab_fail[k] = st.tab_fail[k] or {}
     local fails = st.tab_fail[k]
     for _, t in ipairs(tabs) do
@@ -730,15 +781,6 @@ local function stash_item(ctx, mc, row, all)
             end
         end
     end
-    if mc.any_tab and (st.any_tries[k] or 0) < 3 then
-        st.any_tries[k] = (st.any_tries[k] or 0) + 1
-        local r, w = core.stash.deposit(row, { any_tab = true })
-        if r then
-            st.last_req[k] = ctx.now
-            return "sent", "stashing " .. tostring(row.unique_name or row.name) .. " into any tab"
-        end
-        ctx.log_once("deposit any " .. tostring(w), "Bot: deposit into any tab refused: " .. tostring(w))
-    end
     st.ignored[k] = true
     local names = {}
     for _, t in ipairs(tabs) do names[#names + 1] = tostring(t.name) end
@@ -794,7 +836,9 @@ function M.run(ctx)
 end
 
 function M.on_area()
+    local pending=st.id_pending
     st = fresh(st.tabs)
+    st.id_pending=pending
 end
 
 return M
