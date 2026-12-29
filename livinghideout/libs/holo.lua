@@ -58,19 +58,9 @@ function Holo.tick(now, show_lane)
     find_lane(now, me, goal and goal.cell and goal or nil)
 end
 
-local function base(wp, s, time, power, light, th)
+local function base(wp, s, power, light, th)
     local at, on = s.at, power > 0.5
-    local color = on and th.accent or STEEL
-    wp:disc(at.x, at.y, BASE_R * 1.7, { color = alpha(color, (on and 60 or 26) * light), edge = alpha(color, 0) })
-    wp:ring(at.x, at.y, BASE_R * light, { width = 4, glow = on and 12 or 5, color = alpha(color, (on and 235 or 120) * light) })
-    if Holo.detail >= 2 then
-        wp:ring(at.x, at.y, BASE_R * 1.28 * light, { width = 3, color = alpha(on and th.accent2 or color, 170 * light), fraction = 0.22, angle = time * 0.9 })
-        wp:ring(at.x, at.y, BASE_R * 1.28 * light, { width = 3, color = alpha(on and th.accent2 or color, 170 * light), fraction = 0.22, angle = time * 0.9 + math.pi })
-    end
-    if on and Holo.detail >= 2 then
-        local wave = time * 0.45 % 1
-        wp:ring(at.x, at.y, BASE_R * (1 + 1.1 * wave), { width = 3, color = alpha(color, 150 * (1 - wave) * light) })
-    end
+    wp:ring(at.x, at.y, BASE_R * light, { role = "target", width = on and 9 or 6, color = alpha(on and th.accent or STEEL, (on and 255 or 150) * light) })
 end
 
 local function layout(wp, w, h)
@@ -168,14 +158,13 @@ local function button(c)
     return clicked, over
 end
 
-local function status(p, wp, player, w, h, time, th)
+local function status(p, wp, player, w, h, th)
     local ground = player:get_ground_position() or player:get_world_position()
     if not ground then return end
     local task = Stations.next_task()
     local going = Trip.going and Stations.of[Trip.going.key]
     local color = (task or going) and th.accent or STEEL
-    wp:ring(ground.x, ground.y, 44, { width = 3, glow = 7, color = alpha(color, 190) })
-    if Holo.detail >= 2 then wp:ring(ground.x, ground.y, 56, { width = 3, color = alpha(th.accent2, 200), fraction = 0.3, angle = -time * 1.2 }) end
+    wp:ring(ground.x, ground.y, 44, { role = "range", width = 3, color = color })
     local x, y = wp:project(ground.x, ground.y, ground.z)
     if not x then return end
     local text = Trip.message(core.get_update_time()) or going and "Going to " .. going.label or task and "Next: " .. task.task or nil
@@ -207,16 +196,14 @@ function Holo.draw(clickable)
     local th = core.ui.theme()
     local now = core.get_update_time()
     local time = th.reduce_motion and 0 or now / 1000
-    if lane then
-        wp:path(lane, { grid = true, width = 9, glow = 12, gradient = { alpha(th.accent, 210), alpha(th.accent2, 210) }, flow = 260, fade_ends = 40 })
-    end
+    if lane then wp:path(lane, { grid = true, role = "route", width = 19, color = th.accent }) end
     local cards = layout(wp, w, h)
     for i, c in ipairs(cards) do
         c.light = th.reduce_motion and 1 or ease((now - c.s.born - i * STAGGER_MS) / BORN_MS)
         c.going = Trip.going ~= nil and Trip.going.key == c.s.key
-        if c.light > 0 then base(wp, c.s, time, (c.s.task or c.going) and 1 or 0, c.light, th) end
+        if c.light > 0 then base(wp, c.s, (c.s.task or c.going) and 1 or 0, c.light, th) end
     end
-    status(p, wp, player, w, h, time, th)
+    status(p, wp, player, w, h, th)
     local over = nil
     for i = #cards, 1, -1 do
         local c = cards[i]
