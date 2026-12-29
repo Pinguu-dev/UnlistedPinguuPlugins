@@ -72,24 +72,27 @@ end
 
 function A.quest_ok(n)
     local s = n.state or {}
-    if s.unlock_met == false then return false end
-    if not n.atlas_row then return true end
-    if not static_rows then
-        static_rows = {}
-        for _, r in ipairs(core.endgame.get_static_nodes() or {}) do
-            if r.atlas_row then static_rows[r.atlas_row] = r end
+    if s.unlock_met == false then return false, n.texts and n.texts.blocked or "node unlock not met" end
+    local r = P.static_row(n)
+    if r then
+        for _, key in ipairs({ "quest_flag", "blocked_flag" }) do
+            local id = r[key]
+            if id and id ~= 0 then
+                local ok, set = league_flag(id)
+                if ok and set == false then
+                    local name = core.quests.league_flag_name(id) or tostring(id)
+                    return false, tostring(r.quest or "Atlas quest") .. ": " .. name
+                end
+            end
         end
-    end
-    local r = static_rows[n.atlas_row]
-    if r and r.quest_flag and r.quest_flag ~= 0 then
-        local ok, set = league_flag(r.quest_flag)
-        if ok and set == false then return false end
     end
     return true
 end
 
 function A.base_ok(n)
     if not A.quest_ok(n) then return false end
+    -- Monastery is a non-combat hub; do not open it as a normal waystone map.
+    if n.area == "ChayulaLeague" then return false end
     if n.map_type and BLOCKED_TYPES[n.map_type] and not Hideouts.is_hideout(n) then return false end
     local label = (tostring(n.area or "") .. " " .. tostring(n.area_name or "") .. " " .. tostring(n.map_pin or "")):lower()
     if label:find("recruit", 1, true) or label:find("outpost", 1, true) or label:find("kingsmarch", 1, true) then return false end
@@ -125,11 +128,14 @@ end
 
 local REVISIT_LIMIT = 2
 A.revisits = {}
+function A.revisit_key(n)
+    return tostring(n.x) .. "," .. tostring(n.y)
+end
 
 local function revisitable(mc, n, blacklist, is_dest)
     local s = n.state or {}
     return mc.dest_start == true and s.completed == true and s.traversable == true and not s.in_progress and not s.failed
-        and not blacklist[n.id] and (A.revisits[n.id] or 0) < REVISIT_LIMIT and is_dest(n) and A.base_ok(n)
+        and not blacklist[n.id] and (A.revisits[A.revisit_key(n)] or 0) < REVISIT_LIMIT and is_dest(n) and A.base_ok(n)
 end
 
 local function startable(mc, n, tier, blacklist, is_dest)
@@ -165,7 +171,7 @@ local function search(nodes, mc, tier, blacklist, is_dest)
                 for _, c in ipairs(n.connections or {}) do
                     local m = by_id[c]
                     local ms = m and m.state or {}
-                    if m and not done[c] and not ms.completed and not ms.failed and not blacklist[c] and (A.allowed(mc, m) or is_dest(m)) then
+                    if m and not done[c] and not ms.completed and not ms.failed and not blacklist[c] and (A.allowed(mc, m) or (is_dest(m) and A.base_ok(m))) then
                         local nd = dist[id] + cost(m)
                         if nd < (dist[c] or math.huge) then
                             dist[c] = nd
@@ -554,9 +560,8 @@ local function progression(mc, nodes, tier, blacklist, now)
     local count = #nodes
     local markers = {}
     for _, g in ipairs(P.GROUPS) do
-        for _, s in ipairs(g.states) do
-            if P.runnable(p, g, s) then markers[#markers + 1] = s end
-        end
+        local s = P.next_state(p, g)
+        if s then markers[#markers + 1] = s end
     end
     local function is_dest(n)
         for _, s in ipairs(markers) do

@@ -104,7 +104,7 @@ Store.register("", {
         boss_patterns = true, effect_patterns = true, sanctum_patterns = true, ultimatum_patterns = true,
         void_fog = true, void_fog_high = false, void_fog_radius = 50,
         strike = true, strike_every = 2, dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, roll_travel = false,
-        sprint_travel = false, sprint_range = 80, roll_stuck = true, roll_stuck_after = 5,
+        sprint_travel = false, sprint_range = 80, roll_stuck = true, roll_stuck_after = 5, interaction_clear_radius = 45,
     },
     ignore = { timer = 10, threshold = 0, white = true, magic = true, rare = false, unique = false },
     priorities = {},
@@ -122,6 +122,7 @@ Bot.phase = "idle"
 Bot.stop_after_map = false
 Bot.pilot = {
     casting = function() return false end,
+    interrupt_channel = function() return false end,
     target_id = function() return nil end,
     out_of_reach = function() return false end,
     reach = function() return 40 end,
@@ -315,6 +316,7 @@ local function update_ignore(now)
     if not id or ignore.ignored[id] then return end
     local e = core.object_manager.get_entity(id)
     if not e then return end
+    if not require("snapshot").attackable(e) then ignore.seen[id] = nil; return end
     local rarity = e:get_rarity()
     if not ignore_kind(rarity) then return end
     local v = e:get_vitals()
@@ -362,7 +364,7 @@ function Bot.engage_watch(ctx)
         return false
     end
     local e = core.object_manager.get_entity(tid)
-    if Bot.encounter_blocked({ id = tid, entity = e }) then
+    if not require("snapshot").attackable(e) or Bot.encounter_blocked({ id = tid, entity = e }) then
         engage.tid = nil
         return false
     end
@@ -472,7 +474,7 @@ end
 local function retreat_cell(ctx)
     local rows = {}
     for _, r in ipairs(require("snapshot").threats({ range = 45, limit = 40 }) or {}) do
-        if r.x and r.y and (r.health_percent == nil or r.health_percent > 0) then rows[#rows + 1] = r end
+        if r.x and r.y and require("snapshot").attackable_row(r) and not Bot.encounter_blocked(r) then rows[#rows + 1] = r end
     end
     if #rows == 0 then return nil end
     local ways = {}
@@ -524,21 +526,23 @@ function Bot.hit_at()
 end
 
 function survive.flee(ctx, v)
-    if v.life_max <= 1 then return false end
-    local draining = false
+    -- CI builds have one life but their energy shield is the survival pool.
+    local ci = v.life_max <= 1 and v.es_max > 0
+    if v.life_max <= 1 and not ci then return false end
+    local draining = ci and (v.share < 0.4 or (survive.fleeing and v.share < 0.65))
     for _, name in ipairs({ "poison", "bleeding" }) do
         local ok, has = pcall(ctx.me.has_buff, ctx.me, name)
         if ok and has == true then draining = true end
     end
     local limit = survive.fleeing and 0.6 or 0.4
-    if not draining or v.body >= limit then
+    if not draining or (ci and v.share >= (survive.fleeing and 0.65 or 0.4)) or (not ci and v.body >= limit) then
         if survive.fleeing then core.log(string.format("Bot: poison or bleeding is over, going on (life %d%%)", math.floor(v.body * 100))) end
         survive.fleeing, survive.flee_cell, survive.flee_from = nil, nil, nil
         return false
     end
     local near = false
     for _, t in ipairs(require("snapshot").threats({ range = 60, limit = 30 }) or {}) do
-        if t.targetable ~= false and (t.health_percent == nil or t.health_percent > 0) then near = true end
+        if t.targetable ~= false and (t.health_percent == nil or t.health_percent > 0) and not Bot.encounter_blocked(t) then near = true end
     end
     if not near then return false end
     if not survive.fleeing then
@@ -557,7 +561,7 @@ function survive.flee(ctx, v)
     survive.flee_from = survive.flee_from or ctx.now
     survive.push(ctx, survive.flee_cell, ctx.now - survive.flee_from < FLEE_HOLD_MS)
     survive.dest, survive.still_at = nil, ctx.now
-    Bot.status = "poisoned or bleeding, getting away"
+    Bot.status = ci and "low energy shield, retreating" or "poisoned or bleeding, getting away"
     return true
 end
 
@@ -659,6 +663,7 @@ function survive.jam(ctx, near)
         j.rolled = true
         local dr = core.movement.get_dodge_roll()
         local cell = dr and dr.ready and retreat_cell(ctx)
+        if cell then Bot.pilot.interrupt_channel("surrounded dodge") end
         if cell and Move.roll(ctx, cell, survive.JAM_ROLL_MS, true) then
             j.at = now - survive.JAM_MS + survive.JAM_ROLL_MS
             Bot.status = "surrounded, rolling out"
@@ -786,7 +791,7 @@ end
 -- snapshot labels them as such. Released Essence monsters remain hittable.
 function Bot.encounter_blocked(row)
     if not row then return false end
-    if require("bot.crystals").blocks(row.id) then return true end
+    if require("bot.crystals").blocks(row.id, row.entity) then return true end
     local e = row.entity
     local p = tostring(e and e:get_path() or row.path or ""):gsub("@%d+$", "")
     if p == "Metadata/MiscellaneousObjects/Monolith" or p == "Metadata/MiscellaneousObjects/MiniMonolith" then return true end
@@ -985,7 +990,7 @@ end
 local function far_blast(ctx)
     local f = evading.far
     if not f then return false end
-    local there = ctx.now < f.till and core.nav.get_danger(f.from)
+    local there = ctx.now < f.till and require("bot.crystals").danger(f.from)
     if there and there.in_danger then return true end
     evading.far = nil
     return false
@@ -1009,6 +1014,7 @@ local function rain_ahead(ctx)
         return false
     end
     Bot.dodge_until = ctx.now + DODGE_HOLD_MS
+    Bot.pilot.interrupt_channel("boss attack")
     Bot.status = "waiting for the attack to end"
     return true
 end
@@ -1021,16 +1027,17 @@ local function evade(ctx)
         return rain_ahead(ctx)
     end
     evading.calm = false
-    local d, why = core.nav.get_danger(ctx.pos)
+    local d, why = require("bot.crystals").danger(ctx.pos)
     if not d then log_once("evade " .. tostring(why), "Bot: dangers not readable: " .. tostring(why)) end
     if not d or not d.in_danger then
         if evading.cell and ctx.now < evading.until_at and Move.dist(ctx.pos, evading.cell) > 3 then
+            Bot.pilot.interrupt_channel("continued evasion")
             Bot.status = "evading"
             return true
         end
         evading.cell, evading.low_since = nil, nil
         if evading.from and ctx.now < evading.wait_until then
-            local there = core.nav.get_danger(evading.from)
+            local there = require("bot.crystals").danger(evading.from)
             if there and there.high then
                 Bot.dodge_until = ctx.now + DODGE_HOLD_MS
                 Bot.status = "waiting for the attack to end"
@@ -1110,6 +1117,7 @@ local function evade(ctx)
         if okT and tp and reach > 0 and Move.dist(safe, tp) > reach then return false end
     end
     if evading.far then Bot.dodge_must = ctx.now + DODGE_HOLD_MS end
+    Bot.pilot.interrupt_channel("danger movement")
     if boss then evading.boss_at = ctx.now end
     if d.high or evading.far or ctx.now - evading.boss_at < BOSS_MEMORY_MS and ctx.now - evading.low_since < LOW_HOLD_MS then Bot.dodge_until = ctx.now + DODGE_HOLD_MS end
     local boss_ok = not e.dodge_boss_only or boss
@@ -1501,7 +1509,8 @@ local CLEAR_BEFORE_PORTAL = 60
 local function enemies_near(range)
     local n = 0
     for _, r in ipairs(require("snapshot").threats({ range = range, limit = 20 }) or {}) do
-        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and Bot.is_ignored(r.id)) then n += 1 end
+        if require("snapshot").attackable_row(r)
+            and not (r.id and Bot.is_ignored(r.id)) and not Bot.encounter_blocked(r) then n += 1 end
     end
     return n
 end
@@ -1543,7 +1552,7 @@ local function exit_map(ctx, reason)
         if not tid then
             local best = nil
             for _, r in ipairs(require("snapshot").threats({ range = CLEAR_BEFORE_PORTAL, limit = 20 }) or {}) do
-                if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and Bot.is_ignored(r.id)) then
+                if require("snapshot").attackable_row(r) and not (r.id and Bot.is_ignored(r.id)) and not Bot.encounter_blocked(r) then
                     if not best or r.distance < best.distance then best = r end
                 end
             end
@@ -1634,6 +1643,13 @@ function Bot.idle_watch(ctx)
         or ritual_running() then
         Bot.idle_reset(); return false
     end
+    if task and Tasks.observe(task,ctx) then
+        Move.stop_moving()
+        Tasks.defer(task,ctx,"15s without objective progress")
+        Bot.essence_focus=nil
+        Bot.idle_watch_state=nil
+        return false
+    end
     local tid = Bot.pilot.target_id()
     local target = tid and core.object_manager.get_entity(tid)
     local okH, hp = false, nil
@@ -1642,7 +1658,13 @@ function Bot.idle_watch(ctx)
     local completed = 0
     for _ in pairs(Tasks.done) do completed += 1 end
     local changed = not w or w.area ~= ctx.area:get_id() or w.map ~= map
-    local progressed = not changed and (Move.dist(pos, w.anchor) >= 4 or map.kills ~= w.kills or map.loot ~= w.loot
+    -- While approaching a sealed crystal, movement away and back is not progress.
+    local essence = Bot.essence_focus
+    local distance = essence and Move.dist(pos, essence)
+    local same_essence = not changed and essence and w.essence_id == essence.id
+    local moved = not changed and (same_essence and (distance < (w.essence_best or math.huge)-3 or (essence.clicks or 0) > (w.essence_clicks or 0))
+        or not same_essence and Move.dist(pos, w.anchor) >= 4)
+    local progressed = not changed and (moved or map.kills ~= w.kills or map.loot ~= w.loot
         or completed > w.completed or (tid and w.tid == tid and hp and w.hp and hp < w.hp))
     if changed or (progressed and not w.exiting) then
         w = { area = ctx.area:get_id(), map = map, anchor = {x=pos.x,y=pos.y}, since = now, tries = 0 }
@@ -1650,13 +1672,17 @@ function Bot.idle_watch(ctx)
     end
     w.seen, w.sample_at, w.tid, w.hp = now, now, tid, hp
     w.kills, w.loot, w.completed = map.kills, map.loot, completed
+    if essence then
+        w.essence_best = w.essence_id == essence.id and math.min(w.essence_best or distance,distance) or distance
+        w.essence_id, w.essence_clicks = essence.id, essence.clicks or 0
+    else w.essence_id, w.essence_best, w.essence_clicks = nil,nil,nil end
     local status = tostring(Bot.status)
     local dodge_stall = status:find("dodging", 1, true) or status:find("evading", 1, true)
         or status:find("waiting for the attack to end", 1, true)
     local action = Bot.idle_stage(w, now, dodge_stall ~= nil)
     if not action then return false end
 
-    local okD, danger = pcall(core.nav.get_danger, pos)
+    local okD, danger = pcall(require("bot.crystals").danger, pos)
     local safe_here = okD and type(danger) == "table" and danger.in_danger == false and not Dangers.due
     local clear_here = not tid
     for _, row in ipairs(require("snapshot").threats({range=80, limit=30}) or {}) do
@@ -1798,10 +1824,17 @@ local function map_tick(ctx)
     local ph = Bot.by_id.playerhideout
     if reason and ph and Bot.enabled(ph) and ph.hold_exit(ctx, reason) then reason = nil end
     Objectives.update(ctx, Bot.map, Store.module("device").strategy)
-    local loot_waiting = false
+    local loot_waiting, boss_loot_waiting = false,false
+    ctx.revisit_deferred=reason=="map done"
     local list = Tasks.collect(Bot.modules, ctx)
+    if reason=="map done" and Tasks.first_deferred_at and ctx.now<Tasks.first_deferred_at then
+        reason=nil -- give the first deferred objective a bounded return chance
+    end
     for _, t in ipairs(list) do
-        if not Tasks.blacklist[t.key] and not Tasks.done[t.key] and t.module.id ~= "clear" and (t.collect or t.module.id == "loot" or (t.score or 0) > 2) then loot_waiting = true end
+        if not Tasks.blacklist[t.key] and not Tasks.done[t.key] and t.module.id ~= "clear" and (t.collect or t.module.id == "loot" or (t.score or 0) > 2) then
+            loot_waiting=true
+            if t.kind=="bossloot" then boss_loot_waiting=true end
+        end
     end
     if loot_waiting then
         Bot.map.waiting_at = ctx.now
@@ -1809,7 +1842,7 @@ local function map_tick(ctx)
         reason = nil
     end
     local hostile = reason ~= nil and reason ~= "too many deaths" and reason ~= "time limit (emergency)" and (enemies_near(CLEAR_BEFORE_PORTAL) > 0 or ritual_running())
-    if reason and not hostile and not (loot_waiting and reason == "map done") then
+    if reason and not hostile and not (loot_waiting and reason == "map done") and not (boss_loot_waiting and reason=="time limit") then
         exit_map(ctx, reason)
         return
     end
@@ -1858,7 +1891,38 @@ local function map_tick(ctx)
         end
         return
     end
+    if Tasks.observe(task,ctx) then
+        Move.stop_moving()
+        Tasks.defer(task,ctx,"15s without objective progress")
+        Bot.essence_focus=nil
+        Bot.idle_watch_state=nil
+        Bot.status="Deferred stalled objective; clearing elsewhere"
+        return
+    end
+    if task.entity_id then
+        local e=core.object_manager.get_entity(task.entity_id)
+        local essence=task.module and task.module.id=="essence"
+        if e and Act.needs_zone(e,essence) then
+            local p=Act.position(e)
+            if p and Move.dist(ctx.pos,p)<=Act.zone_radius(ctx)+18 then
+                local safe,note,timeout=Act.clear_zone(ctx,e,task.key)
+                if not safe then
+                    if timeout then
+                        if Tasks.can_defer(task,ctx) then Tasks.defer(task,ctx,note)
+                        else task.once=true;Tasks.finish(task,"fail",note) end
+                    end
+                    Bot.status=task.label..": "..note
+                    return
+                end
+            end
+        end
+    end
     local st, note = Tasks.run(task, ctx)
+    if st=="defer" then
+        Move.stop_moving()
+        Bot.essence_focus=nil
+        Bot.idle_watch_state=nil
+    end
     Bot.status = task.label .. (note and (": " .. note) or "") .. (st and (" [" .. st .. "]") or "")
 end
 
@@ -1960,6 +2024,10 @@ local function hub_tick(ctx)
     end
     Bot.phase = "town"
     Bot.status = "leaving the monastery"
+    if ctx.now - visit.arrived > 30000 then
+        Bot.stop("Monastery exit stalled; manual quest interaction required")
+        return
+    end
     if ctx.now - visit.arrived > HUB_PORTAL_MS then
         for _, e in ipairs(core.object_manager.get_entities({ kind = "portal", max_distance = 150 }) or {}) do
             if e:is_targetable() == true then
@@ -1980,6 +2048,7 @@ Bot.hub_tick = hub_tick
 function Bot.start()
     if Bot.running then return end
     Bot.idle_reset()
+    Bot.loot_wait_until, Bot.loot_waiting, Bot.loot_confirmed = nil, nil, nil
     Trace.arm(0)
     configure_evade()
     Bot.running = true
@@ -2047,6 +2116,8 @@ local MANUAL_STOPS = { hotkey = true, harness = true, ["scheduled stop"] = true,
 function Bot.stop(reason)
     if not Bot.running then return end
     Bot.idle_reset()
+    Bot.loot_wait_until, Bot.loot_waiting, Bot.loot_confirmed = nil, nil, nil
+    Act.reset_loot()
     if MANUAL_STOPS[reason] and Store.cfg().movement.continuous then
         Store.cfg().movement.continuous = false
         Store.touch()
@@ -2179,9 +2250,29 @@ function Bot.tick(now)
     end
     local ctx = make_ctx(now, me, area)
     if not ctx.pos then return end
+    Bot.interaction_guard_id=nil
     if Bot.phase == "map" then
         local ok, err = pcall(require("bot.crystals").update, ctx.now, ctx.pos)
         if not ok then log_once("encounter scan", "Bot: essence scan error: " .. tostring(err)) end
+        Bot.essence_focus=nil
+        local module=Bot.by_id.essence
+        if ok and module and Bot.allows(module) then
+            Bot.essence_focus=require("bot.crystals").nearby(ctx.pos,65,function(c)
+                local key="essence:"..tostring(c.id)
+                return not Tasks.done[key] and not Tasks.blacklist[key]
+                    and (not Tasks.waiting[key] or now>=Tasks.waiting[key])
+                    and not Tasks.is_deferred(key,now)
+            end)
+        end
+        if Bot.essence_focus then
+            local focus=Bot.essence_focus
+            local cached=Bot.essence_zone_cache
+            if not cached or cached.id~=focus.id or now-cached.at>=120 then
+                local clear=Act.zone_check(ctx,focus)
+                cached={id=focus.id,at=now,clear=clear};Bot.essence_zone_cache=cached
+            end
+            if cached.clear then Bot.encounter_pause(now,500) else Bot.essence_focus=nil end
+        end
     end
     local okF, in_fog = pcall(deadly_fog, ctx)
     if not okF then log_once("deadly fog", "Bot: fog check error: " .. tostring(in_fog)) end
@@ -2196,10 +2287,31 @@ function Bot.tick(now)
     end
     if Bot.phase == "map" then
         survive.sense(ctx)
-        if Bot.idle_watch(ctx) then return end
+        local until_at, confirmed = Act.poll_loot(now, ctx.pos)
+        Bot.loot_wait_until = until_at
+        if now < until_at then
+            Bot.idle_watch_state = nil
+            if not Bot.loot_waiting then
+                Move.sprint_stop("container loot")
+                Move.stop_moving()
+                Bot.loot_waiting = true
+                Bot.loot_origin = { x=ctx.pos.x, y=ctx.pos.y }
+            end
+            Bot.loot_confirmed = confirmed
+        else
+            Bot.loot_waiting, Bot.loot_confirmed, Bot.loot_origin = nil, nil, nil
+            if Bot.idle_watch(ctx) then return end
+        end
         if Bot.dodge_first(ctx) then return end
     end
     if Bot.phase == "map" and Bot.survive_watch(ctx) then return end
+    if Bot.phase == "map" and now < (Bot.loot_wait_until or 0) then
+        -- Combat and emergency dodges are still allowed; exploration, new
+        -- interactions and map exits wait until the drops have settled.
+        Bot.status = Bot.loot_confirmed and string.format("Waiting for container loot (%.1fs)", (Bot.loot_wait_until-now)/1000)
+            or "Waiting for container to open"
+        return
+    end
     if Bot.phase == "map" and Bot.engage_watch(ctx) then return end
     for _, m in ipairs(Bot.modules) do
         if m.takeover and Bot.enabled(m) and (m.id == "story") == Bot.story_on() then
@@ -2225,7 +2337,12 @@ function Bot.tick(now)
 end
 
 function Bot.area_change(area)
+    Bot.essence_focus=nil
+    Bot.interaction_guard_id, Bot.essence_zone_cache=nil,nil
+    Move.sprint_stop("area changed")
     Bot.encounter_wait_until = nil
+    Bot.loot_wait_until, Bot.loot_waiting, Bot.loot_confirmed = nil, nil, nil
+    Act.reset_loot()
     Bot.idle_reset()
     evading = { cell=nil, until_at=0, wait_until=0, boss_at=-math.huge, logged=-math.huge, starts={}, calm_until=-math.huge }
     Bot.dodge_until, Bot.dodge_must, Bot.hold_combat_until = nil, nil, nil
@@ -2263,11 +2380,25 @@ end
 
 function Bot.on_death()
     if not Bot.running then return end
+    Bot.loot_wait_until, Bot.loot_waiting, Bot.loot_confirmed = nil, nil, nil
+    Act.reset_loot()
     Bot.session.deaths = Bot.session.deaths + 1
+    local now = core.get_update_time()
+    local recent = {}
+    for _, at in ipairs(Bot.session.recent_deaths or {}) do
+        if now - at <= 600000 then recent[#recent + 1] = at end
+    end
+    recent[#recent + 1] = now
+    Bot.session.recent_deaths = recent
     if Bot.map then Bot.map.deaths = Bot.map.deaths + 1 end
     Stats.add_death()
     Bot.event("died")
     pcall(survive.report)
+    -- Keep the session running across deaths. The existing per-map death
+    -- limit handles leaving a failed map without stopping the bot.
+    if #recent == 3 then
+        Bot.event("three deaths within ten minutes; continuing mapping")
+    end
 end
 
 function Bot.on_entity_died(e)

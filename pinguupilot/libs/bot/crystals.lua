@@ -1,10 +1,12 @@
 local Crystals = {}
 
-local SCAN_MS = 400
+local SCAN_MS = 250
 local GONE_MS = 3000
 local GONE_CELLS = 40
-local PACK_CELLS = 60
-local PATH = "MiscellaneousObjects/"
+local PATH = "Metadata/MiscellaneousObjects/Monolith"
+local MINI_PATH = "Metadata/MiscellaneousObjects/MiniMonolith"
+local MINI_MATCH = 3
+local MINI_GROUP = 65
 
 local known = {}
 local scanned = -math.huge
@@ -49,7 +51,7 @@ local function touch(entity, now)
     if not id or not p then return nil end
     local c = known[id]
     if not c then
-        c = { id = id, names = {} }
+        c = { id = id, names = {}, minis = {}, members = {} }
         known[id] = c
     end
     c.x, c.y, c.seen, c.entity = p.x, p.y, now, entity
@@ -59,7 +61,8 @@ end
 function Crystals.update(now, pos)
     if now - scanned < SCAN_MS then return known end
     scanned = now
-    local list, why = core.league.essence.get_monoliths()
+    local ok, list, why = pcall(core.league.essence.get_monoliths)
+    if not ok then why, list = list, nil end
     if type(list) ~= "table" and why ~= last_error then
         last_error = why
         core.log("Bot: essences not readable: " .. tostring(why))
@@ -79,9 +82,16 @@ function Crystals.update(now, pos)
             end
         end
     end
+    local minis = {}
     for _, e in ipairs(core.object_manager.get_entities({ path_contains = "Monolith", sleeping = true }) or {}) do
         local path = tostring(e:get_path() or "")
-        if path:find(PATH, 1, true) and not path:find("MiniMonolith", 1, true) then touch(e, now) end
+        if path == PATH then
+            local c = touch(e, now)
+            if c then c.fallback = true end
+        elseif path == MINI_PATH then
+            local p=e:get_position()
+            if p then minis[#minis+1]={id=e:get_id(),x=p.x,y=p.y} end
+        end
     end
     for id, c in pairs(known) do
         if c.seen == now then
@@ -91,11 +101,42 @@ function Crystals.update(now, pos)
         end
         check(c)
     end
+    -- The SDK monolith row links only the rare. Its surrounding MiniMonolith
+    -- objects identify the ordinary captives by their exact grid positions.
+    -- Attribute each mini to the closest main crystal, including released
+    -- crystals in the comparison so an already freed pack is never reassigned.
+    for _, mini in ipairs(minis) do
+        local owner, best=nil, MINI_GROUP*MINI_GROUP
+        for _, c in pairs(known) do
+            local d=(c.x-mini.x)^2+(c.y-mini.y)^2
+            if d<=best then owner,best=c,d end
+        end
+        if owner and not owner.opened then
+            owner.minis[mini.id]={x=mini.x,y=mini.y,seen=now}
+        end
+    end
+    for _, c in pairs(known) do
+        for id, mini in pairs(c.minis) do
+            if now-mini.seen>2000 then c.minis[id]=nil end
+        end
+    end
     return known
 end
 
 function Crystals.get(id)
     return known[id]
+end
+
+function Crystals.clickable(c)
+    if c.opened or not c.entity then return false end
+    -- A successful SDK list is authoritative even if the name list is empty.
+    -- When it fails (e.g. corrupted Essence data), use only the exact monolith
+    -- entity and require an explicitly clickable object.
+    if c.listed then return true end
+    if not c.fallback then return false end
+    local entity = core.object_manager.get_entity(c.id)
+    local ok, clickable = pcall(function() return entity and entity:is_targetable() end)
+    return ok and clickable == true
 end
 
 function Crystals.clicked(id, now)
@@ -114,19 +155,88 @@ function Crystals.freed()
 end
 
 -- Exact IDs only: never suppress unrelated enemies near an Essence.
-function Crystals.blocks(id)
+function Crystals.blocks(id, entity)
     if not id then return false end
     for _, c in pairs(known) do
-        if c.id == id or (not c.opened and c.monster == id) then return true end
+        if c.id == id or (not c.opened and (c.monster == id or c.members[id])) then return true end
+        if not c.opened and entity and Crystals.clickable(c) then
+            local ok, held = pcall(function()
+                local p = entity:get_position()
+                if not p or not near(p,c,MINI_GROUP+MINI_MATCH)
+                    or entity:get_kind()~="monster" or entity:cannot_be_damaged()~=true then return false end
+                if not c.monster and near(p,c,MINI_MATCH) then return true end
+                for _, mini in pairs(c.minis) do
+                    if near(p,mini,MINI_MATCH) then return true end
+                end
+                return false
+            end)
+            if ok and held then c.members[id]=true; return true end
+        end
     end
     return false
 end
 
 function Crystals.holds(id, p, attackable)
     for _, c in pairs(known) do
-        if not c.opened and (c.monster == id or (not attackable and near(p, c, PACK_CELLS))) then return true end
+        if not c.opened then
+            if c.monster==id or c.members[id] then return true end
+            if not attackable and p then
+                if not c.monster and near(p,c,MINI_MATCH) then return true end
+                for _, mini in pairs(c.minis) do
+                    if near(p,mini,MINI_MATCH) then if id then c.members[id]=true end; return true end
+                end
+            end
+        end
     end
     return false
+end
+
+function Crystals.position_blocked(p)
+    if not p then return false end
+    for _,c in pairs(known) do
+        if not c.opened and Crystals.clickable(c) then
+            if near(p,c,MINI_MATCH) then return true end
+            for _,mini in pairs(c.minis) do if near(p,mini,MINI_MATCH) then return true end end
+        end
+    end
+    return false
+end
+
+-- The host's rarity/volatile/melee discs include sealed monsters. Filter
+-- only their passive proximity shapes, not real attacks or ground effects.
+function Crystals.danger(cell)
+    local d, why = core.nav.get_danger(cell)
+    if not d or not d.in_danger or d.complete ~= true or type(d.sources) ~= "table" or #d.sources == 0 then return d, why end
+    local sources, high, removed = {}, false, false
+    for _, s in ipairs(d.sources) do
+        local captive = false
+        if (s.kind == "monster" or s.kind == "melee") and s.id then
+            local e = s.entity or core.object_manager.get_entity(s.id)
+            local ok, held = pcall(function()
+                return e and e:is_alive() == true and e:cannot_be_damaged() == true and Crystals.blocks(s.id,e)
+            end)
+            captive = ok and held == true
+        end
+        if captive then removed = true else
+            sources[#sources+1] = s
+            high = high or s.high == true
+        end
+    end
+    if not removed then return d, why end
+    local filtered = table.clone(d)
+    filtered.sources, filtered.high, filtered.in_danger = sources, high, #sources > 0
+    return filtered, why
+end
+
+function Crystals.nearby(pos, radius, usable)
+    local best, bd=nil,radius*radius
+    for _, c in pairs(known) do
+        if Crystals.clickable(c) and (not usable or usable(c)) then
+            local d=(c.x-pos.x)^2+(c.y-pos.y)^2
+            if d<bd then best,bd=c,d end
+        end
+    end
+    return best
 end
 
 return Crystals

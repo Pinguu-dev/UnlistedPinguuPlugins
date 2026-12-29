@@ -287,10 +287,10 @@ P.GROUPS = {
     }),
     group("Keepers of the Flame", {
         st("Stabilise Breaches", lqf("EndgameBreachBreachesStabilised"), { next = next_static(objective("Breach")), load = objective("Breach"), checks = { module_on("breach", "Breach") } }),
-        st("Use the Breachstone", lqf("EndgameQuestBreachCityRevealed"), hub(BREACH_HUB)),
+        st("Use the Breachstone", lqf("EndgameQuestBreachCityRevealed"), { disabled = true, reason = "Handled by the Map Device quest region action; wait for Breach City reveal" }),
         st("Explore the Hive Fortress", lqf("EndgameBreachHiveFortressEncounterCompleted"), hub(passive("AtlasLeagueBreachSkyhive1", "AtlasLeagueBreachSkyhive2"), { checks = { module_on("breach", "Breach") } })),
         st("Defeat Esh and Tul", lqf("EndgameBreachEshAndTulKilled"), hub(passive("AtlasLeagueBreachCentralNode"), { checks = { module_on("breach", "Breach") } })),
-        st("Defeat Xesht", lqf("BreachBossKilledQuest"), hub(BREACH_HUB)),
+        st("Defeat Xesht", lqf("BreachBossKilledQuest"), { disabled = true, reason = "Requires the Breach pinnacle encounter, not the Monastery hub" }),
     }),
     group("Strange Reflection", {
         st("Defeat Delirious Map Bosses", lqf("DeliriumMapBossesDefeated5"), { next = next_static(objective("Delirium")), load = objective("Delirium"), checks = { module_on("delirium", "Delirium") } }),

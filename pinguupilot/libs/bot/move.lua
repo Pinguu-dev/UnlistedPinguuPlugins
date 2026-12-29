@@ -113,6 +113,7 @@ local function move_skill_key()
 end
 
 function Move.stop_moving()
+    if Move.sprint_stop then Move.sprint_stop("movement stopped") end
     watch_reset()
     local keep = {}
     for _, t in ipairs(tracked) do
@@ -126,9 +127,9 @@ end
 
 function Move.release_all()
     watch_reset()
-    if Move.sprint_stop then Move.sprint_stop("stopped") end
     pcall(core.combat.cancel_actions)
     tracked = {}
+    if Move.sprint_stop then Move.sprint_stop("stopped") end
     local key = move_skill_key()
     if key then core.combat.release_skill(key, { queued = true }) end
 end
@@ -836,14 +837,17 @@ end
 
 line_of = clear_line
 
-local SPRINT_GOAL_GAP = 30
-local SPRINT_EXPIRE_MS = 150
+local SPRINT_GOAL_GAP = 14
+local SPRINT_EXPIRE_MS = 1100
 local SPRINT_START_MS = 1500
 local SPRINT_RETRY_MS = 5000
 local sprint = { on = false, wanted_at = -math.huge, started_at = 0, seen = false, fails = 0, blocked_until = -math.huge, ended = nil }
 
-local SPRINT_MIN_LEG = 35
-local SPRINT_MIN_WAY = 80
+local SPRINT_MIN_LEG = 45
+local SPRINT_MIN_WAY = 55
+local SPRINT_EXTEND_AT = 45
+local SPRINT_EXTEND_MIN = 24
+local SPRINT_GOAL_SHIFT = 18
 local SPRINT_CHECK_MS = 1500
 local SPRINT_MIN_GAIN = 12
 local SPRINT_BAN_MS = 3000
@@ -868,7 +872,7 @@ local function path_left(pos)
     return sum
 end
 
-local function sprint_leg(pos)
+local function sprint_leg(pos, min_length, direction, min_dot)
     if not path then return nil end
     local bi, bd = 1, math.huge
     for i, p in ipairs(path) do
@@ -879,9 +883,18 @@ local function sprint_leg(pos)
     for i = bi, #path do
         if path[i].via then break end
         local d = dist(pos, path[i])
-        if d >= SPRINT_MIN_LEG then
-            if clear_line(pos, path[i]) then best = path[i] end
-            break
+        if d >= (min_length or SPRINT_MIN_LEG) then
+            if direction then
+                local len=math.sqrt(direction.x^2+direction.y^2)
+                if len<=0 or ((path[i].x-pos.x)*direction.x+(path[i].y-pos.y)*direction.y)/(d*len)<(min_dot or 0.85) then break end
+            end
+            if d > 125 then
+                local point={x=pos.x+(path[i].x-pos.x)/d*100,y=pos.y+(path[i].y-pos.y)/d*100}
+                if clear_line(pos,point) then best=point end
+                break
+            end
+            if not clear_line(pos, path[i]) then break end
+            best = path[i]
         end
     end
     return best
@@ -891,24 +904,37 @@ function Move.sprinting()
     return sprint.on and sprint.seen
 end
 
+function Move.sprint_holding()
+    return sprint.on or sprint.prime ~= nil
+end
+
 function Move.sprint_stop(why)
+    sprint.prime = nil
     if not sprint.on then return end
-    local ok, r = pcall(core.movement.set_sprint_held, false, { force = true, queued = true })
-    if sprint.key then
-        core.combat.release_skill(sprint.key, { queued = true })
-        sprint.key = nil
-    end
+    local now = core.get_update_time()
+    -- Release only the physical key that this plugin actually held. The
+    -- SDK's input ownership releases this key even on focus loss/unload.
+    local ok, r = pcall(core.input.release_key, sprint.vk)
     if not ok or not r then return end
+    sprint.vk = nil
     sprint.on = false
-    if sprint.ended ~= why then
-        sprint.ended = why
-        core.log("Bot: sprint ended: " .. tostring(why))
-    end
+    local normal=why=="arrived" or why=="close to the goal" or why=="sprint leg complete" or why=="travel goal changed"
+    sprint.blocked_until = math.max(sprint.blocked_until, now + (normal and 450 or 1200))
+    sprint.settle_until = now + 300
+    sprint.ended = why
+    core.log(string.format("Bot: sprint ended: %s (held %.2fs, confirmed %s)",tostring(why),(now-sprint.started_at)/1000,tostring(sprint.seen)))
 end
 
 function Move.poll_sprint(now)
     searches.ms, searches.n = 0, 0
+    if sprint.on then
+        local input = core.input.get_state()
+        if not input.game_focused or input.paused or input.epoch ~= sprint.input_epoch then
+            Move.sprint_stop("input context changed")
+        end
+    end
     if sprint.on and now - sprint.wanted_at > SPRINT_EXPIRE_MS then Move.sprint_stop("not travelling") end
+    if sprint.prime and now - sprint.wanted_at > SPRINT_EXPIRE_MS then sprint.prime = nil end
 end
 
 local function in_the_way(pos, target, r)
@@ -922,7 +948,8 @@ local function look_for_enemies(ctx, target, range)
     local rows = require("snapshot").threats({ range = range, limit = 20 })
     if not rows then return true end
     for _, r in ipairs(rows) do
-        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not (r.id and ctx.bot and ctx.bot.is_ignored(r.id))
+        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false
+            and not require("bot.crystals").blocks(r.id, r.entity)
             and not (r.entity and tostring(r.entity:get_path() or ""):find("TormentedSpirits", 1, true)) and in_the_way(ctx.pos, target, r) then
             return true
         end
@@ -942,19 +969,61 @@ local function wall_ahead(pos, target)
     local hx, hy = (pos.x - from.x) / step, (pos.y - from.y) / step
     local way = dist(pos, target)
     local turn = way > 0 and (hx * (target.x - pos.x) + hy * (target.y - pos.y)) / way or 1
-    sprint.wall = turn < SPRINT_TURN and not clear_line(pos, { x = pos.x + hx * SPRINT_AHEAD, y = pos.y + hy * SPRINT_AHEAD })
+    -- A backward waypoint is never valid sprint steering, even on open ground.
+    sprint.wall = turn < 0.15 or (turn < SPRINT_TURN and not clear_line(pos, { x = pos.x + hx * SPRINT_AHEAD, y = pos.y + hy * SPRINT_AHEAD }))
     return sprint.wall
 end
 
 local enemies = { at = -math.huge, near = false }
 
 local function enemy_close(ctx, target, range)
-    if ctx.now - enemies.at >= SPRINT_LOOK_MS then enemies = { at = ctx.now, near = look_for_enemies(ctx, target, range) } end
+    if ctx.now - enemies.at >= SPRINT_LOOK_MS or enemies.range ~= range or not enemies.target or dist(enemies.target, target) > 5 then
+        enemies = { at = ctx.now, range = range, target = {x=target.x,y=target.y}, near = look_for_enemies(ctx, target, range) }
+    end
     return enemies.near
 end
 
-local function sprint_step(ctx, pos, target, cell, ev)
-    if not ev.sprint_travel or type(core.movement.set_sprint_held) ~= "function" then
+-- Travel rolls must have a clear full landing corridor, not merely a clear
+-- path waypoint. Recovery/defensive rolls remain separately available.
+local function travel_roll_clear(ctx, target, goal_cell)
+    local pos = ctx.pos
+    local d = dist(pos, target)
+    if d < 12 then return false end
+    local length = ROLL_LENGTH
+    local ok, guard = pcall(core.movement.get_sprint_guard)
+    if ok and type(guard) == "table" then
+        if guard.roll and (guard.roll.active or not guard.roll.ready) then return false end
+        if guard.script_hold or guard.sprinting then return false end
+        length = math.max(length, tonumber(guard.roll_distance) or 0)
+    end
+    local land = {x=pos.x+(target.x-pos.x)/d*length, y=pos.y+(target.y-pos.y)/d*length}
+    if goal_cell and dist(land,goal_cell)+3 >= dist(pos,goal_cell) then return false end
+    if not clear_line(pos, land) or roll_leaves_fence(pos, land) then return false end
+    local rows = require("snapshot").threats({range=length+25,limit=100})
+    if type(rows) ~= "table" then return false end
+    for _, r in ipairs(rows) do
+        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false then
+            if not r.x or not r.y then return false end
+            local ux, uy = (land.x-pos.x)/length, (land.y-pos.y)/length
+            local along = math.clamp((r.x-pos.x)*ux+(r.y-pos.y)*uy,0,length)
+            local closest = {x=pos.x+ux*along,y=pos.y+uy*along}
+            if dist(r,closest) <= 12 then return false end
+        end
+    end
+    local good, danger = pcall(core.nav.get_danger, land)
+    if not good or (type(danger)=="table" and danger.in_danger) then return false end
+    return true
+end
+
+local function sprint_step(ctx, pos, target, cell, ev, near)
+    local function deferred(why)
+        if ctx.now-(sprint.reason_at or -math.huge)>=3000 then
+            sprint.reason_at=ctx.now
+            core.log("Bot: sprint deferred: "..why)
+        end
+        return false
+    end
+    if not ev.sprint_travel or type(core.input.hold_key) ~= "function" then
         Move.sprint_stop("switched off")
         return false
     end
@@ -962,49 +1031,102 @@ local function sprint_step(ctx, pos, target, cell, ev)
         Move.sprint_stop("boss arena")
         return false
     end
-    if dist(pos, cell) < SPRINT_GOAL_GAP then
+    if dist(pos, cell) < math.max(SPRINT_GOAL_GAP,(near or 4)+5) then
         Move.sprint_stop("close to the goal")
-        return false
+        return deferred("close to the goal")
+    end
+    -- A safe next waypoint is an extension of the same held sprint, not a
+    -- new roll. Extend before the current endpoint moves behind the player.
+    if sprint.on and sprint.leg then
+        local old_distance=dist(pos,sprint.leg)
+        if old_distance<SPRINT_EXTEND_AT then
+            local next_leg=sprint_leg(pos,SPRINT_EXTEND_MIN,sprint.direction,sprint.mode=="wasd" and 0.94 or 0.85)
+            if next_leg and dist(pos,next_leg)>old_distance+9 then
+                sprint.leg={x=next_leg.x,y=next_leg.y}
+                sprint.direction={x=next_leg.x-pos.x,y=next_leg.y-pos.y}
+                sprint.trail=nil
+            end
+        end
+        target=sprint.leg
     end
     local range = tonumber(ev.sprint_range) or 80
     if enemy_close(ctx, target, sprint.on and math.min(range, SPRINT_KEEP_RANGE) or range) then
         Move.sprint_stop("enemy near")
-        return false
+        return deferred("enemy near")
     end
     sprint.wanted_at = ctx.now
     if sprint.on then
+        -- This is a straight, confirmed sprint leg. Do not allow a path
+        -- waypoint behind us to steer or start a new roll mid-animation.
+        if sprint.leg and (dist(pos,sprint.leg) < 7
+            or (sprint.leg.x-pos.x)*sprint.direction.x + (sprint.leg.y-pos.y)*sprint.direction.y <= 0) then
+            Move.sprint_stop("sprint leg complete")
+            return false
+        end
+        -- Check the actual displacement, including the first roll. Do not
+        -- issue a second roll or steer backwards to compensate for a bad start.
+        local from = sprint.motion_from or sprint.from
+        if from and dist(pos, from) >= 3 then
+            local dx, dy = pos.x-from.x, pos.y-from.y
+            local hx, hy = sprint.direction.x,sprint.direction.y
+            local len = math.sqrt((dx*dx+dy*dy)*(hx*hx+hy*hy))
+            if len > 0 and (dx*hx+dy*hy)/len < 0.15 then
+                Move.sprint_stop("movement opposite sprint route")
+                sprint.blocked_until = math.max(sprint.blocked_until, ctx.now + SPRINT_RETRY_MS)
+                return false
+            end
+            sprint.motion_from = {x=pos.x,y=pos.y}
+        end
         if sprint.seen then
             if ctx.now - sprint.seen_at > SPRINT_STEER_MS and wall_ahead(pos, target) then
                 Move.sprint_stop("sharp turn")
                 return false
             end
+            -- Re-aim the cursor ahead without pressing the key again or
+            -- issuing an independent Move action that cancels the sprint.
+            if sprint.mode=="click" and ctx.now-(sprint.steer_at or 0)>=(sprint.steer_interval or 180) then
+                sprint.steer_at=ctx.now
+                sprint.steer_interval=math.random(165,195)
+                local d=dist(pos,target)
+                local aim={x=math.floor(pos.x+(target.x-pos.x)/d*math.min(d,32)+0.5),y=math.floor(pos.y+(target.y-pos.y)/d*math.min(d,32)+0.5)}
+                local w=world(aim)
+                local sx,sy,on
+                if w then sx,sy,on=core.render.world_to_screen(w.x,w.y,w.z) end
+                if sx and sy and on and clear_line(pos,aim) and core.input.mouse_move(sx,sy) then
+                    sprint.steer_fails=0
+                else
+                    sprint.steer_fails=(sprint.steer_fails or 0)+1
+                    if sprint.steer_fails>=2 then Move.sprint_stop("safe steering unavailable");return false end
+                end
+            end
             local left = path_left(pos)
             if sprint.path ~= path then
-                sprint.path, sprint.left, sprint.check_at = path, left, ctx.now
+                sprint.path, sprint.left, sprint.check_at, sprint.check_pos = path, left, ctx.now,{x=pos.x,y=pos.y}
             elseif left and sprint.left and ctx.now - sprint.check_at >= SPRINT_CHECK_MS then
-                if sprint.left - left < SPRINT_MIN_GAIN then
+                if sprint.left - left < SPRINT_MIN_GAIN and (not sprint.check_pos or dist(pos,sprint.check_pos)<SPRINT_MIN_GAIN) then
                     core.log(string.format("Bot: sprint makes no headway: %.0f of %.0f cells left after %.1f s at %.0f,%.0f", left, sprint.left, (ctx.now - sprint.check_at) / 1000, pos.x, pos.y))
                     sprint.blocked_until = ctx.now + SPRINT_BAN_MS
                     Move.sprint_stop("not getting closer")
                     return false
                 end
-                sprint.left, sprint.check_at = left, ctx.now
+                sprint.left, sprint.check_at,sprint.check_pos = left, ctx.now,{x=pos.x,y=pos.y}
             end
         end
         local okS, s = pcall(core.movement.get_sprint_state)
         s = okS and type(s) == "table" and s or {}
-        if sprint.key and s.is_sprinting then
-            core.combat.release_skill(sprint.key, { queued = true })
-            sprint.key = nil
-        end
         if s.is_sprinting then
-            if not sprint.seen then sprint.seen_at = ctx.now end
+            if not sprint.seen then sprint.seen_at = ctx.now;core.log("Bot: sprint confirmed by client") end
             sprint.seen = true
+            sprint.missing_at=nil
             sprint.fails = 0
             return true
         end
+        if sprint.seen and not s.blocked and s.held~=false then
+            sprint.missing_at=sprint.missing_at or ctx.now
+            if ctx.now-sprint.missing_at<250 then return true end
+        end
         if not sprint.seen and ctx.now - sprint.started_at < (s.can_sprint and SPRINT_START_MS * 2 or SPRINT_START_MS) then
-            if s.held == false and ctx.act.every("sprint_hold", 150, ctx.now) then pcall(core.movement.set_sprint_held, true, { force = true, queued = true }) end
+            -- Never resend the start/hold while the first roll is pending.
             return true
         end
         if not sprint.seen then
@@ -1020,22 +1142,100 @@ local function sprint_step(ctx, pos, target, cell, ev)
         Move.sprint_stop(sprint.seen and "interrupted" or "did not start")
         return false
     end
-    if ctx.now < sprint.blocked_until or dist(pos, target) <= 12 then return false end
-    if ctx.pilot and ctx.pilot.casting and ctx.pilot.casting() then return false end
-    local okD, dr = pcall(core.movement.get_dodge_roll)
-    if not (okD and type(dr) == "table" and dr.ready and clear_line(pos, target)) then return false end
-    if (path_left(pos) or 0) < SPRINT_MIN_WAY then return false end
+    if ctx.now < sprint.blocked_until or target.via then return deferred("retry cooldown or crossing") end
+    if ctx.pilot and ctx.pilot.casting and ctx.pilot.casting() then return deferred("casting") end
+    local okD, guard, guard_why = pcall(core.movement.get_sprint_guard)
+    if not (okD and type(guard) == "table" and guard.roll and guard.roll.ready
+        and not guard.roll.active and not guard.script_hold and not guard.sprinting
+        and not (guard.binding and guard.binding.down)) then
+        sprint.prime = nil
+        return deferred("dodge not ready or input context: "..tostring(guard_why or (not okD and guard) or "busy"))
+    end
+    -- Use the native sprint-capable binding (action 11), not a generic
+    -- selected-skill press which can roll without setting SprintHeld.
+    local binding=guard.binding
+    if (guard.mode ~= "click" and guard.mode ~= "wasd") or not binding or
+        type(binding.vk) ~= "number" or binding.vk < 8 or (binding.modifier and binding.modifier ~= 0) then
+        sprint.prime=nil
+        return deferred("no supported Dodge/Sprint key binding")
+    end
+    if (path_left(pos) or 0) < SPRINT_MIN_WAY then return deferred("route too short") end
     local leg = sprint_leg(pos)
-    if not leg then return false end
-    if not Move.roll(ctx, leg, 350, true, true) then return false end
-    local okH, r = pcall(core.movement.set_sprint_held, true, { force = true, queued = true })
-    if not (okH and r) then
-        if sprint.key then core.combat.release_skill(sprint.key, { queued = true }) end
-        sprint.key = nil
+    if not leg or not travel_roll_clear(ctx, leg, cell) then return deferred("no clear forward roll corridor") end
+    -- Click mode aims directly down the route. WASD needs a confirmed movement
+    -- direction first. Holding action 11 is the ONE dodge press; leaving it
+    -- down converts that very roll into sprint, no second press or packet.
+    local prime = sprint.prime
+    if not prime or dist(prime.goal, cell) > 8 or dist(prime.leg, leg) > 18 then
+        if guard.mode == "wasd" and not Move.issue(leg) then return false end
+        sprint.prime = { at=ctx.now, from={x=pos.x,y=pos.y}, leg={x=leg.x,y=leg.y}, goal={x=cell.x,y=cell.y} }
         return true
     end
+    if ctx.now - prime.at > 1250 then
+        sprint.prime = nil
+        sprint.blocked_until = ctx.now + SPRINT_RETRY_MS
+        return deferred("forward direction could not be confirmed")
+    end
+    local dx,dy=pos.x-prime.from.x,pos.y-prime.from.y
+    local hx,hy=prime.leg.x-prime.from.x,prime.leg.y-prime.from.y
+    local step=math.sqrt(dx*dx+dy*dy)
+    local len=math.sqrt(hx*hx+hy*hy)
+    if guard.mode == "wasd" and (not guard.moving or step < 3) then return true end
+    if guard.mode == "wasd" and (len == 0 or (dx*hx+dy*hy)/(step*len) < 0.8) then
+        sprint.prime = nil
+        sprint.blocked_until = ctx.now + SPRINT_RETRY_MS
+        return false
+    end
+    -- In click mode the game aims Dodge/Sprint through the cached cursor.
+    -- A Move command alone does not guarantee that cache points forward.
+    if guard.mode == "click" then
+        local d=dist(pos,leg)
+        if d < 12 then sprint.prime=nil; return false end
+        local aim={x=math.floor(pos.x+(leg.x-pos.x)/d*math.min(d,26)+0.5),y=math.floor(pos.y+(leg.y-pos.y)/d*math.min(d,26)+0.5)}
+        local cursor=core.input.get_cursor_world()
+        local grid=cursor and cursor.grid
+        local aligned=false
+        if grid then
+            local ax,ay=grid.x-pos.x,grid.y-pos.y
+            local al=math.sqrt(ax*ax+ay*ay)
+            aligned=al>=8 and (ax*(leg.x-pos.x)+ay*(leg.y-pos.y))/(al*d)>=0.90
+                and clear_line(pos,grid)
+        end
+        if not prime.aimed_at or not aligned then
+            if not prime.aimed_at or ctx.now-prime.aimed_at>=150 then
+                local w=world(aim)
+                local sx,sy,on
+                if w then sx,sy,on=core.render.world_to_screen(w.x,w.y,w.z) end
+                if not (sx and sy and on and core.input.mouse_move(sx,sy)) then
+                    sprint.prime=nil; sprint.blocked_until=ctx.now+SPRINT_RETRY_MS; return deferred("cursor aim refused or off-screen")
+                end
+                prime.aimed_at=ctx.now
+                prime.aim_settle_ms=math.random(50,75)
+            end
+            return true
+        end
+        -- Allow the native cursor read to settle before pressing the key.
+        if ctx.now-prime.aimed_at < (prime.aim_settle_ms or 50) then return true end
+    end
+    local input=core.input.get_state()
+    if not input.game_focused or input.paused or input.ui_waits or input.ui_pointer then
+        sprint.prime=nil; return deferred("game not focused or UI owns input")
+    end
+    sprint.prime = nil
+    local okH, r, why = pcall(core.input.hold_key, binding.vk)
+    if not (okH and r) then
+        sprint.blocked_until = ctx.now + SPRINT_RETRY_MS
+        return deferred("Dodge/Sprint key hold refused: "..tostring(why or r))
+    end
+    sprint.vk, sprint.input_epoch = binding.vk, input.epoch
+    core.log("Bot: dodge/sprint key pressed once and held towards route (" .. tostring(binding.label or binding.vk) .. ")")
     sprint.on, sprint.seen, sprint.started_at = true, false, ctx.now
     sprint.from = { x = pos.x, y = pos.y }
+    sprint.motion_from = {x=pos.x,y=pos.y}
+    sprint.leg = {x=leg.x,y=leg.y}
+    sprint.direction = { x = leg.x-pos.x, y = leg.y-pos.y }
+    sprint.mode,sprint.steer_at,sprint.steer_fails,sprint.missing_at=guard.mode,ctx.now,0,nil
+    sprint.steer_interval=math.random(165,195)
     sprint.path, sprint.trail, sprint.wall = nil, nil, nil
     return true
 end
@@ -1072,10 +1272,10 @@ local function stuck_watch(ctx, goal_cell, casting)
         local ok,c=pcall(core.nav.find_walkable_cell,x,y,4,{reachable=true})
         if ok and c and dist(pos,c)>=10 and not roll_leaves_fence(pos,c) and (turn==0 or clear_line(pos,c)) then
             local good,g=pcall(core.nav.get_danger,{x=math.floor(c.x),y=math.floor(c.y)})
-            if good and ((type(g)=="table" and g.in_danger==false) or (not ev.enabled and g==nil)) then
+            if good and ((type(g)=="table" and g.in_danger==false) or (not ev.enabled and g==nil)) and travel_roll_clear(ctx,c) then
                 local elapsed=(now-watch.anchor.since)/1000
                 Move.sprint_stop("stuck recovery"); Move.stop_moving(); watch.sequence+=1
-                if not Move.roll(ctx,c,ROLL_GAP_MS,true) then Move.reset(); return false end
+                if not Move.roll(ctx,c,ROLL_GAP_MS,true,false,true) then Move.reset(); return false end
                 Move.reset(); watch.area,watch.pause_until=area,now+750
                 core.log(string.format("Bot: stuck watchdog: no movement for %.1f s, dodge rolling",elapsed))
                 Move.status="unstuck: dodge roll"; return true
@@ -1099,15 +1299,38 @@ function Move.to(ctx, cell, key, opts)
     end
     last_call = now
     if dist(pos, cell) <= near then
+        Move.sprint_stop("arrived")
         watch_reset()
         Move.status = "arrived"
         if opts.circle then Move.circle(ctx, cell, near) end
         return "arrived"
     end
     if goal and goal.key == key and goal.dest and dist(goal, cell) <= REPATH_GOAL_SHIFT and dist(goal.dest, cell) > near and dist(pos, goal.dest) <= math.max(near, 6) then
+        Move.sprint_stop("arrived")
         watch_reset()
         Move.status = "arrived (closest walkable spot)"
         return "arrived"
+    end
+    local casting = ctx.pilot.casting()
+    if not opts.urgent and casting then
+        Move.sprint_stop("casting")
+        watch_reset()
+        if anchor then anchor.at = now end
+        Move.status = "waiting for the cast"
+        return "moving"
+    end
+    -- Hold a single startup direction until the roll becomes a sprint. Do
+    -- not repath, reissue Move, or start another roll in the startup window.
+    if sprint.on then
+        local ev = ctx.cfg and ctx.cfg.evade
+        local reverse = sprint.direction and (cell.x-pos.x)*sprint.direction.x+(cell.y-pos.y)*sprint.direction.y<=0
+        if not ev or casting or opts.urgent or opts.no_sprint or not goal or not path or goal.key ~= key or dist(goal,cell) > SPRINT_GOAL_SHIFT or reverse then
+            Move.sprint_stop("travel goal changed")
+        elseif sprint.leg then
+            sprint_step(ctx,pos,sprint.leg,cell,ev,near)
+        end
+        Move.status = sprint.on and (sprint.seen and "sprinting" or "starting sprint") or "ending sprint"
+        return "moving"
     end
     local paced = check_pace(now, pos, cell)
     if paced == "give_up" then
@@ -1115,13 +1338,6 @@ function Move.to(ctx, cell, key, opts)
         return "fail", "going back and forth"
     elseif paced == "straight" then
         goal = nil
-    end
-    local casting = ctx.pilot.casting()
-    if not opts.urgent and casting then
-        watch_reset()
-        if anchor then anchor.at = now end
-        Move.status = "waiting for the cast"
-        return "moving"
     end
     if stuck_watch(ctx, cell, casting) then return "moving" end
     if not goal or goal.key ~= key or dist(goal, cell) > REPATH_GOAL_SHIFT or (path and select(2, segment_nearest(pos)) > REPATH_DRIFT) then
@@ -1198,6 +1414,7 @@ function Move.to(ctx, cell, key, opts)
     end
     if not path then return "moving" end
     local target = lookahead(pos, Move.sprinting() and SPRINT_LOOKAHEAD or nil)
+    if target.via then Move.sprint_stop("crossing ahead") end
     if target.via and target.via_kind == "plugin" and dist(pos, target) < 8 then
         local l = target.lands or target
         if dist(pos, l) < 6 then
@@ -1273,10 +1490,52 @@ function Move.to(ctx, cell, key, opts)
         return "moving"
     end
     local ev = ctx.cfg and ctx.cfg.evade
-    local sprinting = ev ~= nil and sprint_step(ctx, pos, target, cell, ev)
-    if ev and not sprinting and ev.roll_travel and dist(pos, target) > 12 and dist(pos, cell) > 15 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
+    if now < (sprint.settle_until or 0) or now < (Move.travel_roll_until or 0) then
+        Move.status = "settling travel movement"
+        return "moving"
+    end
+    if not opts.urgent and not opts.no_sprint and not sprint.on and not sprint.prime and not target.via
+        and ctx.pilot and ctx.pilot.travel_dash and dist(pos,cell)>25 then
+        local dash=lookahead(pos,35)
+        if dash and not dash.via and dist(pos,dash)>=22 and dist(pos,dash)<=45
+            and clear_line(pos,dash) and not roll_leaves_fence(pos,dash) and dist(dash,cell)+4<dist(pos,cell) then
+            local threats=require("snapshot").threats({range=22,limit=30})
+            local good,danger=pcall(core.nav.get_danger,dash)
+            if type(threats)=="table" and #threats==0 and good and (type(danger)~="table" or not danger.in_danger)
+                and ctx.pilot.travel_dash(ctx,dash) then
+                Move.travel_roll_until=now+700
+                Move.status="Rending Dash mobility"
+                return "moving"
+            end
+        end
+    end
+    local sprinting = not opts.urgent and not opts.no_sprint and ev ~= nil and sprint_step(ctx, pos, target, cell, ev, near)
+    if sprinting and sprint.prime and not sprint.on then
+        Move.status = "aligning sprint direction"
+        return "moving"
+    end
+    if sprint.on and not sprinting then
+        Move.status = "ending sprint"
+        return "moving"
+    end
+    if sprint.on and not sprint.seen then
+        Move.status = "starting sprint"
+        return "moving"
+    end
+    if now < (sprint.settle_until or 0) then return "moving" end
+    if sprinting and sprint.direction then
+        local dx,dy = target.x-pos.x,target.y-pos.y
+        if dx*sprint.direction.x+dy*sprint.direction.y <= 0 then
+            Move.sprint_stop("reverse waypoint")
+            Move.reset()
+            return "moving"
+        end
+        sprint.direction = {x=dx,y=dy}
+    end
+    if ev and not sprinting and not sprint.on and now >= sprint.blocked_until and ev.roll_travel and not target.via and dist(pos, target) > 12 and dist(pos, cell) > 25 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
         local okD, dr = pcall(core.movement.get_dodge_roll)
-        if okD and type(dr) == "table" and dr.ready and clear_line(pos, target) and Move.roll(ctx, target, 350, true) then
+        if okD and type(dr) == "table" and dr.ready and travel_roll_clear(ctx, target, cell) and Move.roll(ctx, target, 1000, true, false, true) then
+            Move.travel_roll_until = now + 650
             Move.status = "dodge rolling"
             return "moving"
         end
@@ -1291,14 +1550,14 @@ function Move.to(ctx, cell, key, opts)
         rolls.best = to_goal
         rolls.n = 0
     end
-    if anchor and dist(pos, anchor) < STUCK_CELLS and now - anchor.at >= ROLL_AFTER_MS and dist(pos, target) > 4 then
+    if not sprinting and not sprint.on and anchor and dist(pos, anchor) < STUCK_CELLS and now - anchor.at >= ROLL_AFTER_MS and dist(pos, target) > 4 then
         if rolls.n >= 2 and to_goal < CREEP_FAR then
             core.log("Bot: rolling does not get closer to " .. tostring(key) .. ", giving up on it")
             rolls.n = 0
             Move.reset()
             return "fail", "stuck (rolling did not help)"
         end
-        if rolls.n < 2 and Move.roll(ctx, target) then
+        if rolls.n < 2 and travel_roll_clear(ctx, target) and Move.roll(ctx, target, nil, false, false, true) then
             rolls.n = rolls.n + 1
             rolls.pos = { x = pos.x, y = pos.y }
             Move.status = "dodge rolling through"
@@ -1343,16 +1602,24 @@ local function dodge_skill(now)
     return dodge.skill
 end
 
-function Move.roll(ctx, cell, gap, quiet, keep)
+function Move.roll(ctx, cell, gap, quiet, keep, directed)
     local now = ctx.now
+    if sprint.on or sprint.prime then
+        Move.sprint_stop("dodge requested")
+        return false -- do not stack a second roll onto a held sprint key
+    end
     if now - (Move.roll_at or -math.huge) < (gap or ROLL_GAP_MS) then return false end
     if roll_leaves_fence(ctx.pos, cell) then return false end
     Move.roll_at = now
     local w = world(cell)
     local c = Move.context()
     local sk = dodge_skill(now)
+    if directed then
+        local ok, g = pcall(core.movement.get_sprint_guard)
+        if ok and type(g) == "table" and g.roll_key then sk = {skill_key = g.roll_key, instance_id = g.instance_id} end
+    end
     if w and c and sk and (sk.skill_key or sk.instance_id) then
-        local r, why = core.combat.use_skill(sk.skill_key or sk.instance_id, w, c, { flags = 0x0400 })
+        local r, why = core.combat.use_skill(sk.skill_key or sk.instance_id, w, c, { flags = directed and 0 or 0x0400, aim = directed and "argument" or "auto" })
         if r then
             Move.track(r.ticket, "roll")
             local rid = r.instance_id or sk.instance_id or sk.skill_key
@@ -1367,6 +1634,7 @@ function Move.roll(ctx, cell, gap, quiet, keep)
         end
         core.log("Bot: dodge roll refused: " .. tostring(why))
     end
+    if directed or keep then return false end
     local r = core.movement.set_dodge_roll_state(true, { queued = true })
     if r then
         core.movement.set_dodge_roll_state(false, { queued = true })
@@ -1512,6 +1780,7 @@ function Move.stop_roll()
 end
 
 function Move.urgent(ctx, cell)
+    Move.sprint_stop("urgent movement")
     cell = inside_fence(cell)
     local w = world(cell)
     if not w then return false end

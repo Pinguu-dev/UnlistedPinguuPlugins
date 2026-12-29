@@ -78,7 +78,12 @@ end
 
 local overlay_error = nil
 
-function UI.render(theme)
+function UI.render(theme, hide_automation)
+    if hide_automation then
+        -- Slot locks are an independent inventory helper; leave them visible.
+        Lock.render(theme)
+        return
+    end
     local exped = Bot.by_id.expedition
     if exped and exped.overlay then
         local ok, err = pcall(exped.overlay, theme)

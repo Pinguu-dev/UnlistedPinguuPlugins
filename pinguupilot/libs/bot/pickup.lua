@@ -103,17 +103,21 @@ function Pickup.module(spec)
         end
         if spec.run then return spec.run(e, task, ctx, st) end
         task.state.sends = task.state.sends or 0
-        local res, why = ctx.act.interact(ctx, e, task.key, { range = spec.range, force = task.data and task.data.force })
+        if spec.quick_chest and task.state.sends >= (spec.max_sends or MAX_SENDS) then
+            st.used[task.entity_id] = true
+            return "fail", "chest did not open after retries"
+        end
+        local res, why = ctx.act.interact(ctx, e, task.key, { range = spec.range, force = task.data and task.data.force, quick_chest = spec.quick_chest })
         if res == "sent" then
             task.state.sends = task.state.sends + 1
-            if task.state.sends >= (spec.max_sends or MAX_SENDS) then
+            if not spec.quick_chest and task.state.sends >= (spec.max_sends or MAX_SENDS) then
                 st.used[task.entity_id] = true
                 if spec.finish_after_send then return "done", "used" end
                 return "fail", "no reaction"
             end
         end
         if res == "fail" then return "fail", why end
-        return "running", res
+        return "running", spec.quick_chest and (why or res) or res
     end
 
     return M

@@ -11,18 +11,190 @@ local SETTLE_MS = 1000
 local CLOSE_AFTER_SENDS = 2
 
 local last = {}
+local pace_offset = {}
 local approach = {}
+local containers = {}
+local zone_wait = {}
+local essence_aim = {}
+function Act.reset_essence_aim(id)
+    essence_aim[id]=nil
+end
+local LOOT_WAIT_MS = 1800 -- empty/unreadable chest fallback, not a mandatory delay
+local LOOT_RADIUS = 28
+local LOOT_SCAN_MS = 100
+local OPEN_CONFIRM_MS = 2500
+local CHEST_CONFIRM_MS = 1100
 
 function Act.every(key, ms, now)
     local t = last[key]
-    if t and now - t < ms then return false end
+    -- Vary only ordinary interaction pacing. No waits on defensive actions,
+    -- key-up, loot detection, cooldown reads or safety checks.
+    local prefix=tostring(key)
+    local varied=prefix:find("^interact:") or prefix:find("^essence%-aim:")
+        or prefix:find("^pickup:") or prefix:find("^craft:") or prefix:find("^vaal:")
+        or prefix:find("^device_apply") or prefix:find("^device_withdraw")
+        or prefix:find("^service:") or prefix:find("^service_pick:")
+    local offset=varied and (pace_offset[key] or 0) or 0
+    if t and now - t < ms+offset then return false end
     last[key] = now
+    pace_offset[key]=varied and math.random(0,math.min(35,math.floor(ms*0.12))) or nil
     return true
 end
 
 function Act.reset()
     last = {}
+    pace_offset = {}
     approach = {}
+    Act.reset_loot()
+end
+
+function Act.reset_loot()
+    containers = {}
+    zone_wait = {}
+    essence_aim = {}
+end
+
+local function container_state(e)
+    local okK, kind = pcall(function() return e:get_kind() end)
+    local okC, chest = pcall(function() return e:get_chest() end)
+    local okP, path = pcall(function() return e:get_path() end)
+    local c = okC and type(chest) == "table" and chest or nil
+    if not ((okK and kind == "chest") or c or (okP and type(path) == "string" and path:find("/Chests/", 1, true))) then return nil end
+    if c and c.open_on_damage then return nil end
+    local okO, opened = pcall(function() return e:is_opened() end)
+    if (okO and opened == true) or (c and c.opened == true) then return "opened" end
+    if (okO and opened == false) or (c and c.opened == false) then return "closed" end
+    return nil
+end
+
+function Act.needs_zone(e, essence)
+    return essence == true or container_state(e) == "closed"
+end
+
+function Act.zone_radius(ctx)
+    return math.clamp(tonumber(ctx.cfg and ctx.cfg.evade and ctx.cfg.evade.interaction_clear_radius) or 45, 10, 120)
+end
+
+-- Check both the player's surroundings and the actual container, not only
+-- the limited Co-Pilot target list. An unreadable scan never grants clearance.
+function Act.zone_check(ctx, p)
+    if not p or not ctx.pos then return false,nil,0 end
+    local radius=Act.zone_radius(ctx)
+    local ok, rows, info=pcall(core.object_manager.get_entities,{kind="monster",max_distance=math.ceil(radius+Move.dist(ctx.pos,p)),report=true})
+    if not ok or type(rows)~="table" or type(info)~="table" or info.complete~=true then return false,nil,0 end
+    local count,best,bd=0,nil,math.huge
+    for _, e in ipairs(rows) do
+        local read,id,at,alive,hostile,targetable,immune=pcall(function()
+            return e:get_id(),e:get_position(),e:is_alive(),e:is_hostile(),e:is_targetable(),e:cannot_be_damaged()
+        end)
+        if not read or not at or not id then return false,nil,count end
+        if Move.dist(ctx.pos,at)<=radius or Move.dist(p,at)<=radius then
+            -- Non-hostile markers are not actors with Life. A confirmed
+            -- non-hostile or dead entity cannot block a safe interaction.
+            if hostile==false or alive==false then continue end
+            if alive==nil or hostile==nil then return false,nil,count end
+            if alive and hostile and not require("bot.crystals").blocks(id,e) then
+                -- Dormant untargetable invulnerable entities are not active mobs.
+                if not (targetable==false and immune==true) then
+                    count+=1
+                    local d=Move.dist(ctx.pos,at)
+                    if targetable==true and immune~=true and d<bd and not ctx.bot.is_ignored(id) then
+                        local okH,hp=pcall(e.get_health,e)
+                        best,bd={id=id,x=at.x,y=at.y,hp=okH and tonumber(hp) or nil},d
+                    end
+                end
+            end
+        end
+    end
+    return count==0,best,count
+end
+
+function Act.clear_area(ctx,p,key)
+    local clear, enemy, count=Act.zone_check(ctx,p)
+    if clear then zone_wait[key]=nil; return true end
+    ctx.bot.essence_focus=nil -- enable the normal Shroud/Whirling combat rotation
+    ctx.bot.interaction_guard_id=enemy and enemy.id or nil
+    ctx.bot.encounter_pause(ctx.now,350)
+    local w=zone_wait[key]
+    if not w or count<w.count or enemy and w.id==enemy.id and enemy.hp and w.hp and enemy.hp<w.hp then
+        w={at=ctx.now,count=count};zone_wait[key]=w
+    end
+    w.id,w.hp=enemy and enemy.id,enemy and enemy.hp
+    if ctx.now-w.at>=30000 then zone_wait[key]=nil;return false,"safe zone could not be cleared",true end
+    if enemy then
+        Move.sprint_stop("clearing interaction zone")
+        local reach=math.max(5,ctx.pilot.reach()*0.75)
+        if Move.dist(ctx.pos,enemy)>reach or ctx.pilot.target_id()~=enemy.id then
+            Move.to(ctx,enemy,key..":guard:"..enemy.id,{near=math.min(8,reach),no_sprint=true})
+        end
+    end
+    return false,count>0 and ("clearing safe zone ("..count.." mobs)") or "waiting for readable safe zone"
+end
+
+function Act.clear_zone(ctx,e,key)
+    return Act.clear_area(ctx,Act.position(e),key)
+end
+
+local function nearby_loot(pos)
+    if not pos then return nil end
+    local ok, items, info = pcall(core.object_manager.get_entities, {kind="item", max_distance=80, report=true})
+    if not ok or type(items)~="table" or type(info)~="table" or info.complete~=true then return nil end
+    local ids={}
+    for _, item in ipairs(items) do
+        local p=Act.position(item)
+        local id=item:get_id()
+        if not p or not id then return nil end
+        if Move.dist(pos,p)<=LOOT_RADIUS then ids[id]=true end
+    end
+    return ids
+end
+
+local function container_candidate(e)
+    if container_state(e) ~= "closed" then return nil end
+    local id = e:get_id()
+    if type(id) ~= "number" or id <= 0 then return nil end
+    local pos=Act.position(e)
+    return { id = id, pos = pos, before=nearby_loot(pos) }
+end
+
+local function note_container(candidate, now, confirm_ms)
+    if not candidate or containers[candidate.id] then return end
+    containers[candidate.id] = { until_at = now + (confirm_ms or OPEN_CONFIRM_MS), pos = candidate.pos, before=candidate.before }
+end
+
+-- Wait for a real opening rather than counting from the queued click. A
+-- failed click gets only a bounded confirmation window, then can retry.
+function Act.poll_loot(now, pos)
+    local pending_until, confirmed = 0, false
+    for id, row in pairs(containers) do
+        if not row.opened then
+            local ok, e, why = pcall(core.object_manager.get_entity, id)
+            local state = ok and e and container_state(e) or nil
+            if state == "opened" or (ok and not e and why == "no_entity" and row.pos and pos
+                and Move.dist(pos, row.pos) <= 25 and now <= row.until_at) then
+                row.opened, row.until_at = true, now+LOOT_WAIT_MS
+            end
+        end
+        if row.opened and row.before and now >= (row.scan_at or 0) then
+            row.scan_at=now+LOOT_SCAN_MS
+            local items=nearby_loot(row.pos)
+            for item_id in pairs(items or {}) do
+                if not row.before[item_id] then
+                    row.dropped=true
+                    core.log("Bot: new container loot detected; resuming pickup")
+                    break
+                end
+            end
+        end
+        if row.dropped or now>=row.until_at then
+            if row.opened and not row.dropped then core.log("Bot: container loot wait ended (no new drop observed)") end
+            containers[id]=nil
+        else
+            if row.opened then confirmed=true end
+            pending_until=math.max(pending_until,row.until_at)
+        end
+    end
+    return pending_until, confirmed
 end
 
 local function sane(p)
@@ -54,9 +226,10 @@ function Act.release_due(now)
     end
 end
 
-function Act.send_interact(entity)
+function Act.send_interact(entity, opts)
     local now = core.get_update_time()
     if Act.holding and now < Act.holding.until_at then return true end
+    local candidate = container_candidate(entity)
     local ctx, cwhy = Move.context()
     local why = "no context: " .. tostring(cwhy)
     if ctx then
@@ -66,6 +239,7 @@ function Act.send_interact(entity)
         core.log("Bot: sending interact with " .. tostring(entity:get_path()) .. (channelled and (" (hold " .. hold_s .. " s)") or ""))
         local r, w = core.combat.interact(entity, ctx, { queued = true })
         if r then
+            note_container(candidate, now, opts and opts.quick_chest and CHEST_CONFIRM_MS or nil)
             Move.track(r.ticket, "interact")
             if r.instance_id then
                 if channelled then
@@ -79,7 +253,9 @@ function Act.send_interact(entity)
         why = w
     end
     if not Move.mouse_fallback then return false, "direct interaction refused: " .. tostring(why) end
-    return core.input.interact(entity)
+    local ok, err = core.input.interact(entity)
+    if ok then note_container(candidate, now, opts and opts.quick_chest and CHEST_CONFIRM_MS or nil) end
+    return ok, err
 end
 
 function Act.approach(ctx, entity, key, opts)
@@ -92,7 +268,7 @@ function Act.approach(ctx, entity, key, opts)
         local same = approach.key == key and approach.id == id and Move.dist(approach.at_cell, p) <= ENTITY_SHIFT
         approach = {
             key = key, id = id, best = d, at = ctx.now, nav = same and approach.nav or nil, at_cell = same and approach.at_cell or { x = p.x, y = p.y },
-            sends = same and approach.sends or 0, sent_at = same and approach.sent_at or nil, spot = same and approach.spot or nil,
+            sends = same and approach.sends or 0, sent_at = same and approach.sent_at or nil, spot = same and approach.spot or nil, chest_step = same and approach.chest_step or nil,
         }
     end
     approach.seen = ctx.now
@@ -101,6 +277,43 @@ function Act.approach(ctx, entity, key, opts)
         approach.at = ctx.now
         core.log(string.format("Bot: no progress %.0f cells from %s (%s), interacting from here", d, tostring(entity:get_path()), tostring(Move.status)))
         return "arrived"
+    end
+    -- Ordinary chests use a reachable interaction cell rather than a
+    -- speculative click from the generic approach watchdog.
+    if opts.quick_chest then
+        local ok, ip = pcall(entity.get_interaction_point, entity, { radius = 12 })
+        local usable = ok and type(ip) == "table" and ip.nav
+            and ip.status ~= "unreachable" and ip.status ~= "no_grid" and ip.status ~= "out_of_range"
+        local ready = usable and ip.in_range and (not ip.requires_los or ip.sight_ok == true)
+        local point = usable and ip.distance_point or p
+        local gap = Move.dist(ctx.pos, point)
+        local dest = usable and ip.nav or nil
+        -- Step inside the allowed range from the player's side,
+        -- rather than walking directly onto the chest after a miss.
+        if ready and gap > 7 and (gap > 10 or approach.sends > 0) then
+            if approach.chest_step == nil then
+                local k = 5 / gap
+                approach.chest_step = Move.spot(point.x + (ctx.pos.x-point.x)*k,
+                    point.y + (ctx.pos.y-point.y)*k, 3) or false
+            end
+            if approach.chest_step and Move.dist(ctx.pos, approach.chest_step) > 2
+                and ctx.now - approach.at < 2200 then
+                dest = approach.chest_step
+            else
+                return "arrived"
+            end
+        elseif ready or (not usable and gap <= 7 and not (ok and type(ip) == "table")) then
+            return "arrived"
+        end
+        if not dest then
+            if ok and type(ip) == "table" then return "fail", "no reachable chest interaction point" end
+            dest = Move.spot(p.x, p.y, 7) or p
+        end
+        local st, why = Move.to(ctx, dest, key .. ":chest", { near = 1, urgent = opts.force, no_sprint = true })
+        if ready and (st == "arrived" or st == "fail") then return "arrived" end
+        if st == "fail" then return "fail", why end
+        if ctx.now - approach.at > NO_PROGRESS_MS then return "fail", "no chest approach progress" end
+        return "moving"
     end
     if approach.sends >= (opts.close_after or CLOSE_AFTER_SENDS) and entity:get_kind() ~= "portal" then
         if not approach.spot then
@@ -240,17 +453,89 @@ function Act.open_service(ctx, npc, category, key, pick)
     return "sent"
 end
 
+-- Mouse interaction needs an actual hit on the crystal, not just a
+-- successful Move-slot input. Move the cursor, then verify on a later tick.
+function Act.essence_interact(ctx, entity, key)
+    local crystals = require("bot.crystals")
+    local id = entity:get_id()
+    local c = crystals.update(ctx.now, ctx.pos)[id]
+    if not c or c.opened or not crystals.clickable(c) then return "waiting", "checking release" end
+    local a = essence_aim[id]
+    if not a then a = {tries=0, aim=1}; essence_aim[id]=a end
+    local clear, note, timeout = Act.clear_zone(ctx, entity, key)
+    if not clear then a.armed=nil; a.stationary=nil; return timeout and "fail" or "waiting", note end
+    local ok, ip = pcall(entity.get_interaction_point, entity, {radius=30})
+    if not ok or type(ip)~="table" or not ip.nav or ip.status=="unreachable" or ip.status=="no_grid" then
+        a.armed=nil
+        return "waiting", "no verified crystal approach"
+    end
+    if not ip.in_range or (ip.requires_los and ip.sight_ok~=true) then
+        a.armed=nil; a.stationary=nil
+        local st, why=Move.to(ctx,ip.nav,key..":essence",{near=1,urgent=true,no_sprint=true})
+        return st=="fail" and "fail" or "moving",why
+    end
+    if not a.stationary or Move.dist(ctx.pos,a.stationary)>2 then
+        Move.stop_moving(); a.stationary={x=ctx.pos.x,y=ctx.pos.y}; a.armed=nil; return "waiting"
+    end
+    if ctx.pilot.casting() then a.armed=nil; return "waiting","waiting for cast" end
+    if not Act.every("essence-aim:"..key,120,ctx.now) then return "waiting" end
+    local context, why=core.combat.get_context({unattended=true})
+    if not context then return "waiting", tostring(why) end
+    if a.armed then
+        a.armed=nil
+        local hover=core.object_manager.get_hovered_entity()
+        local hid=hover and hover:get_id()
+        if hid==id or (c.monster and hid==c.monster) then
+            local sent, err=core.input.click("left")
+            core.log("Bot: Essence verified left click hover="..tostring(hid).." -> "..tostring(sent).." "..tostring(err or ""))
+            if sent then
+                a.tries+=1
+                if a.tries%3==0 then a.aim+=1 end
+                return "sent"
+            end
+        else
+            core.log("Bot: Essence aim missed: expected "..tostring(id)..", hovered "..tostring(hid))
+            a.aim+=1
+        end
+    end
+    -- Scan a small set of model-relative points, then try the SDK's
+    -- entity-directed interaction instead of blindly clicking other entities.
+    local offsets={{0,0},{0,-18},{0,-36},{-16,-18},{16,-18},{0,-54},{-24,-36},{24,-36}}
+    if a.aim>#offsets or (a.tries>0 and a.tries%6==0 and a.fallback~=a.tries) then
+        if a.aim>#offsets then a.aim=1 end
+        a.fallback=a.tries
+        local sent, err=Act.send_interact(entity)
+        core.log("Bot: Essence entity fallback -> "..tostring(sent).." "..tostring(err or ""))
+        if sent then a.tries+=1; return "sent" end
+        return "waiting",tostring(err)
+    end
+    local w=entity:get_world_position()
+    if not w then return "waiting","crystal position unavailable" end
+    local x,y,visible=core.render.world_to_screen(w.x,w.y,w.z)
+    if not visible or not x or not y then return "waiting","crystal off screen" end
+    local offset=offsets[a.aim]
+    local moved=core.input.mouse_move(math.floor(x+offset[1]+0.5),math.floor(y+offset[2]+0.5))
+    if moved then a.armed=true else a.aim+=1 end
+    return "waiting"
+end
+
 function Act.interact(ctx, entity, key, opts)
     opts = opts or {}
-    if approach.sent_at and approach.key == key and approach.id == entity:get_id() and ctx.now - approach.sent_at < SETTLE_MS then
+    if opts.essence_click then return Act.essence_interact(ctx, entity, key) end
+    if approach.sent_at and approach.key == key and approach.id == entity:get_id() and ctx.now - approach.sent_at < (opts.quick_chest and 650 or SETTLE_MS) then
         approach.seen = ctx.now
         return "waiting"
     end
     local ast, awhy = Act.approach(ctx, entity, key, opts)
     if ast ~= "arrived" then return ast, awhy end
+    if ctx.bot and ctx.bot.phase=="map" and Act.needs_zone(entity,false) then
+        local clear,note,timeout=Act.clear_zone(ctx,entity,key)
+        if not clear then return timeout and "fail" or "waiting",note end
+    end
     if ctx.pilot.casting() and not opts.force then return "waiting" end
     if Act.every("interact:" .. key, opts.retry_ms or RETRY_MS, ctx.now) then
-        local ok, why = Act.send_interact(entity)
+        if opts.quick_chest then Move.stop_moving() end
+        local ok, why = Act.send_interact(entity, opts)
         if not ok then return "waiting", tostring(why) end
         approach.sent_at = ctx.now
         approach.sends += 1

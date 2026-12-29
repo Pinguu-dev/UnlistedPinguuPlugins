@@ -82,7 +82,11 @@ end
 
 function Circle.step(ctx, target, near)
     local now = ctx.now
-    if near < MIN_NEAR or ctx.pilot.target_id() == nil then return false end
+    local id = ctx.pilot.target_id()
+    if near < MIN_NEAR or not id or not require("snapshot").attackable(core.object_manager.get_entity(id)) then
+        s.spot, s.slot = nil, nil
+        return false
+    end
     if now - s.last > GAP_MS then
         s.spot, s.slot, s.moved, s.moved_at = nil, nil, nil, now
     end
