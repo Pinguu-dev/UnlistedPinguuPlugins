@@ -795,7 +795,7 @@ local function orbwalk(now, focused)
     return true
 end
 
-local function pick_target(from, range, keep, boss_only)
+local function pick_target(from, range, keep, boss_only, marked_id)
     local rows = require("snapshot").threats{ range = range, limit = 30 }
     if not rows then return nil end
     local score = scorer()
@@ -843,6 +843,8 @@ local function pick_target(from, range, keep, boss_only)
             if value ~= nil then
                 if pack_bonus then value = value + pack_bonus(row) end
                 if keep and row.id == keep then value = value + 500 end
+                -- Finish the marked-target setup before ordinary pack scoring can change targets.
+                if marked_id and row.id==marked_id then value=value+250000 end
                 if Bot.running and Bot.phase=="map" and row.id==Bot.interaction_guard_id then value=value+100000 end
                 candidates[#candidates + 1] = { row = row, value = value }
             end
@@ -2029,7 +2031,7 @@ local function update_waiting(seq, action_name)
         aim_at_ground[w.id .. "#miss"] = 0
         if w.key and held[w.key] and not readied:started(w.item, w.key) then release_key(w.key) end
         cast.waiting = nil
-        return "started", w.id, w.item
+        return "started", w.id, w.item, w
     end
     if w.failed then
         if w.failed:find("^disabled") or w.failed:find("^inproc_disabled") then
@@ -2593,7 +2595,14 @@ function tick.sand_state(eff,target,now)
         if tick.sand_setup.blast_due and (not remaining or remaining<5) then q.pending.sandblast=true end
         tick.sand=q
     end
-    if target then q.target=target.id; q.last=now end
+    if target then
+        q.target=target.id; q.last=now
+        local s=tick.sand_setup
+        if s.mark_confirmed and s.mark_id==target.id and now<(s.mark_until or 0) then
+            q.mark_target=target.id
+            if q.step==1 then q.step=2 end
+        end
+    end
     return q
 end
 
@@ -2641,7 +2650,7 @@ function tick.sand_monitor(me,now)
     elseif remaining>=5 then
         s.blast_due=false
         if s.scour_confirmed and remaining>=68 and not s.primed then
-            s.primed=true; s.scour_due=false
+            s.primed=true; s.scour_due=false; s.mark_id=nil; s.mark_until=nil; s.mark_confirmed=nil
             core.log("Co-Pilot: Sandblast + Scour ready for mobility ("..string.format("%.1fs",remaining)..")")
         elseif not s.primed and now-(s.scour_at or -math.huge)>1500 then
             s.scour_due=true
@@ -2683,11 +2692,25 @@ function tick.sand_item(id,tw,now,q)
     end
 end
 
-function tick.sand_started(q,item,now)
+function tick.sand_started(q,item,now,receipt)
     if not item then return end
     local s=tick.sand_setup
     if item.handlerName=="SandRotationSkillHandler" then
-        if item.id=="ancestral_cry" then
+        if item.id=="snipers_mark" then
+            local id=receipt and receipt.sand_mark_target or (q and q.pending_target)
+            if id then
+                s.mark_id=id; s.mark_until=now+6000; s.mark_confirmed=true
+                if q then q.mark_target=id end
+                core.log("Co-Pilot: automated Sniper\'s Mark confirmed; locking target "..tostring(id).." for Cyclone")
+            end
+        elseif item.id=="cyclone" then
+            if receipt and receipt.sand_cyclone_target==s.mark_id then
+                s.mark_until=now+6000
+                if now-(s.cyclone_log or -math.huge)>1200 then
+                    s.cyclone_log=now; core.log("Co-Pilot: Cyclone started on marked target "..tostring(s.mark_id))
+                end
+            end
+        elseif item.id=="ancestral_cry" then
             s.cry_at=now
         elseif item.id=="sandblast" then
             s.blast_at=now; s.blast_due=false; s.scour_due=true; s.primed=false; s.scour_confirmed=false
@@ -2702,8 +2725,7 @@ function tick.sand_started(q,item,now)
     q.pending_uid=nil
     q.retry[item.id]=nil
     if item.id=="snipers_mark" then
-        q.mark_target=q.pending_target; tick.sand_needs_open=false
-        core.log("Co-Pilot: automated Sniper's Mark confirmed on target "..tostring(q.mark_target))
+        q.mark_target=s.mark_id or q.pending_target; tick.sand_needs_open=false
     end
     q.pending_target=nil
     if q.setup_step==q.step then
@@ -2779,13 +2801,31 @@ function tick.sand_tick(q,me,tw,now)
     local order={"snipers_mark","cyclone","ancestral_cry","sandblast","channelled_sand_scour"}
     local function send(h,step)
         if not h then return false end
+        local id=h.item.id
+        local target_id=tw.e:get_id()
+        if Bot.running and (id=="snipers_mark" or id=="cyclone") then
+            if OrbMove.sprint_holding() then
+                OrbMove.sprint_stop("marked-target combat")
+                tick.sand_cast_hold=now+350
+                state.status="Ending sprint before "..h.item.name
+                return true
+            end
+            if now<(tick.sand_cast_hold or 0) then return true end
+        end
         safe(h,"use",tw,nil)
         if cast.waiting then
-            q.pending_uid=h.item.uid; q.setup_step=step; q.pending_target=tw.e:get_id()
+            q.pending_uid=h.item.uid; q.setup_step=step; q.pending_target=target_id
+            if id=="snipers_mark" then
+                tick.sand_setup.mark_id=target_id; tick.sand_setup.mark_until=now+2500; tick.sand_setup.mark_confirmed=false
+                cast.waiting.sand_mark_target=target_id
+            elseif id=="cyclone" then
+                cast.waiting.sand_cyclone_target=target_id
+                tick.sand_setup.retry_cyclone=nil
+            end
             state.status=(q.boss and "Boss" or "Mapping")..": "..h.item.name
             return true
         end
-        q.retry[h.item.id]=now+500
+        q.retry[h.item.id]=now+(h.item.id=="cyclone" and 200 or 500)
         return false
     end
     local setup=tick.sand_setup
@@ -2797,6 +2837,7 @@ function tick.sand_tick(q,me,tw,now)
         local h,why=tick.sand_item(id,tw,now,q)
         if id=="snipers_mark" and tw:hasBuff("snipers_mark") then
             q.mark_target=tw.e:get_id(); tick.sand_needs_open=false; q.step+=1
+            setup.mark_id=q.mark_target; setup.mark_until=now+6000; setup.mark_confirmed=true
         elseif id=="cyclone" and not q.boss and q.mark_target~=tw.e:get_id() then
             q.step=1; break
         elseif send(h,q.step) then return
@@ -2804,7 +2845,12 @@ function tick.sand_tick(q,me,tw,now)
             if why=="target out of range" then state.out_at=now end
             state.status="Opening with Sniper's Mark: "..tostring(why or "waiting for cast")
             return
-        elseif id=="cyclone" or (id=="snipers_mark" and not q.boss) then break
+        elseif id=="cyclone" or (id=="snipers_mark" and not q.boss) then
+            if why=="target out of range" then state.out_at=now end
+            if id=="cyclone" and now-(setup.wait_cyclone_log or -math.huge)>2000 then
+                setup.wait_cyclone_log=now; core.log("Co-Pilot: Cyclone waiting on marked target: "..tostring(why or "cast unavailable"))
+            end
+            break
         else
             if id=="sandblast" then
                 local remaining=tick.sand_buff(me)
@@ -2826,14 +2872,21 @@ function tick.sand_tick(q,me,tw,now)
             if q.pending[id] and send(tick.sand_item(id,tw,now,q),nil) then return end
         end
     end
-    if q.boss or ((setup.blast_due or setup.scour_due) and (q.mark_target==tw.e:get_id() or tw:hasBuff("snipers_mark"))) then
-        if send(tick.sand_item("cyclone",tw,now,q),nil) then return end
+    if q.boss or ((setup.blast_due or setup.scour_due or q.step==2) and (q.mark_target==tw.e:get_id() or tw:hasBuff("snipers_mark"))) then
+        local h,why=tick.sand_item("cyclone",tw,now,q)
+        if send(h,nil) then return end
+        if why=="target out of range" then state.out_at=now end
     elseif (setup.blast_due or setup.scour_due) and not q.boss then
         if send(tick.sand_item("snipers_mark",tw,now,q),nil) then return end
     end
     if not setup.blast_due and not setup.scour_due and (q.step>=6 or not q.boss) and not tick.sand_sustain_set(q,now) then return end
-    if not q.boss and tw:getDistanceToPlayer()-tw:getObjectSize()<=CLOSE_CELLS and basic_attack(tw) then return end
-    state.status="Sand rotation: waiting for range, cooldown or Glory"
+    if tw:getDistanceToPlayer()-tw:getObjectSize()<=CLOSE_CELLS then
+        if basic_attack(tw) then return end
+    else
+        -- Do not wait motionless at Mark range when Cyclone cannot begin.
+        state.out_at=now
+    end
+    state.status="Sand rotation: closing in or waiting for mana / Glory"
 end
 
 local function impale_boss_tick(me, tw, target, eff)
@@ -2888,7 +2941,9 @@ local function do_skills(me, now)
         local range = s.range:get()
         if reach > 0 then range = math.min(range, reach) end
         state.reach = range
-        target = pick_target(from, range, keep, inside)
+        local setup=tick.sand_setup
+        local locked=setup and now<(setup.mark_until or 0) and setup.mark_id or nil
+        target = pick_target(from, range, keep, inside, locked)
     end
     if target then
         remember_target(target)
@@ -2966,14 +3021,20 @@ local function do_skills(me, now)
         safe(inst, "onPulse")
     end)
     detect_execute(items)
-    local result, id, started_item = update_waiting(seq, action_name)
+    local result, id, started_item, receipt = update_waiting(seq, action_name)
     local sand = eff.sand_sequence and tick.sand_state(eff,target,now) or nil
     if sand and result=="retry" and id then
-        sand.retry[id]=now+900; sand.pending_uid=nil; sand.pending_target=nil; rejected[id]=nil
+        sand.retry[id]=now+(id=="cyclone" and 200 or 550); sand.pending_uid=nil; sand.pending_target=nil; rejected[id]=nil
+        if id=="cyclone" then
+            tick.sand_setup.retry_cyclone=true
+            core.log("Co-Pilot: Cyclone did not start; retaining marked target and retrying")
+        elseif id=="snipers_mark" and not tick.sand_setup.mark_confirmed then
+            tick.sand_setup.mark_id=nil; tick.sand_setup.mark_until=nil
+        end
         if id=="rending_dash" then aim_at_ground[id]=true end
     end
     if result == "started" then
-        if sand then tick.sand_started(sand,started_item,now) end
+        if sand then tick.sand_started(sand,started_item,now,receipt) end
         if id=="shroud" then
             tick.shroud_was_ready=false
             tick.shroud_defer_until=nil
@@ -3219,7 +3280,7 @@ end
 
 Bot.pilot.casting = function()
     if state.area_block or Bot.phase ~= "map" or not combat_key.on then return false end
-    if core.get_update_time() < math.max(tick.shroud_reserved_until or 0,tick.sand_swap_until or 0,tick.sand_scour_until or 0) then return true end
+    if core.get_update_time() < math.max(tick.shroud_reserved_until or 0,tick.sand_swap_until or 0,tick.sand_scour_until or 0,tick.sand_cast_hold or 0) then return true end
     if cast.waiting and core.get_update_time() - (cast.waiting.at or 0) < (cast.waiting.sand_observation and 850 or 350) then return true end
     if readied:holding() then return true end
     local _, inst = channeling(active_items())
