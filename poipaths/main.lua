@@ -5,8 +5,8 @@ local ARRIVE_CELLS = 8
 local MERGE_CELLS = 10
 local JOBS_PER_TICK = 3
 local MAP_SAMPLE = 10
-local GROUND_CELLS = 70
-local GROUND_STEP = 2
+local GROUND_STEP = 4
+local MAIN = { boss = true, exit = true }
 
 local CATS = {
     { id = "boss",       label = "Boss",           color = { 255, 82, 82, 255 } },
@@ -295,11 +295,13 @@ local function update_paths(pos)
                 for _, leg in ipairs(res.legs) do
                     for _, c in ipairs(leg.path or {}) do cells[#cells + 1] = c end
                 end
-                local near = {}
-                for i = 1, math.min(#cells, GROUND_CELLS), GROUND_STEP do
-                    near[#near + 1] = cells[i]
+                -- The next leg starts somewhere else, behind a teleporter or a crossing.
+                local leg, line = res.legs[1] and res.legs[1].path or {}, {}
+                for i = 1, #leg - 1, GROUND_STEP do
+                    line[#line + 1] = leg[i]
                 end
-                entry.ground = near
+                line[#line + 1] = leg[#leg]
+                entry.ground = line
                 entry.cells = #cells
                 entry.raw = cells
                 entry.job = nil
@@ -344,7 +346,8 @@ local function scene_looks()
             { "circle", r = 5, fill = color },
             { "text", text = { value = "name" }, x = 9, y = -8, size = 13, font = "semibold", align = "left", color = color, outline = { 0, 0, 0, 220 } },
         },
-        ground = { { "path", width = 6, glow = 7, color = color, flow = 300, unit = "world" } },
+        main = { { "path", role = "route", width = 19, color = color, unit = "world", trim = true } },
+        side = { { "path", role = "optional", width = 13, color = color, unit = "world", trim = true } },
     }
     for name, parts in pairs(looks) do
         local ok, why = core.scene.look(name, parts)
@@ -359,16 +362,16 @@ local function scene_looks()
     return nil
 end
 
-local function scene_items()
+local function scene_items(me)
     local ground, map = {}, {}
     for key, e in pairs(paths) do
         local color = CAT_BY_ID[e.poi.cat].color
         if cfg.ground and e.ground and #e.ground > 1 then
             if e.ground_of ~= e.ground then
-                local at = {}
-                for i, c in ipairs(e.ground) do at[i] = { cell = { x = c.x, y = c.y } } end
+                local at = { { entity = me, point = "ground" } }
+                for i = 2, #e.ground do at[i] = { cell = { x = e.ground[i].x, y = e.ground[i].y } } end
                 e.ground_of = e.ground
-                e.ground_item = { at = at, look = "ground", values = { color = { color[1], color[2], color[3], 190 } } }
+                e.ground_item = { at = at, look = MAIN[e.poi.cat] and "main" or "side", values = { color = color } }
             end
             ground[key] = e.ground_item
         end
@@ -385,14 +388,15 @@ local function scene_items()
     return ground, map
 end
 
-local function scene_fill()
+local function scene_fill(me)
     if not scene.looks then
         local why = scene_looks()
         if why then return why end
     end
-    local ground, map = scene_items()
+    local ground, map = scene_items(me)
     local did, why = scene.layers.ground:sync(ground)
     if not did then return why end
+    for _, key in ipairs(did.stale) do paths[key].ground_of = nil end
     did, why = scene.layers.map:sync(map)
     if not did then return why end
     scene.filled = true
@@ -405,13 +409,13 @@ local function scene_clear()
     for _, layer in pairs(scene.layers) do layer:clear() end
 end
 
-local function scene_sync()
+local function scene_sync(me)
     if scene.broken or not core.scene then return end
     if hidden then
         scene_clear()
         return
     end
-    local ok, why = pcall(scene_fill)
+    local ok, why = pcall(scene_fill, me)
     if ok and not why then return end
     scene.broken, scene.filled = true, false
     for _, layer in pairs(scene.layers) do layer:clear() end
@@ -459,7 +463,7 @@ function on_tick(stage)
         rescan(pos)
     end
     update_paths(pos)
-    scene_sync()
+    scene_sync(me)
 end
 
 function on_area_change()
@@ -516,12 +520,9 @@ local function draw_ground()
             local cat = CAT_BY_ID[e.poi.cat]
             wp:path(e.ground, {
                 grid = true,
-                width = 6,
-                glow = 7,
-                color = { cat.color[1], cat.color[2], cat.color[3], 190 },
-                flow = 300,
-                flow_length = 80,
-                fade_ends = 0.3,
+                role = MAIN[cat.id] and "route" or "optional",
+                width = MAIN[cat.id] and 19 or 13,
+                color = cat.color,
             })
         end
     end
@@ -668,7 +669,7 @@ function on_workspace()
                 kit.field("On the ground", function()
                     local ch, v = kit.toggle("ground", cfg.ground)
                     if ch then cfg.ground = v; save() end
-                end, { detail = "Glowing paths in the world" })
+                end, { detail = "Painted on the floor" })
                 kit.field("Legend", function()
                     local ch, v = kit.toggle("legend", cfg.legend)
                     if ch then cfg.legend = v; save() end
