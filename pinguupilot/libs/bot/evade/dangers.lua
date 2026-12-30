@@ -190,7 +190,17 @@ function D.update(ctx, cfg)
     local list, due = {}, nil
     falling = {}
     for _, row in ipairs(rows) do
-        local shape = wanted(cfg, row) and row.confidence ~= "unknown" and D.shape(row)
+        local stale=false
+        if row.kind=="melee" then
+            local t=hit_time(row)
+            if t and t < -0.1 and not row.active then stale=true end
+            local id=row.entity_id
+            if id then
+                local source=core.object_manager.get_entity(id)
+                if source and source:is_alive()==false then stale=true end
+            end
+        end
+        local shape = not stale and wanted(cfg, row) and row.confidence ~= "unknown" and D.shape(row)
         if shape then
             local t = hit_time(row)
             local keep, high = t == nil or t <= KEEP_S, false
@@ -200,6 +210,12 @@ function D.update(ctx, cfg)
             elseif row.hits_player then
                 keep = t == nil or t <= math.max(react, D.exit_time(row, ctx.pos) + WALK_SPARE)
                 high = keep
+                -- Ordinary melee swings are not a reason to repeatedly
+                -- interrupt the Sand build's close-range damage. Real boss,
+                -- rare, area and projectile hazards keep their full priority.
+                if ctx.pilot and ctx.pilot.sand_active and ctx.pilot.sand_active() and row.kind=="melee" and not row.boss and (row.rarity=="normal" or row.rarity=="white" or row.rarity=="magic") and tostring(row.skill or ""):find("^MeleeAtAnimationSpeed") then
+                    keep=false; high=false
+                end
             end
             if t and t <= AHEAD_S and row.kind ~= "projectile" and (shape.kind == "circle" or shape.kind == "ring") then falling[#falling + 1] = shape end
             if keep then
