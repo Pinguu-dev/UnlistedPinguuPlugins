@@ -352,6 +352,10 @@ local function update_ignore(now)
     s.last = now
     local ig = Store.cfg().ignore
     local wait = Immune.wait(kind, ig.timer)
+    if Bot.pilot.sand_active and Bot.pilot.sand_active() then
+        if Bot.pilot.sand_marked and Bot.pilot.sand_marked(id) then wait=math.max(wait,8)
+        elseif Bot.pilot.sand_primed and not Bot.pilot.sand_primed() then wait=math.max(wait,5) end
+    end
     if now - s.at >= wait * 1000 then
         if (s.total - total) * 100 <= ig.threshold then
             ignore.ignored[id] = true
@@ -412,6 +416,7 @@ local NO_DAMAGE_MS = 3000
 
 function Move.circle(ctx, target, near)
     if Store.cfg().clearing.circle == false then return false end
+    if Bot.pilot.sand_active and Bot.pilot.sand_active() and Bot.pilot.sand_primed and not Bot.pilot.sand_primed() then return false end
     if engage.tid ~= nil and engage.tid == Bot.pilot.target_id() and engage.hp_at and ctx.now - engage.hp_at > NO_DAMAGE_MS then return false end
     return Circle.step(ctx, target, near)
 end
@@ -502,7 +507,10 @@ local function retreat_cell(ctx)
     table.sort(ways, function(p, q) return p.n < q.n end)
     for _, w in ipairs(ways) do
         local okW, cell = pcall(core.nav.find_walkable_cell, w.x, w.y, 8, { reachable = true })
-        if okW and type(cell) == "table" and Move.dist(ctx.pos, cell) > 12 then return { x = cell.x, y = cell.y } end
+        if okW and type(cell) == "table" and Move.dist(ctx.pos, cell) > 12 and not Move.fenced(cell) then
+            local okD,d=pcall(require("bot.crystals").danger,cell)
+            if okD and d and not d.in_danger then return { x = cell.x, y = cell.y } end
+        end
     end
     return nil
 end
@@ -550,8 +558,12 @@ function survive.flee(ctx, v)
         local ok, has = pcall(ctx.me.has_buff, ctx.me, name)
         if ok and has == true then draining = true end
     end
-    local limit = survive.fleeing and 0.6 or 0.4
-    if not draining or (ci and v.share >= (survive.fleeing and 0.65 or 0.4)) or (not ci and v.body >= limit) then
+    -- Begin the Sands build's ailment recovery before the life pool collapses.
+    local sand=Bot.pilot.sand_active and Bot.pilot.sand_active()
+    local limit = sand and (survive.fleeing and 0.75 or 0.60) or (survive.fleeing and 0.6 or 0.4)
+    local opener=Bot.pilot.sand_unbuffed and Bot.pilot.sand_unbuffed()
+    local opener_low=opener and v.share<(survive.fleeing and 0.82 or 0.66)
+    if not opener_low and (not draining or (ci and v.share >= (survive.fleeing and 0.65 or 0.4)) or (not ci and v.body >= limit)) then
         if survive.fleeing then core.log(string.format("Bot: poison or bleeding is over, going on (life %d%%)", math.floor(v.body * 100))) end
         survive.fleeing, survive.flee_cell, survive.flee_from = nil, nil, nil
         return false
@@ -563,7 +575,8 @@ function survive.flee(ctx, v)
     if not near then return false end
     if not survive.fleeing then
         survive.fleeing = true
-        core.log(string.format("Bot: poison or bleeding at %d%% life, getting away from the enemies", math.floor(v.body * 100)))
+        if opener_low then core.log(string.format("Bot: Glory opener defenses at %d%%; retreating before stun lock",math.floor(v.share*100)))
+        else core.log(string.format("Bot: poison or bleeding at %d%% life, getting away from the enemies", math.floor(v.body * 100))) end
         survive.report()
     end
     if not survive.flee_cell or Move.dist(ctx.pos, survive.flee_cell) < 6 then
@@ -577,7 +590,7 @@ function survive.flee(ctx, v)
     survive.flee_from = survive.flee_from or ctx.now
     survive.push(ctx, survive.flee_cell, ctx.now - survive.flee_from < FLEE_HOLD_MS)
     survive.dest, survive.still_at = nil, ctx.now
-    Bot.status = ci and "low energy shield, retreating" or "poisoned or bleeding, getting away"
+    Bot.status = opener_low and "Glory opener: recovering defenses" or (ci and "low energy shield, retreating" or "poisoned or bleeding, getting away")
     return true
 end
 
@@ -734,6 +747,13 @@ function Bot.survive_watch(ctx)
         survive.dealt_at, survive.thp = now, thp
     end
     if cornered then return false end
+    -- Do not cancel an actual startup cast just because it has not yet
+    -- produced damage. Explicit danger/ailment checks above still win.
+    if Bot.pilot.sand_active and Bot.pilot.sand_active() and Bot.pilot.sand_primed and not Bot.pilot.sand_primed()
+        and v and v.body>=0.65 and Bot.pilot.casting() then
+        survive.dest, survive.still_at, survive.still_hp=nil,now,hp
+        return false
+    end
     if survive.dest and now - survive.dest_at < 2500 and Move.dist(ctx.pos, survive.dest) > 5 then
         if now - survive.issued_at > 300 then
             Move.issue(survive.dest)
@@ -1097,7 +1117,20 @@ local function evade(ctx)
     local target = nil
     local tid = Bot.pilot.target_id()
     if tid then target = core.object_manager.get_entity(tid) end
-    local safe = travelling and Move.safe_ahead(ctx.pos, EVADE_AHEAD) or core.nav.find_safe_cell(ctx.pos, { target = target, max_distance = 30, reachable = true })
+    local unbuffed=Bot.pilot.sand_unbuffed and Bot.pilot.sand_unbuffed()
+    local safe
+    if unbuffed and d.high then
+        -- A forward dodge or a target-biased evade can roll into the next
+        -- pack. Prefer a verified safe retreat with the lowest enemy density.
+        local cell=retreat_cell(ctx)
+        if cell then safe={x=cell.x,y=cell.y,safe=true} end
+    end
+    if not safe then
+        local evade_target=target
+        if unbuffed then evade_target=nil end
+        safe = (not unbuffed and travelling and Move.safe_ahead(ctx.pos, EVADE_AHEAD))
+            or core.nav.find_safe_cell(ctx.pos, { target = evade_target, max_distance = 30, reachable = true })
+    end
     if target and d.high and not (safe and safe.safe) then safe = core.nav.find_safe_cell(ctx.pos, { max_distance = 40, reachable = true }) end
     local fight = Tasks.current ~= nil and tostring(Tasks.current.label):find("^Fight ") ~= nil
     local boss_near = fight or target ~= nil and target:get_rarity() == "unique" or evading.boss_seen ~= nil and ctx.now - evading.boss_seen < BOSS_FIGHT_MS
@@ -1934,6 +1967,52 @@ local function recover_blocked_route(ctx)
     return false
 end
 
+-- While the disk is absent, the combat rotation owns movement. Do not let a
+-- distant rare, chest, encounter or exploration goal drag the player through
+-- several packs before the first successful melee hit.
+local function sand_opening_move(ctx)
+    if Bot.story_on() or not Bot.pilot.sand_unbuffed or not Bot.pilot.sand_unbuffed()
+        or not Bot.pilot.sand_opening_target then
+        if Bot.map then Bot.map.sand_opening=nil end
+        return false
+    end
+    local target=Bot.pilot.sand_opening_target()
+    if not target or Move.fenced(target) then return false end
+    local d=Move.dist(ctx.pos,target)
+    if d>65 then return false end
+    local s=Bot.map.sand_opening
+    if not s or s.id~=target.id then
+        s={id=target.id,at=ctx.now,best=d,progress=ctx.now}
+        Bot.map.sand_opening=s
+        core.log("Bot: Glory opener owns movement: target "..tostring(target.id).." at "..string.format("%.0f",d).." cells")
+    end
+    if d<s.best-2 then s.best,s.progress=d,ctx.now end
+    if ctx.now<(s.backoff or 0) then return false end
+    if Bot.pilot.casting() then
+        Bot.status="Glory opener: casting on selected target"
+        return true
+    end
+    if d<=target.near+2 then
+        if not s.stopped then Move.stop_moving();s.stopped=true end
+        Bot.status="Glory opener: close contact"
+        return true
+    end
+    s.stopped=false
+    if ctx.now-s.progress>5000 then
+        -- Permit the existing path recovery to work; no infinite target lock.
+        s.backoff,s.progress,s.best=ctx.now+1800,ctx.now,d
+        core.log("Bot: Glory opener approach stalled, allowing route recovery")
+        return false
+    end
+    local result=Move.to(ctx,target,"sand_opener:"..tostring(target.id),{near=target.near,no_sprint=true})
+    if result=="fail" then
+        s.backoff=ctx.now+1500
+        return false
+    end
+    Bot.status="Glory opener: approaching nearest combat target"
+    return true
+end
+
 local function map_tick(ctx)
     if not Bot.map or Bot.map_new then
         Bot.map_new = false
@@ -1968,6 +2047,7 @@ local function map_tick(ctx)
     end
     local ph = Bot.by_id.playerhideout
     if reason and ph and Bot.enabled(ph) and ph.hold_exit(ctx, reason) then reason = nil end
+    if not reason and sand_opening_move(ctx) then return end
     Objectives.update(ctx, Bot.map, Store.module("device").strategy)
     local loot_waiting, boss_loot_waiting = false,false
     ctx.revisit_deferred=reason=="map done"
@@ -1991,7 +2071,7 @@ local function map_tick(ctx)
         exit_map(ctx, reason)
         return
     end
-    local task = Tasks.choose(list)
+    local task = Tasks.choose(list,ctx)
     if task then Bot.map.idle_since = nil end
     if not task then
         if reason then exit_map(ctx, reason) return end
@@ -2084,7 +2164,7 @@ local visit = { done = {}, area = nil }
 
 local function story_town(ctx)
     local list = Tasks.collect({ Bot.by_id.story, Bot.by_id.waypoints, Bot.by_id.doors, Bot.by_id.clear }, ctx)
-    local task = Tasks.choose(list)
+    local task = Tasks.choose(list,ctx)
     if not task then
         Bot.status = "looking around in " .. tostring(ctx.area:get_name())
         return
@@ -2453,6 +2533,10 @@ function Bot.tick(now)
     local okF, in_fog = pcall(deadly_fog, ctx)
     if not okF then log_once("deadly fog", "Bot: fog check error: " .. tostring(in_fog)) end
     if okF and in_fog then return end
+    if Bot.phase=="map" and Bot.map and Bot.map.start_death_exit and not Bot.map_new and not Bot.story_on() then
+        exit_map(ctx,"too many deaths")
+        return
+    end
     if Bot.phase == "map" and Bot.story_on() then
         local okS, hiding, note = pcall(Bot.by_id.story.shelter, ctx)
         if not okS then log_once("story shelter", "Bot: shield check error: " .. tostring(hiding)) end
@@ -2566,7 +2650,16 @@ function Bot.on_death()
     end
     recent[#recent + 1] = now
     Bot.session.recent_deaths = recent
-    if Bot.map then Bot.map.deaths = Bot.map.deaths + 1 end
+    if Bot.map then
+        Bot.map.deaths = Bot.map.deaths + 1
+        if not Bot.story_on() and now-(Bot.map.started or now)<90000 then
+            Bot.map.start_deaths=(Bot.map.start_deaths or 0)+1
+            if Bot.map.start_deaths>=2 then
+                Bot.map.start_death_exit=true
+                Bot.event("two deaths in the first 90 seconds; abandoning this map, continuing mapping")
+            end
+        end
+    end
     Stats.add_death()
     Bot.event("died")
     pcall(survive.report)

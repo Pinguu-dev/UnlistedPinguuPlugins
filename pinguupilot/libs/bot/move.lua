@@ -1039,6 +1039,16 @@ local function sprint_step(ctx, pos, target, cell, ev, near)
         Move.sprint_stop("switched off")
         return false
     end
+    if ctx.bot and ctx.bot.phase=="map" and ctx.pilot and ctx.pilot.sand_active and ctx.pilot.sand_active()
+        and ctx.pilot.sand_primed and not ctx.pilot.sand_primed() then
+        Move.sprint_stop("waiting for Sandblast setup")
+        return deferred("waiting for Sandblast setup")
+    end
+    if ctx.bot and ctx.bot.phase=="map" and ctx.pilot and ctx.pilot.sand_active and ctx.pilot.sand_active()
+        and ctx.pilot.sand_defensive_ready and not ctx.pilot.sand_defensive_ready() then
+        Move.sprint_stop("recovering defenses")
+        return deferred("recovering defenses")
+    end
     if fence and ctx.now - fence.at <= FENCE_LIFE_MS then
         Move.sprint_stop("boss arena")
         return false

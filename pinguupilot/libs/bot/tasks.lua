@@ -425,9 +425,11 @@ local STAY_MS, STAY_MAX_MS = 15000, 60000
 local STAY_FACTOR = 4
 local STAY_FAR = 60
 local left = {}
+local routing = {}
 
 function Tasks.forget_returns()
     left = {}
+    routing = {}
 end
 
 local function staying(cur, best, now)
@@ -448,7 +450,93 @@ local function switch(cur, best, now)
     return take(best, now)
 end
 
-function Tasks.choose(list)
+-- Search tasks can regenerate their frontier ID whenever the player moves.
+-- Keep one route anchor and use local, reachable detours instead of competing
+-- distance-weighted searches sending the player in opposite directions.
+local function route_kind(t)
+    if not t or not t.cell then return nil end
+    local key=tostring(t.key)
+    if t.boss or key=="boss_spot" or key:find("^boss_hint:") then return "boss" end
+    if key=="exped_leftover" then return "known" end
+    if key:find("^wildwood_objective:") or key:find("^exped_explore:") or key:find("^explore:") then return "search" end
+    return nil
+end
+
+local function route_distance(t)
+    return tonumber(t.path) or tonumber(t.straight) or math.huge
+end
+
+local function route_eligible(t)
+    return t and t.cell and t.cell.x and t.cell.y and not t.unreachable and (t.score or 0)>0
+end
+
+local function closest_route(list,cur,ctx,best)
+    if not ctx or not ctx.bot or ctx.bot.phase~="map" or ctx.bot.story_on() or (ctx.bot.map and ctx.bot.map.sub) then return nil end
+    local fresh=cur and find(list,cur.key)
+    local current_kind=route_kind(fresh)
+    local best_kind=route_kind(best)
+    -- Never replace urgent combat, real boss mechanics, active encounters or
+    -- a selected concrete interaction with speculative exploration.
+    if best and (best.interrupt or best.kind=="bossloot" or best.kind=="wait_loot") then return nil end
+    if fresh and not current_kind and routing.detour_key==fresh.key and route_eligible(fresh) then return fresh end
+    local anchor,near
+    for _,t in ipairs(list) do
+        if route_kind(t)=="boss" and route_eligible(t) then
+            if t.key==routing.boss_key then anchor=t; break end
+            if not near or route_distance(t)<route_distance(near) then near=t end
+        end
+    end
+    anchor=anchor or near
+    if anchor then routing.boss_key=anchor.key else routing.boss_key=nil end
+    if not anchor and not current_kind and not best_kind then return nil end
+    if anchor and anchor.boss and route_distance(anchor)<=35 then return anchor end
+
+    local pos=ctx.pos
+    local selected
+    if anchor and pos then
+        -- Only an actual nearby objective, not another blind exploration
+        -- request, can divert the route. Limit backtracking by total detour.
+        local direct=straight(pos,anchor.cell)
+        for _,t in ipairs(list) do
+            if t~=anchor and route_eligible(t) and (route_kind(t)=="known" or (not route_kind(t) and (t.entity_id or t.icon)))
+                and not t.boss and t.kind~="boss" and t.kind~="bossloot" then
+                local d=straight(pos,t.cell)
+                local extra=d+straight(t.cell,anchor.cell)-direct
+                if d<=70 and extra<=28 and route_distance(t)<=d+45 and
+                    (not selected or route_distance(t)<route_distance(selected)) then selected=t end
+            end
+        end
+        -- Finish a real excavation already chosen along the route; a new
+        -- score alone cannot turn the character around.
+        if current_kind=="known" and route_eligible(fresh) then selected=fresh end
+        -- Finish this frontier tile before moving to another boss hint, unless
+        -- an actual local encounter has appeared on the way.
+        if not selected then selected=anchor end
+    else
+        -- No boss coordinate yet: commit to the current reachable frontier.
+        -- When it disappears/reaches/fails, take the closest new route target.
+        if current_kind and route_eligible(fresh) then selected=fresh end
+        if not selected then
+            for _,t in ipairs(list) do
+                if route_eligible(t) and route_kind(t) and
+                    (not selected or route_distance(t)<route_distance(selected)) then selected=t end
+            end
+        end
+        -- A real interaction right beside the character wins over a search.
+        for _,t in ipairs(list) do
+            if not route_kind(t) and route_eligible(t) and (t.entity_id or t.icon) and route_distance(t)<=35 and
+                (not selected or route_distance(t)<route_distance(selected)) then selected=t end
+        end
+    end
+    routing.detour_key=selected and not route_kind(selected) and selected.key or nil
+    if selected and routing.logged~=selected.key then
+        routing.logged=selected.key
+        core.log("Bot: route priority: "..tostring(selected.label)..(anchor and (" toward "..tostring(anchor.label)) or " (closest reachable objective)"))
+    end
+    return selected
+end
+
+function Tasks.choose(list,ctx)
     local now = core.get_update_time()
     local cur = Tasks.current
     local best = list[1]
@@ -487,6 +575,18 @@ function Tasks.choose(list)
         return cur and switch(cur,urgent,now) or take(urgent,now)
     elseif urgent then
         best=urgent
+    end
+    if not bossloot and not active_ritual and not urgent then
+        local routed=closest_route(list,cur,ctx,best)
+        if routed then
+            if not cur then return take(routed,now) end
+            if routed.key~=cur.key then return switch(cur,routed,now) end
+            if routed~=cur then
+                for k,v in pairs(routed) do if k~="state" and k~="chosen_at" then cur[k]=v end end
+                cur.unreachable=routed.unreachable
+            end
+            return cur
+        end
     end
     if best and not best.grab and best.module and best.module.id == "expedition" and YIELDS[best.kind] then
         for _, t in ipairs(list) do
