@@ -223,6 +223,12 @@ do
         e.map_crafting_restock=true
         Store.touch()
     end
+    if not c.migrations.temple_architect_moving_enabled then
+        c.migrations.temple_architect_moving_enabled=true
+        Store.module("vaaltemple").architect_moving=true
+        Store.touch()
+        Store.flush()
+    end
 end
 
 local STORY_RETRY_MS = 3000
