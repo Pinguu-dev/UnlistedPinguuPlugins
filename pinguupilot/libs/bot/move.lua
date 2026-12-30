@@ -120,7 +120,10 @@ function Move.stop_moving()
         if t.label ~= "move" then keep[#keep + 1] = t end
     end
     tracked = keep
-    goal, path, waypoint = nil, nil, nil
+    if job then pcall(job.cancel, job) end
+    goal, path, job, waypoint = nil, nil, nil, nil
+    Move.wait_since = nil
+    Move.search_watch = nil
     local key = move_skill_key()
     if key then core.combat.release_skill(key, { queued = true }) end
 end
@@ -139,6 +142,7 @@ function Move.reset(keep_job)
     if job and not keep_job then pcall(job.cancel, job) end
     goal, path, job, waypoint, ticket = nil, nil, nil, nil, nil
     Move.wait_since = nil
+    Move.search_watch = nil
     issued_at = -math.huge
     anchor, stuck_level, last_pos = nil, 0, nil
     Move.path = nil
@@ -552,7 +556,8 @@ local function request_path(from, to, key, plain)
         end
     end
     if not j then
-        goal = nil
+        if job then pcall(job.cancel, job) end
+        goal, job, path, waypoint = nil, nil, nil, nil
         local okS, sr = pcall(core.nav.is_reachable, { x = math.floor(to.x), y = math.floor(to.y) }, 20, { links = true })
         core.log(string.format("Bot: no way from %.0f,%.0f to %.0f,%.0f (tried %.0f,%.0f, reachable %s): %s", from.x, from.y, to.x, to.y, dest.x, dest.y,
             tostring(okS and sr), tostring(why)))
@@ -1347,7 +1352,21 @@ function Move.to(ctx, cell, key, opts)
         goal = nil
     end
     if stuck_watch(ctx, cell, casting) then return "moving" end
-    if not goal or goal.key ~= key or dist(goal, cell) > REPATH_GOAL_SHIFT or (path and select(2, segment_nearest(pos)) > REPATH_DRIFT) then
+    -- Poll the in-flight search before replacing it for a moving target.
+    if job and goal and goal.key == key and dist(goal, cell) > REPATH_GOAL_SHIFT then poll_path() end
+    local sw = Move.search_watch
+    if not sw or sw.key ~= key or dist(pos, sw) >= 8 or now - sw.seen > 2000 then
+        sw = { key = key, x = pos.x, y = pos.y, at = now, seen = now }
+        Move.search_watch = sw
+    end
+    sw.seen = now
+    if not path and now - sw.at > 10000 then
+        core.log("Bot: path search made no progress for " .. tostring(key) .. "; resetting navigation")
+        Move.reset()
+        return "fail", "path search timed out"
+    end
+    local pending_same = job and goal and goal.key == key and dist(goal, cell) <= 24
+    if not pending_same and (not goal or goal.key ~= key or dist(goal, cell) > REPATH_GOAL_SHIFT or (path and select(2, segment_nearest(pos)) > REPATH_DRIFT)) then
         local rq = Move.requests
         if not rq or rq.key ~= key or now - rq.at > 5000 then
             rq = { key = key, at = now, n = 0 }
@@ -1414,6 +1433,7 @@ function Move.to(ctx, cell, key, opts)
         return "moving"
     end
     Move.wait_since = nil
+    Move.search_watch = nil
     local stuck = check_creep(ctx, now, pos, cell, key) or check_stuck(now, pos)
     if stuck == "stuck" then
         Move.reset()

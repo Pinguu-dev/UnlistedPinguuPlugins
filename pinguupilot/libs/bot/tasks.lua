@@ -305,8 +305,13 @@ function Tasks.observe(task, ctx)
         w={elapsed=0,best=d,hp=hp,entity=task.entity_id,kills=map.kills,loot=map.loot,encounter=encounter,at=ctx.now}
         activity[key]=w
     else
+        local mid = task.module.id
+        local combat_progress = mid ~= "checkpoints" and mid ~= "doors" and mid ~= "shrines"
+            and mid ~= "chests" and mid ~= "breakables" and mid ~= "loot"
+            and task.kind ~= "goto" and task.kind ~= "icon"
         local changed=(w.entity==task.entity_id and hp and w.hp and hp<w.hp)
-            or (map.kills or 0)>(w.kills or 0) or (map.loot or 0)>(w.loot or 0)
+            or (combat_progress and (map.kills or 0)>(w.kills or 0))
+            or (mid=="loot" and (map.loot or 0)>(w.loot or 0))
             or (encounter and w.encounter and encounter~=w.encounter)
         if d<w.best-3 or changed then
             w.elapsed=0;w.best=math.min(w.best,d)
@@ -509,10 +514,14 @@ function Tasks.finish(task, status, note)
         if tostring(note):find("no_way", 1, true) then Tasks.no_way[task.key] = true end
         local counts, limit = Tasks.failed, task.max_fails or FAILS_TO_BLACKLIST
         if task.retry_path and Tasks.path_blocked(note) then counts, limit = Tasks.path_fails, PATH_TRIES end
+        -- Mandatory bosses must remain eligible after a navigation failure.
+        if task.boss and (Tasks.path_blocked(note) or tostring(note):find("going back and forth",1,true) or tostring(note):find("stuck",1,true)) then
+            counts, limit = Tasks.path_fails, math.huge
+        end
         local n = (counts[task.key] or 0) + 1
         counts[task.key] = n
         if counts == Tasks.path_fails then
-            Tasks.waiting[task.key] = core.get_update_time() + math.min(PATH_WAIT_MS * 2 ^ (n - 1), PATH_WAIT_MAX_MS)
+            Tasks.waiting[task.key] = core.get_update_time() + (task.boss and 2000 or math.min(PATH_WAIT_MS * 2 ^ (n - 1), PATH_WAIT_MAX_MS))
         end
         if n >= limit or task.once then Tasks.blacklist[task.key] = true end
         if Tasks.on_fail then pcall(Tasks.on_fail, task, note, n >= limit or task.once) end
