@@ -214,6 +214,16 @@ function Bot.migrate(c)
 end
 
 for _, name in ipairs(Store.profile_names()) do Bot.migrate(Store.profile(name)) end
+do
+    local c=Store.cfg()
+    if not c.migrations.waystone_exchange_enabled then
+        c.migrations.waystone_exchange_enabled=true
+        local e=Store.module("exchange")
+        e.enabled=true
+        e.map_crafting_restock=true
+        Store.touch()
+    end
+end
 
 local STORY_RETRY_MS = 3000
 
@@ -1626,6 +1636,7 @@ function Bot.idle_watch(ctx)
         Bot.idle_reset(); return false
     end
     local now, pos, map = ctx.now, ctx.pos, Bot.map
+    if map.route_recovery then return false end
     local w = Bot.idle_watch_state
     if w and w.pause_until and now < w.pause_until then return true end
     if w and now - w.seen > 2000 then w = nil end
@@ -1792,6 +1803,124 @@ function Bot.dodge_first(ctx)
     return away
 end
 
+-- Track repeated failed routes by physical location, not changing task IDs.
+-- Small movements against a sealed boss gate must not reset this watchdog.
+local function route_blocked(ctx, task, status, note)
+    local m=Bot.map
+    if not m or m.sub or Bot.story_on() or not task or not task.module or task.module.id~="clear"
+        or (task.kind~="explore" and task.kind~="goto" and task.kind~="icon") then return end
+    local why=tostring(note or "")
+    if (status~="fail" and status~="defer") or not (Tasks.path_blocked(why) or why:find("stuck",1,true)
+        or why:find("going back and forth",1,true) or why:find("no_path",1,true)) then return end
+    local w=m.route_block
+    if not w or Move.dist(ctx.pos,w)>30 or ctx.now-w.last>60000 then
+        w={x=ctx.pos.x,y=ctx.pos.y,at=ctx.now,n=0};m.route_block=w
+    end
+    w.n+=1;w.last=ctx.now
+    w.tiles=w.tiles or {}
+    w.keys=w.keys or {}
+    if task.tile_id then w.tiles[task.tile_id]=true end
+    if task.key then w.keys[task.key]=true end
+    if w.n>=3 and ctx.now-w.at>=10000 and not m.route_recovery then
+        m.route_recovery={x=w.x,y=w.y,at=ctx.now,phase="doors",tiles=w.tiles,keys=w.keys}
+        Bot.event("repeated blocked routes near "..math.floor(w.x)..","..math.floor(w.y).."; checking exits")
+        Bot.door_search=true
+        Move.stop_moving(); Move.reset(); Tasks.reset_costs(); Tasks.reopen()
+    end
+end
+
+local function reopen_blocked_tasks(r)
+    if not r then return end
+    Bot.by_id.clear.reopen_failed_tiles(r.tiles)
+    for key in pairs(r.keys or {}) do
+        for _,t in ipairs({Tasks.done,Tasks.blacklist,Tasks.failed,Tasks.waiting,Tasks.path_fails,Tasks.no_way,Tasks.deferred}) do t[key]=nil end
+    end
+    Tasks.reset_costs()
+end
+
+local function recover_blocked_route(ctx)
+    local m=Bot.map
+    local r=m and m.route_recovery
+    if not r or m.sub or Bot.story_on() then return false end
+    if Move.dist(ctx.pos,r)>35 then
+        m.route_recovery,m.route_block=nil,nil
+        reopen_blocked_tasks(r)
+        Bot.event("blocked route recovery: moved away from the obstruction")
+        if core.checkpoints.is_panel_open()==true then Act.close_panels(ctx.now) end
+        return false
+    end
+    local okB,bar=pcall(core.game_ui.get_boss_bar)
+    local boss_dead=Bot.by_id.clear and Bot.by_id.clear.boss_state()=="dead"
+    local okA,active=pcall(function() return ctx.me:get_stat("in_active_boss_arena") end)
+    if not okB or (bar and bar.visible==true) or ritual_running()
+        or ((active==true or (tonumber(active) or 0)>0) and not boss_dead) then
+        m.route_recovery,m.route_block=nil,nil
+        return false
+    end
+    if ctx.cfg.movement and Store.module("device").strategy=="Manual Map Clearer" and Store.module("device").manual_exit==false then
+        m.route_recovery,m.route_block=nil,nil
+        return false
+    end
+    if r.phase=="doors" then
+        if ctx.now-r.at<10000 then return false end
+        r.phase,r.at="checkpoint",ctx.now
+        Move.stop_moving(); Move.reset(); Tasks.current=nil
+    end
+    if enemies_near(60)>0 or Bot.pilot.target_id() then return false end
+    if r.phase=="checkpoint" then
+        local best,bd=nil,math.huge
+        for _,cp in ipairs(core.checkpoints.get_known() or {}) do
+            local d=Move.dist(ctx.pos,cp)
+            if cp.id and d>65 and d<bd then best,bd=cp,d end
+        end
+        if best and ctx.now-r.at<11000 then
+            if core.checkpoints.is_panel_open()==true then
+                if Act.every("route_checkpoint_travel",2000,ctx.now) then
+                    local ok,why=core.checkpoints.travel(best.id)
+                    core.log("Bot: blocked route checkpoint recovery -> "..tostring(ok).." "..tostring(why))
+                end
+                Bot.status="blocked exit: travelling to another checkpoint"
+                return true
+            end
+            local nearest,nd=nil,math.huge
+            for _,e in ipairs(core.object_manager.get_entities({has_type="checkpoint",max_distance=45}) or {}) do
+                local p=Act.position(e)
+                if p and Move.dist(ctx.pos,p)<nd then nearest,nd=e,Move.dist(ctx.pos,p) end
+            end
+            if nearest then
+                if Act.every("route_checkpoint_open",800,ctx.now) then
+                    Act.interact(ctx,nearest,"route_checkpoint_open",{force=true,retry_ms=800})
+                end
+                Bot.status="blocked exit: opening checkpoint travel"
+                return true
+            end
+        end
+        Act.close_panels(ctx.now)
+        r.phase,r.at="portal",ctx.now
+    end
+    if r.phase=="portal" then
+        if (m.route_reentries or 0)<1 and ctx.now-r.at<18000 then
+            local res,note=Bot.by_id.loot.portal_run(ctx,"blocked exit recovery")
+            if res=="running" then
+                if m.resume then m.route_reentries=1 end
+                Bot.status="blocked exit: portal re-entry ("..tostring(note)..")"
+                return true
+            end
+        elseif m.resume and ctx.now-r.at<18000 then
+            local res,note=Bot.by_id.loot.portal_run(ctx,"blocked exit recovery")
+            if res=="running" then Bot.status="blocked exit: taking recovery portal ("..tostring(note)..")";return true end
+        end
+        m.resume=false
+        r.phase,r.at="leave",ctx.now
+        Bot.event("blocked exit recovery: no usable route; leaving map after bounded attempts")
+    end
+    if r.phase=="leave" then
+        exit_map(ctx,"blocked boss room or map exit")
+        return true
+    end
+    return false
+end
+
 local function map_tick(ctx)
     if not Bot.map or Bot.map_new then
         Bot.map_new = false
@@ -1803,6 +1932,8 @@ local function map_tick(ctx)
             Bot.event("back in " .. tostring(Bot.map.name))
         elseif Bot.map and Bot.map.resume and Bot.map.id == ctx.area:get_id() then
             Bot.map.resume = false
+            reopen_blocked_tasks(Bot.map.route_recovery)
+            Bot.map.route_recovery,Bot.map.route_block=nil,nil
             Bot.map.started = Bot.map.started + math.max(0, ctx.now - (Bot.map.left_at or ctx.now))
             Bot.map.left_at = nil
             Bot.event("back in " .. tostring(Bot.map.name))
@@ -1814,6 +1945,7 @@ local function map_tick(ctx)
     update_ignore(ctx.now)
     pcall(Move.update_door_links, ctx)
     if not ctx.dodged and dodge(ctx) then return end
+    if recover_blocked_route(ctx) then return end
     if unstuck(ctx) then return end
     local reason = want_exit(ctx)
     if not Bot.running then return end
@@ -1918,6 +2050,7 @@ local function map_tick(ctx)
         end
     end
     local st, note = Tasks.run(task, ctx)
+    route_blocked(ctx,task,st,note)
     if st=="defer" then
         Move.stop_moving()
         Bot.essence_focus=nil
@@ -2002,7 +2135,21 @@ local function town_tick(ctx)
                 elseif st == "done" or st == "fail" then
                     visit.done[m.id] = true
                     if st == "fail" then Bot.event(m.name .. ": " .. tostring(note)) end
-                    if m.id == "device" and st == "fail" then Bot.stop(tostring(note)) end
+                    if m.id == "device" and st == "fail" then
+                        local msg=tostring(note or "")
+                        local shortage=msg:find("cannot craft a waystone, needed:",1,true)
+                            or (msg:find("waystone spec not met:",1,true) and msg:find("; needed ",1,true))
+                        local ex=Bot.by_id.exchange
+                        if shortage and not visit.craft_restock_tried and ex and ex.request_map_restock and ex.request_map_restock(ctx) then
+                            visit.craft_restock_tried=true
+                            visit.done.exchange=nil
+                            visit.done.device=nil
+                            m.retry_craft_after_exchange()
+                            Bot.event("waystone currency shortage: restocking before retry")
+                        else
+                            Bot.stop(msg)
+                        end
+                    end
                 else
                     Bot.status = m.name .. (note and (": " .. note) or "")
                 end
