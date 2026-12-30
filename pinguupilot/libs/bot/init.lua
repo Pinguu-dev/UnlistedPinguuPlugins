@@ -104,7 +104,7 @@ Store.register("", {
         boss_patterns = true, effect_patterns = true, sanctum_patterns = true, ultimatum_patterns = true,
         void_fog = true, void_fog_high = false, void_fog_radius = 50,
         strike = true, strike_every = 2, dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, roll_travel = false,
-        sprint_travel = false, sprint_range = 80, roll_stuck = true, roll_stuck_after = 5, interaction_clear_radius = 45,
+        sprint_travel = false, sprint_range = 80, roll_stuck = true, roll_stuck_after = 5, interaction_clear_radius = 45, rush_interactions = true,
     },
     ignore = { timer = 10, threshold = 0, white = true, magic = true, rare = false, unique = false },
     priorities = {},
@@ -1902,7 +1902,7 @@ local function map_tick(ctx)
     if task.entity_id then
         local e=core.object_manager.get_entity(task.entity_id)
         local essence=task.module and task.module.id=="essence"
-        if e and Act.needs_zone(e,essence) then
+        if e and not Act.rush_target(ctx,e,task.key) and Act.needs_zone(e,essence) then
             local p=Act.position(e)
             if p and Move.dist(ctx.pos,p)<=Act.zone_radius(ctx)+18 then
                 local safe,note,timeout=Act.clear_zone(ctx,e,task.key)
@@ -2264,7 +2264,15 @@ function Bot.tick(now)
                     and not Tasks.is_deferred(key,now)
             end)
         end
-        if Bot.essence_focus then
+        if Bot.essence_focus and Act.rush_interactions(ctx) then
+            -- Keep the interaction focus without scanning or clearing the pack.
+            -- Released monsters remain targetable by the existing combat rotation.
+            Bot.essence_zone_cache=nil
+            local cur=Tasks.current
+            if Move.dist(ctx.pos,Bot.essence_focus)>25 or (cur and (tostring(cur.key):find("^ritual_active:") or tostring(cur.key):find("^ritual_return:"))) then
+                Bot.essence_focus=nil
+            end
+        elseif Bot.essence_focus then
             local focus=Bot.essence_focus
             local cached=Bot.essence_zone_cache
             if not cached or cached.id~=focus.id or now-cached.at>=120 then

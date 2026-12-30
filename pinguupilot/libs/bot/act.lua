@@ -71,6 +71,20 @@ function Act.needs_zone(e, essence)
     return essence == true or container_state(e) == "closed"
 end
 
+-- Rush ordinary map interactions without requiring a monster-free area.
+function Act.rush_interactions(ctx)
+    return ctx.bot and ctx.bot.phase=="map" and not ctx.bot.story_on()
+        and ctx.cfg and ctx.cfg.evade and ctx.cfg.evade.rush_interactions ~= false
+end
+
+local rush_keys = { essence=true, ritual=true, chests=true, strongbox=true, shrines=true,
+    monoliths=true, vaal_chest=true, vaal_beacon=true, abyss_chest=true, delirium_mirror=true, delirium_spawner=true, delirium_giga=true, ritual_rewards=true }
+
+function Act.rush_target(ctx, e, key)
+    if not Act.rush_interactions(ctx) then return false end
+    return rush_keys[tostring(key):match("^([^:]+)")] == true or (e and container_state(e)=="closed")
+end
+
 function Act.zone_radius(ctx)
     return math.clamp(tonumber(ctx.cfg and ctx.cfg.evade and ctx.cfg.evade.interaction_clear_radius) or 45, 10, 120)
 end
@@ -239,7 +253,7 @@ function Act.send_interact(entity, opts)
         core.log("Bot: sending interact with " .. tostring(entity:get_path()) .. (channelled and (" (hold " .. hold_s .. " s)") or ""))
         local r, w = core.combat.interact(entity, ctx, { queued = true })
         if r then
-            note_container(candidate, now, opts and opts.quick_chest and CHEST_CONFIRM_MS or nil)
+            note_container(candidate, now, opts and (opts.rush_interaction and 650 or opts.quick_chest and CHEST_CONFIRM_MS) or nil)
             Move.track(r.ticket, "interact")
             if r.instance_id then
                 if channelled then
@@ -254,7 +268,7 @@ function Act.send_interact(entity, opts)
     end
     if not Move.mouse_fallback then return false, "direct interaction refused: " .. tostring(why) end
     local ok, err = core.input.interact(entity)
-    if ok then note_container(candidate, now, opts and opts.quick_chest and CHEST_CONFIRM_MS or nil) end
+    if ok then note_container(candidate, now, opts and (opts.rush_interaction and 650 or opts.quick_chest and CHEST_CONFIRM_MS) or nil) end
     return ok, err
 end
 
@@ -462,8 +476,11 @@ function Act.essence_interact(ctx, entity, key)
     if not c or c.opened or not crystals.clickable(c) then return "waiting", "checking release" end
     local a = essence_aim[id]
     if not a then a = {tries=0, aim=1}; essence_aim[id]=a end
-    local clear, note, timeout = Act.clear_zone(ctx, entity, key)
-    if not clear then a.armed=nil; a.stationary=nil; return timeout and "fail" or "waiting", note end
+    local rush = Act.rush_target(ctx, entity, key)
+    if not rush then
+        local clear, note, timeout = Act.clear_zone(ctx, entity, key)
+        if not clear then a.armed=nil; a.stationary=nil; return timeout and "fail" or "waiting", note end
+    end
     local ok, ip = pcall(entity.get_interaction_point, entity, {radius=30})
     if not ok or type(ip)~="table" or not ip.nav or ip.status=="unreachable" or ip.status=="no_grid" then
         a.armed=nil
@@ -477,8 +494,22 @@ function Act.essence_interact(ctx, entity, key)
     if not a.stationary or Move.dist(ctx.pos,a.stationary)>2 then
         Move.stop_moving(); a.stationary={x=ctx.pos.x,y=ctx.pos.y}; a.armed=nil; return "waiting"
     end
-    if ctx.pilot.casting() then a.armed=nil; return "waiting","waiting for cast" end
+    if rush and ctx.pilot.interrupt_channel and ctx.pilot.interrupt_channel("opening Essence") then
+        a.armed=nil; return "waiting", "releasing Cyclone for Essence"
+    end
+    if ctx.pilot.casting() and not rush then a.armed=nil; return "waiting","waiting for cast" end
     if not Act.every("essence-aim:"..key,120,ctx.now) then return "waiting" end
+    -- Try the entity-directed interaction immediately, then retain the
+    -- verified-hover click routine for crystals that reject direct sends.
+    if rush and not a.armed and ctx.now-(a.direct_at or -math.huge)>=1000 then
+        a.direct_at=ctx.now
+        local sent, err=Act.send_interact(entity)
+        if sent then
+            a.tries+=1
+            return "sent"
+        end
+        core.log("Bot: Essence direct click refused: "..tostring(err))
+    end
     local context, why=core.combat.get_context({unattended=true})
     if not context then return "waiting", tostring(why) end
     if a.armed then
@@ -522,19 +553,26 @@ end
 function Act.interact(ctx, entity, key, opts)
     opts = opts or {}
     if opts.essence_click then return Act.essence_interact(ctx, entity, key) end
-    if approach.sent_at and approach.key == key and approach.id == entity:get_id() and ctx.now - approach.sent_at < (opts.quick_chest and 650 or SETTLE_MS) then
+    local rush=Act.rush_target(ctx,entity,key)
+    if rush then opts.force=true; opts.rush_interaction=true end
+    if approach.sent_at and approach.key == key and approach.id == entity:get_id() and ctx.now - approach.sent_at < (rush and 350 or opts.quick_chest and 650 or SETTLE_MS) then
         approach.seen = ctx.now
         return "waiting"
     end
     local ast, awhy = Act.approach(ctx, entity, key, opts)
     if ast ~= "arrived" then return ast, awhy end
-    if ctx.bot and ctx.bot.phase=="map" and Act.needs_zone(entity,false) then
+    if not rush and ctx.bot and ctx.bot.phase=="map" and Act.needs_zone(entity,false) then
         local clear,note,timeout=Act.clear_zone(ctx,entity,key)
         if not clear then return timeout and "fail" or "waiting",note end
     end
+    if rush and ctx.pilot.interrupt_channel and ctx.pilot.interrupt_channel("opening map encounter") then
+        return "waiting", "releasing Cyclone for interaction"
+    end
     if ctx.pilot.casting() and not opts.force then return "waiting" end
-    if Act.every("interact:" .. key, opts.retry_ms or RETRY_MS, ctx.now) then
-        if opts.quick_chest then Move.stop_moving() end
+    local retry=opts.retry_ms or RETRY_MS
+    if rush then retry=math.min(retry,400) end
+    if Act.every("interact:" .. key, retry, ctx.now) then
+        if opts.quick_chest or rush then Move.stop_moving() end
         local ok, why = Act.send_interact(entity, opts)
         if not ok then return "waiting", tostring(why) end
         approach.sent_at = ctx.now

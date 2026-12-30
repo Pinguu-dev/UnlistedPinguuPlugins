@@ -458,6 +458,19 @@ function Tasks.choose(list)
         if t.kind=="bossloot" and (not bossloot or (t.straight or math.huge)<(bossloot.straight or math.huge)) then bossloot=t end
     end
     if bossloot and (not cur or cur.key~=bossloot.key) then return cur and switch(cur,bossloot,now) or take(bossloot,now) end
+    -- Never interrupt an already active Ritual just to open a new crystal.
+    local active_ritual
+    if not bossloot then
+        for _, t in ipairs(list) do
+            if tostring(t.key):find("^ritual_active:") or tostring(t.key):find("^ritual_return:") then
+                active_ritual=t
+                break
+            end
+        end
+        if active_ritual and (not cur or cur.key~=active_ritual.key) then
+            return cur and switch(cur,active_ritual,now) or take(active_ritual,now)
+        end
+    end
     -- A known unopened crystal in the immediate area must not lose its
     -- first opening interaction to gold/loot or captive kill objectives.
     -- These proposals have already passed the normal task eligibility gates.
@@ -469,6 +482,7 @@ function Tasks.choose(list)
         end
     end
     if bossloot then best=bossloot
+    elseif active_ritual then best=active_ritual
     elseif urgent and (not cur or cur.key~=urgent.key) then
         return cur and switch(cur,urgent,now) or take(urgent,now)
     elseif urgent then

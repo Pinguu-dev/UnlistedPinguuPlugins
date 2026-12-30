@@ -73,10 +73,11 @@ function Pickup.module(spec)
                     st.near[id] = true
                     Tasks.waiting[key] = nil
                 end
+                local rush = far <= 25 and ctx.act.rush_target(ctx,nil,key)
                 out[#out + 1] = {
                     key = key, kind = M.id, retry_path = true, label = (t.label or M.name) .. (far > 80 and " (remembered)" or ""), entity_id = id,
-                    cell = stand_at(st, id, t, ctx.now), data = t, interrupt = t.hold or t.interrupt and far <= 40, collect = spec.remember ~= false,
-                    score = t.hold and HOLD_SCORE or ctx.score(t.base or 100, ctx.priority(spec.priority), far),
+                    cell = stand_at(st, id, t, ctx.now), data = t, interrupt = rush or t.hold or t.interrupt and far <= 40, collect = spec.remember ~= false,
+                    score = t.hold and HOLD_SCORE or ctx.score(rush and math.max(t.base or 100,900) or t.base or 100, ctx.priority(spec.priority), far),
                 }
             end
         end
