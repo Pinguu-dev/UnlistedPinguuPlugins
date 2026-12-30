@@ -1146,9 +1146,12 @@ local function objective_open()
 end
 
 local function leftover_position(ctx, s)
+    local cur=ctx.tasks.current
+    local keep=cur and cur.key=="exped_leftover" and cur.cell or nil
     local best, bd = nil, math.huge
     for _, x in ipairs(s.exc) do
         if x.det and not excavation_done(x) and reachable(ctx, x.det, 0) then
+            if keep and dist(keep,x.det)<=8 then return x.det end
             local d = dist(ctx.pos, x.det)
             if d < bd then best, bd = x.det, d end
         end
@@ -1157,6 +1160,11 @@ local function leftover_position(ctx, s)
 end
 
 local function frontier(ctx)
+    local cur=ctx.tasks.current
+    local id=cur and tostring(cur.key):match("^exped_explore:(.+)$")
+    if id and cur.cell and not ctx.tasks.blacklist[cur.key] and not ctx.tasks.is_deferred(cur.key,ctx.now) then
+        return {id=id,cell=cur.cell}
+    end
     if ctx.now - (st.frontier_at or -math.huge) > 1500 then
         st.frontier_at = ctx.now
         local ok, f = pcall(core.nav.find_frontier, "minimap", { from = { x = ctx.pos.x, y = ctx.pos.y }, links = true })

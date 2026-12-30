@@ -11,7 +11,7 @@ local M = {
     text = "Will sell items for you on the currency exchange.",
     defaults = {
         enabled = false,
-        map_crafting_restock = false,
+        map_crafting_restock = false, auto_uncut_sell = true,
         require_both_sides = false,
         min_stock_value = 100,
         max_undercut = 5,
@@ -208,6 +208,40 @@ local function ensure_map_restock(mc)
     end
     if changed then Store.touch(); core.log("Bot: exchange: waystone restock rules added") end
     return found
+end
+
+local function is_uncut(c)
+    return c and c.category=="UncutGems" and
+        (c.subcategory=="UncutSkillGems" or c.subcategory=="UncutSupportGems" or c.subcategory=="UncutReservationGems")
+        and tostring(c.name or ""):match("^Uncut .+ Gem %(Level %d+%)$")~=nil
+end
+
+local function ensure_uncut_sales(mc)
+    mc.items=mc.items or {}
+    local enabled=mc.auto_uncut_sell~=false
+    if mc.uncut_auto_seeded==enabled then return end
+    local found,changed=0,0
+    for cid,c in pairs(currencies().by_id) do
+        if is_uncut(c) then
+            found+=1
+            local rule=mc.items[cid]
+            if enabled then
+                if not rule or not rule.enabled or rule.mode~="Sell" then
+                    mc.items[cid]={enabled=true,mode="Sell",strategy="Ask",keep=0,fiat="Exalted Orb",auto_uncut=true}
+                    changed+=1
+                elseif rule.auto_uncut then
+                    rule.enabled=true
+                end
+            elseif rule and rule.auto_uncut then
+                rule.enabled=false; changed+=1
+            end
+        end
+    end
+    if found>0 then
+        mc.uncut_auto_seeded=enabled
+        Store.touch()
+        core.log("Bot: exchange: uncut gem auto-sell "..(enabled and "enabled" or "disabled").." ("..changed.." rules changed, "..found.." catalogue items)")
+    end
 end
 
 function M.catalog()
@@ -870,7 +904,7 @@ local function classify(mc, cid, buying)
     local fv = fiat_value(fiat)
     if fv == nil then return r end
     local threshold = 0
-    if not buying then
+    if not buying and not s.auto_uncut then
         local tv = fiat_value(FIAT_IDS[mc.sell_threshold_fiat] or DIVINE)
         if tv == nil then return r end
         threshold = (mc.sell_threshold or 0) * tv
@@ -1398,7 +1432,7 @@ local function try_trade(mc, cid, buying)
         return nil
     end
     local threshold = 0
-    if not buying then
+    if not buying and not s.auto_uncut then
         local tfid = FIAT_IDS[mc.sell_threshold_fiat] or DIVINE
         local tv = fiat_value(tfid)
         if tv == nil then return explore_fiat(tfid) end
@@ -1568,6 +1602,7 @@ function M.need(ctx)
     if not find_npc() then return false end
     local mc = ctx.mcfg(M.id)
     ensure_map_restock(mc)
+    ensure_uncut_sales(mc)
     local only_map=mc.map_crafting_restock
     for _,s in pairs(mc.items or {}) do
         if type(s)=="table" and s.enabled and not s.map_crafting then only_map=false; break end
@@ -1718,6 +1753,7 @@ local function unit_price(cid, fname)
 end
 
 local function meets_threshold(mc, cid)
+    if (mc.items or {})[cid] and mc.items[cid].auto_uncut then return true end
     local tfp = fiat_price(FIAT_IDS[mc.sell_threshold_fiat] or DIVINE)
     if tfp == 0 then return true end
     return base_price(cid) * stash_owned(cid) >= (mc.sell_threshold or 0) * tfp
@@ -1947,6 +1983,7 @@ local function general(mc, W)
         W.number(mc, "price_interval", "Load every", { min = 1, max = 1440, unit = "min", detail = "Visits the exchange for this even when there is nothing to trade" })
     end
     kit.section("Pricing")
+    W.toggle(mc, "auto_uncut_sell", "Auto-sell uncut gems", "Creates market-priced Exalted Orb sell rules for uncut skill, spirit and support gems. Only generated gem rules bypass the global sell threshold; normal price and gold safeguards still apply.")
     W.number(mc, "sell_threshold", "Sell Threshold", { min = 0, max = 100000, detail = "Do not sell an item when the order is worth less than this" })
     W.choice(mc, "sell_threshold_fiat", "Sell Threshold Currency", FIAT_NAMES, "The currency used to calculate the sell threshold")
     W.number(mc, "max_slippage", "Max Slippage", { min = 0, max = 50, unit = "%", detail = "How far past the best price an order may reach to cross more of the book; 0 = best price only" })

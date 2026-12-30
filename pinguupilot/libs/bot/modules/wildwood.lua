@@ -176,7 +176,14 @@ local function propose_objective(ctx, out, mc)
     if not mc.objectives or st.done_here == tostring(ctx.area:get_id()) then return end
     local o = objective_open(ctx)
     if not o then return end
-    local ok, f = pcall(core.nav.find_frontier, "minimap", { from = { x = ctx.pos.x, y = ctx.pos.y }, links = true })
+    local cur=ctx.tasks.current
+    local id=cur and tostring(cur.key):match("^wildwood_objective:(.+)$")
+    local ok, f
+    if id and cur.cell and not ctx.tasks.blacklist[cur.key] and not ctx.tasks.is_deferred(cur.key,ctx.now) then
+        ok,f=true,{id=id,cell=cur.cell}
+    else
+        ok,f=pcall(core.nav.find_frontier, "minimap", { from = { x = ctx.pos.x, y = ctx.pos.y }, links = true })
+    end
     if ok and type(f) == "table" and f.cell then
         add(out, ctx, {
             key = "wildwood_objective:" .. tostring(f.id), kind = "wildwood_explore", label = "Searching for the Wildwood (" .. tostring(o.text or o.id) .. ")",
