@@ -490,10 +490,34 @@ local function find_currency(ctx, mc, name)
         if base_of(row) == name then return row, "main" end
     end
     if mc.stash_currency == false then return nil end
-    local rows, unloaded = loaded_rows(currency_tab_names(ctx))
+    local tabs = currency_tab_names(ctx)
+    local rows, unloaded = loaded_rows(tabs)
     for _, r in ipairs(rows) do
         if base_of(r.row) == name and r.row.record then return r.row, { stash_tab = r.row.record }, r.tab end
     end
+    -- Configured currency tabs can be valid but empty/wrong: e.g. currency
+    -- affinity placed Alchemy and Regal Orbs in another personal tab.
+    -- Open the stash before discovering additional usable personal tabs.
+    if not stash_open() then
+        return nil, nil, nil, #tabs > 0 and tabs or { "currency" }
+    end
+    local fallback, known = {}, {}
+    for _, t in ipairs(tabs) do known[tostring(t):lower()] = true end
+    for _, t in ipairs(Stash.stash_tabs() or {}) do
+        if not t.is_folder and not t.remove_only and t.supported ~= false and t.name and t.name ~= ""
+            and not known[tostring(t.name):lower()] then
+            known[tostring(t.name):lower()] = true
+            fallback[#fallback+1] = t.name
+        end
+    end
+    local extra, unread = loaded_rows(fallback)
+    for _, r in ipairs(extra) do
+        if base_of(r.row) == name and r.row.record then
+            ctx.log_once("currency fallback "..name, "Bot: found "..name.." in fallback stash tab "..tab_label(r.tab))
+            return r.row, { stash_tab = r.row.record }, r.tab
+        end
+    end
+    for _, t in ipairs(unread) do unloaded[#unloaded+1] = t end
     return nil, nil, nil, unloaded
 end
 
@@ -625,13 +649,14 @@ local function craftable(mc, tabs, global)
             if index then
                 if ev.met then finished += 1 end
                 if #ev.actions > 0 then
-                    cands[#cands + 1] = { row = s.row, f = f, index = index, actions = ev.actions, pref = W.preference(spec, f) }
+                    cands[#cands + 1] = { row = s.row, f = f, index = index, actions = ev.actions, pref = W.preference(spec, f), needs_rarity = f.rank < (W.RANK[spec.rarity or "rare"] or 3) }
                 end
             end
         end
     end
     table.sort(cands, function(a, b)
         if a.index ~= b.index then return a.index < b.index end
+        if a.needs_rarity ~= b.needs_rarity then return a.needs_rarity end
         if a.pref ~= b.pref then return a.pref > b.pref end
         return a.f.mods > b.f.mods
     end)
@@ -835,6 +860,20 @@ local function prepare_waystone(ctx, mc)
             return "running", tostring(why)
         end
     end
+    if not best.evaluation.met then
+        -- Never silently open a magic/normal waystone against a rare spec.
+        -- Try ready waystones before reporting a genuine crafting shortage.
+        if not st.required_craft_fallback then
+            st.required_craft_fallback = true
+            st.prefer_ready = true
+            core.log("Bot: mandatory waystone crafting incomplete; looking for a ready waystone")
+            return "running", "looking for a ready waystone"
+        end
+        local names = {}
+        for _, a in ipairs(actions) do names[#names+1] = tostring(a.name) end
+        return "fail", "waystone spec not met: "..tostring(best.evaluation.reason).."; needed "..table.concat(names, " or ")
+    end
+    core.log("Bot: selected "..tostring(best.row.name).." ("..tostring(best.row.rarity)..", "..tostring(best.facts.mods).." mods; "..tostring(best.spec.name)..")")
     return nil, best
 end
 
