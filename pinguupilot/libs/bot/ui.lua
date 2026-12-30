@@ -47,23 +47,25 @@ function UI.render(theme)
         local pos = me and me:get_position()
         if pos then
             local first = Move.nearest_index(pos, Move.path)
-            local near = {}
-            for i = first, math.min(#Move.path, first + 80), 2 do near[#near + 1] = Move.path[i] end
-            if #near > 1 then
-                wp:path(near, { grid = true, width = 6, glow = 8, gradient = { { 255, 255, 255, 170 }, theme.accent }, flow = 300, flow_length = 90, fade_ends = 0.25 })
+            local ahead = {}
+            for i = first, #Move.path do
+                local c = Move.path[i]
+                if (i - first) % 2 == 0 or c.via or i == #Move.path then ahead[#ahead + 1] = c end
+                if c.via then break end
             end
+            if #ahead > 1 then wp:path(ahead, { grid = true, role = "route", width = 19, color = theme.accent }) end
         end
     end
     if way and cur and cur.cell then
         local w = core.nav.grid_to_world(cur.cell.x, cur.cell.y)
         if w then
-            wp:ring(w.x, w.y, 60, { width = 5, glow = 14, color = theme.accent })
+            wp:ring(w.x, w.y, 40, { role = "target", width = 9, color = theme.accent })
             wp:text(w.x, w.y, Overlay.task_title(cur.label), { size = 14, font = "semibold", color = theme.accent, lift = 160 })
         end
     end
     for _, f in ipairs(drops) do
         local w = core.nav.grid_to_world(f.x, f.y)
-        if w then wp:ring(w.x, w.y, 25, { width = 3, glow = 6, color = { 255, 210, 90, 200 } }) end
+        if w then wp:ring(w.x, w.y, 25, { role = "target", width = 6, color = { 255, 210, 90, 255 } }) end
     end
 end
 

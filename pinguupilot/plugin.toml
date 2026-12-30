@@ -1,11 +1,11 @@
 id = "pinguupilot"
 name = "Pinguu-Pilot"
-version = "6.2.2"
+version = "6.3.0"
 author = "Pinguu"
 description = "Fights, drinks flasks and picks up loot for you while you play. Or let the Map Bot do it all: run maps, sell, stash and open the next one."
 icon = "crosshair"
 entry = "main.lua"
-sdk = "8"
+sdk = "37"
 default_enabled = true
 tick = "urgent"
 screens = ["in_game", "escape_menu", "loading", "character_select", "login"]

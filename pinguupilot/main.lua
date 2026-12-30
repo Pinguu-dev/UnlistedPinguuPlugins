@@ -2431,12 +2431,12 @@ function on_render()
         if s.range_circle:get() and combat_key.on then
             local me = core.object_manager.get_local_player()
             local p = me and me:get_world_position()
-            if p then world:ring(p.x, p.y, s.range:get() * GRID_TO_WORLD, { width = 3, color = { 255, 220, 0, 140 } }) end
+            if p then world:ring(p.x, p.y, s.range:get() * GRID_TO_WORLD, { role = "range", width = 3, color = { 255, 220, 0, 255 } }) end
         end
         if s.target_circle:get() and state.target_id then
             local e = core.object_manager.get_entity(state.target_id)
             local p = e and e:get_world_position()
-            if p then world:ring(p.x, p.y, 60, { width = 6, glow = 10, gradient = { theme.accent, theme.accent2 } }) end
+            if p then world:ring(p.x, p.y, 60, { role = "target", width = 9, color = theme.accent }) end
         end
     end
     draw_overlay(theme)
