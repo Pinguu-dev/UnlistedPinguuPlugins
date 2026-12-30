@@ -75,6 +75,13 @@ local DEFER_MAX_AGE = 86400
 local DEFER_CAP = 64
 local FULL_AUTO_KEEP = 2
 local REPLY_TIMEOUT_MS = 10000
+local QUOTE_FAIL_LIMIT = 3
+local SCAN_STALL_MS = 30000
+local STASH_LIMIT_MS = 45000
+local STASH_OPEN_FALLBACK_MS = 4000
+local EXCHANGE_RELOG_WINDOW_MS = 10 * 60 * 1000
+local EXCHANGE_RELOG_MAX = 2
+local EXCHANGE_DEFER_MS = 15 * 60 * 1000
 local COLLECT_STALLS = 3
 local INTERVAL_EXTRA = 0.15
 local DATA_KEY = "bot_exchange"
@@ -96,6 +103,19 @@ local last_run = 0
 local last_scan = 0
 local scan_session = nil
 local last_maint = 0
+local scan, scan_result
+local recovery = { times = {}, defer_until = 0 }
+
+local function quote_failed(reason)
+    st.quote_fails=(st.quote_fails or 0)+1
+    st.quote_why=reason
+    if st.quote_fails>=QUOTE_FAIL_LIMIT then st.recover_why=reason end
+end
+
+local function quote_ok()
+    st.quote_fails=0
+    st.quote_why=nil
+end
 
 local data = nil
 
@@ -1068,6 +1088,7 @@ local function load_book(item, fiat, want, have, reason, key)
         local r, why = core.exchange.query("pair", cname(want), cname(have))
         if not r then
             log_once("query " .. pair_key(item, fiat), "price query refused: " .. tostring(why))
+            quote_failed("price query refused: "..tostring(why))
             return false
         end
     else
@@ -1076,6 +1097,7 @@ local function load_book(item, fiat, want, have, reason, key)
         if neutral then r, why = pick_neutral(want, have) else r, why = pick_pair(want, have) end
         if not r then
             log_once("select " .. pair_key(item, fiat), "picking " .. cname(want) .. " / " .. cname(have) .. " refused: " .. tostring(why))
+            quote_failed("currency pair selection refused: "..tostring(why))
             return false
         end
         stage = neutral and "neutral" or nil
@@ -1092,11 +1114,13 @@ local function settle_book(p, now)
         if okN and pair_present(nb, p.want, p.have) then
             if now - p.at < REPLY_TIMEOUT_MS then return "running", "clearing the exchange picks" end
             core.log_warning("Bot: exchange: could not clear the picks for " .. cname(p.item))
+            quote_failed("currency pair selection timed out")
             return nil
         end
         local r, why = pick_pair(p.want, p.have)
         if not r then
             core.log_warning("Bot: exchange: picking " .. cname(p.want) .. " / " .. cname(p.have) .. " refused: " .. tostring(why))
+            quote_failed("currency pair selection refused: "..tostring(why))
             return nil
         end
         p.stage, p.at = nil, now
@@ -1108,12 +1132,27 @@ local function settle_book(p, now)
     if not ready then
         if now - p.at < REPLY_TIMEOUT_MS then return "running", "waiting for the price of " .. cname(p.item) end
         if not (okB and book_matches(b, p.want, p.have) and b.current and not b.loading) then
+            if not p.retried then
+                p.retried=true; p.at=now; p.saw_loading=false
+                local r,why
+                if okB and book_matches(b,p.want,p.have) then
+                    r,why=core.exchange.query("pair",cname(p.want),cname(p.have))
+                else r,why=pick_pair(p.want,p.have) end
+                if r then
+                    core.log("Bot: exchange: retrying unanswered price for "..cname(p.item))
+                    return "running","retrying market price for "..cname(p.item)
+                end
+                core.log_warning("Bot: exchange: price retry refused: "..tostring(why))
+            end
             core.log_warning("Bot: exchange: no price answer for " .. cname(p.item) .. " : " .. cname(p.fiat))
+            quote_failed("no market price response for "..cname(p.item))
+            st.recover_why="price request still unanswered after retry: "..cname(p.item)
             return nil
         end
     end
     local snap = parse_book(b, p.item, p.fiat)
     if snap then
+        quote_ok()
         local key = pair_key(p.item, p.fiat)
         st.live[key] = snap
         store().books[key] = snap
@@ -1139,7 +1178,12 @@ local function settle_pending(ctx)
         st.pending = nil
         return nil
     end
-    local orders = in_league_orders() or {}
+    local orders = in_league_orders()
+    if not orders then
+        if now-p.at<SCAN_STALL_MS then return "running","waiting for order confirmation" end
+        core.log_warning("Bot: exchange: order state unreadable; ending visit without replaying "..tostring(p.kind))
+        st.pending=nil;st.stash_abort=true;return nil
+    end
     if p.kind == "place" then
         for _, o in ipairs(orders) do
             if not p.known[o.id] and o.have and o.want and o.have.id == p.have and o.want.id == p.want then
@@ -1175,7 +1219,8 @@ local function settle_pending(ctx)
         if not progressed and now - p.at < REPLY_TIMEOUT_MS then return "running", "collecting " .. tostring(p.name) end
         if progressed then
             st.stalls = 0
-            st.need_stash = true
+            st.collected_since_stash=true
+            st.counts=nil
         else
             st.stalls = st.stalls + 1
         end
@@ -1203,6 +1248,12 @@ local function try_cancel(mc, orders)
             end
         end
     end
+    return nil
+end
+
+local function main_free()
+    local ok, n=pcall(core.inventory.get_free_cells,"main")
+    if ok and type(n)=="number" then return n end
     return nil
 end
 
@@ -1237,58 +1288,78 @@ local function try_collect(mc, orders)
                     return "running", "collecting " .. tostring(name)
                 end
                 log_once("collect " .. tostring(o.id) .. pile, "collect refused: " .. tostring(why))
+                if st.collected_since_stash and tostring(why):lower():find("full",1,true) then
+                    st.need_stash=true; return "running","freeing inventory space for collections"
+                end
             end
         end
     end
     return nil
+end
+
+-- The exchange-integrated stash can fail to appear. Try that shortcut only
+-- briefly, then close the exchange and walk to the actual stash.
+local function exchange_stash_open(ctx, since)
+    if core.game_ui.is_open("stash")==true then return true end
+    if window_open() and ctx.now-since<STASH_OPEN_FALLBACK_MS then
+        if ctx.act.every("exchange_open_stash",1000,ctx.now) then pcall(core.exchange.open_stash) end
+        return false,"opening stash beside exchange"
+    end
+    if window_open() then
+        if ctx.act.every("exchange_close_for_stash",800,ctx.now) then pcall(core.game_ui.close,"exchange") end
+        return false,"closing exchange to reach physical stash"
+    end
+    return ctx.act.open_stash(ctx)
 end
 
 local function stash_step(ctx)
     if not st.need_stash then return nil end
     if not ctx.enabled(Stash) then
-        st.need_stash = false
+        st.need_stash=false; st.collected_since_stash=false; st.stash_at=nil
         return nil
     end
-    if core.game_ui.is_open("stash") ~= true and window_open() then
-        if ctx.act.every("exchange_open_stash", 1000, ctx.now) then pcall(core.exchange.open_stash) end
-        return "running", "opening the stash"
+    st.stash_at=st.stash_at or ctx.now
+    if ctx.now-st.stash_at>STASH_LIMIT_MS then
+        ctx.event("Currency Exchange: stash timed out; leaving collected items safely in inventory")
+        st.need_stash=false; st.collected_since_stash=false; st.stash_at=nil; st.stash_abort=true
+        return nil
     end
-    local ok, r, n = pcall(Stash.run, ctx)
-    if ok and r == "running" then return r, n end
-    st.need_stash = false
+    local open,why=exchange_stash_open(ctx,st.stash_at)
+    if not open then return "running",why end
+    local ok,r,n=pcall(Stash.run,ctx)
+    if ok and r=="running" then return r,n end
+    if not ok or r=="fail" then
+        ctx.event("Currency Exchange: stash failed; retaining inventory: "..tostring(n or r))
+        st.stash_abort=true
+    end
+    st.need_stash=false; st.collected_since_stash=false; st.stash_at=nil
+    st.counts=nil
     return nil
 end
 
 local function load_currency_tabs(ctx)
     if st.tabs_loaded then return nil end
-    local sm = ctx.mcfg(Stash.id)
-    local names = Stash.list_of(sm.currency_tabs)
-    if #names == 0 then names = Stash.list_of(sm.dump_tabs) end
-    if #names == 0 then
-        st.tabs_loaded = true
+    local sm=ctx.mcfg(Stash.id)
+    local names=Stash.list_of(sm.currency_tabs)
+    if #names==0 then names=Stash.list_of(sm.dump_tabs) end
+    if #names==0 then st.tabs_loaded=true;st.loading_tabs=nil;return nil end
+    st.loading_tabs=st.loading_tabs or ctx.now
+    if ctx.now-st.loading_tabs>STASH_LIMIT_MS then
+        st.tab_failure="currency stash tabs did not load within 45s"
         return nil
     end
-    if core.game_ui.is_open("stash") ~= true then
-        if ctx.act.every("exchange_open_stash", 1000, ctx.now) then
-            local ok, r, why = pcall(core.exchange.open_stash)
-            if ok and r == false then
-                log_once("open_stash", "could not open the stash next to the exchange: " .. tostring(why))
-                st.tabs_loaded = true
-                return nil
-            end
-        end
-        return "running", "opening the stash to count currency"
-    end
-    local all = Stash.stash_tabs()
-    if not all then return "running", "reading the stash tabs" end
-    for _, n in ipairs(names) do
-        for _, t in ipairs(Stash.find_tabs(all, n)) do
-            local ready, why = Stash.tab_ready(ctx, t, false)
-            if ready == false then return "running", why end
+    local open,why=exchange_stash_open(ctx,st.loading_tabs)
+    if not open then return "running",why end
+    local all=Stash.stash_tabs()
+    if not all then return "running","reading the stash tabs" end
+    for _,n in ipairs(names) do
+        for _,t in ipairs(Stash.find_tabs(all,n)) do
+            local ready,note=Stash.tab_ready(ctx,t,false)
+            if ready==false then return "running",note end
+            if ready==nil then st.tab_failure=note or "unreadable currency stash tab";return nil end
         end
     end
-    st.tabs_loaded = true
-    st.counts = nil
+    st.tabs_loaded=true;st.loading_tabs=nil;st.counts=nil
     return nil
 end
 
@@ -1541,6 +1612,7 @@ local function run_queues(mc)
     for _, entry in ipairs({ { st.queues.restock, true }, { st.queues.sell, false } }) do
         local queue, buying = entry[1], entry[2]
         while #queue > 0 do
+            if st.recover_why then return false end
             local cid = queue[1]
             local r = try_trade(mc, cid, buying)
             if r == "wait" then return true end
@@ -1569,10 +1641,37 @@ local function slots_full()
 end
 
 local function finish(ctx)
+    if st.collected_since_stash and ctx.enabled(Stash) and not st.stash_abort then
+        st.need_stash=true;st.finish_after_stash=true
+        return "running","stashing collected currency in one batch"
+    end
     end_visit()
     if window_open() then pcall(core.game_ui.close, "exchange") end
     if st.mode == "full" then last_run = os.time() end
     st.done = true
+    return "done"
+end
+
+local function recover_exchange(ctx, why)
+    -- Only recover read failures, never replay a pending order placement.
+    if st.pending and st.pending.kind~="book" then return "running","settling exchange action before recovery" end
+    end_visit()
+    M.scan_stop()
+    scan_result=nil
+    if window_open() then pcall(core.game_ui.close,"exchange") end
+    local recent={}
+    for _,at in ipairs(recovery.times) do if ctx.now-at<EXCHANGE_RELOG_WINDOW_MS then recent[#recent+1]=at end end
+    recovery.times=recent
+    if #recent<EXCHANGE_RELOG_MAX and ctx.bot.request_exchange_relog and ctx.bot.request_exchange_relog(ctx,why) then
+        recent[#recent+1]=ctx.now
+        -- Do not mark this scan complete: re-read prices after re-entering.
+        last_scan=0; scan_session=nil; last_run=0
+        st=fresh()
+        return "running","price feed stalled; re-entering same character"
+    end
+    recovery.defer_until=ctx.now+EXCHANGE_DEFER_MS
+    ctx.event("Currency Exchange: price feed unavailable after retries; deferring exchange for 15 minutes, continuing maps")
+    st=fresh(); st.done=true
     return "done"
 end
 
@@ -1584,6 +1683,7 @@ local function prices_due(ctx, mc)
 end
 
 function M.request_map_restock(ctx)
+    if ctx.now<recovery.defer_until then return false end
     local mc=ctx.mcfg(M.id)
     if not mc.enabled or not mc.map_crafting_restock or not find_npc() then return false end
     if not ensure_map_restock(mc) then return false end
@@ -1596,6 +1696,7 @@ function M.request_map_restock(ctx)
 end
 
 function M.need(ctx)
+    if ctx.now<recovery.defer_until then return false end
     if st.done then return false end
     if st.mode then return true end
     if not (ctx.area:is_hideout() or ctx.area:is_town()) then return false end
@@ -1633,12 +1734,19 @@ function M.run(ctx)
     local mc = ctx.mcfg(M.id)
     local pr, pn = settle_pending(ctx)
     if pr then return pr, pn end
+    if st.recover_why then return recover_exchange(ctx,st.recover_why) end
     if st.map_request_at and ctx.now-st.map_request_at>90000 then
         ctx.event("Currency Exchange: waystone restock timed out, retrying crafting")
         return finish(ctx)
     end
     local sr, sn = stash_step(ctx)
-    if sr then return sr, sn end
+    if sr then return sr,sn end
+    if st.stash_abort or st.finish_after_stash then return finish(ctx) end
+    if st.loading_tabs then
+        local r,n=load_currency_tabs(ctx)
+        if r then return r,n end
+        if st.tab_failure then ctx.event("Currency Exchange: "..st.tab_failure.."; deferring trade visit");return finish(ctx) end
+    end
     local open, why = ensure_open(ctx)
     if open == false then
         ctx.event("Currency Exchange: " .. tostring(why))
@@ -1649,13 +1757,15 @@ function M.run(ctx)
         if M.scan_state() == nil and not st.scan_started then
             st.scan_started = true
             local n = M.scan_start(math.max(1, tonumber(mc.price_interval) or 15) * 60)
-            if n == 0 then M.scan_stop() end
+            if n == 0 and not scan_result then M.scan_stop() end
         end
         if M.scan_state() ~= nil then
             M.scan_tick()
             local i, n = M.scan_state()
             if i then return "running", string.format("loading market prices %d / %d", math.min(i, n), n) end
         end
+        if scan_result and scan_result.failed then return recover_exchange(ctx,scan_result.why) end
+        scan_result=nil
         st.prices = false
         last_scan = os.time()
         scan_session = ctx.bot.session and ctx.bot.session.started
@@ -1667,11 +1777,18 @@ function M.run(ctx)
     end
     local _, state = gold()
     if not (state and state.loaded) then
+        st.order_wait=st.order_wait or ctx.now
+        if ctx.now-st.order_wait>SCAN_STALL_MS then return recover_exchange(ctx,"exchange order list did not load") end
         if ctx.act.every("exchange_sync", 2000, ctx.now) then pcall(core.exchange.sync) end
         return "running", "waiting for the order list"
     end
     local orders = in_league_orders()
-    if not orders then return "running", "reading the orders" end
+    if not orders then
+        st.order_wait=st.order_wait or ctx.now
+        if ctx.now-st.order_wait>SCAN_STALL_MS then return recover_exchange(ctx,"exchange orders unreadable") end
+        return "running", "reading the orders"
+    end
+    st.order_wait=nil
     reconcile(orders)
     if st.queues and fiat_grew() then
         st.queues.restock = build_queue(mc, true)
@@ -1680,6 +1797,10 @@ function M.run(ctx)
     end
     local r, n = try_cancel(mc, orders)
     if r then return r, n end
+    local free=main_free()
+    if st.collected_since_stash and ctx.enabled(Stash) and ((free and free<3) or not main_has_room()) then
+        st.need_stash=true; return "running","inventory nearly full; batch stashing collected currency"
+    end
     r, n = try_collect(mc, orders)
     if r then return r, n end
     if st.need_stash then return "running", "stashing what was collected" end
@@ -1687,6 +1808,8 @@ function M.run(ctx)
     if not st.visit then
         r, n = load_currency_tabs(ctx)
         if r then return r, n end
+        if st.tab_failure then ctx.event("Currency Exchange: "..st.tab_failure.."; deferring trade visit");return finish(ctx) end
+        if not window_open() then return "running","reopening exchange after loading stash tabs" end
         st.queues = { restock = build_queue(mc, true), sell = build_queue(mc, false) }
         st.fiat_watch = {}
         begin_visit(state.free or 0)
@@ -1696,7 +1819,9 @@ function M.run(ctx)
         log_once("slots", "all order slots are in use")
         return finish(ctx)
     end
-    if run_queues(mc) then return "running", "trading currency" end
+    local working=run_queues(mc)
+    if st.recover_why and not st.pending then return recover_exchange(ctx,st.recover_why) end
+    if working then return "running", "trading currency" end
     return finish(ctx)
 end
 
@@ -2113,11 +2238,13 @@ end
 function M.on_area()
     end_visit()
     st = fresh()
+    scan=nil;scan_result=nil
 end
 
-local scan = nil
-
 function M.scan_start(max_age)
+    if #currencies().keys==0 then
+        scan=nil;scan_result={failed=true,why="currency catalogue did not load"};return 0
+    end
     local ids = {}
     for id, c in pairs(currencies().by_id) do
         if id ~= EXALT and c.name and chaos_of(id) == nil then
@@ -2126,13 +2253,15 @@ function M.scan_start(max_age)
         end
     end
     table.sort(ids, function(x, y) return cname(x) < cname(y) end)
-    scan = { ids = ids, i = 0, started = core.get_update_time(), got = 0 }
+    local now=core.get_update_time()
+    scan_result=nil
+    scan = { ids = ids, i = 0, started = now, progress=now, got = 0, failures=0 }
     core.log("Bot: exchange: loading market prices for " .. #ids .. " currencies without a price")
     return #ids
 end
 
 function M.scan_stop()
-    scan = nil
+    scan = nil;scan_result=nil
 end
 
 function M.scan_state()
@@ -2142,16 +2271,22 @@ end
 
 function M.scan_tick()
     if not scan then return end
+    local now = core.get_update_time()
+    local function failed(why)
+        save()
+        scan_result={failed=true,why=why}
+        core.log_warning("Bot: exchange: market scan stalled: "..why)
+        scan=nil
+    end
     if core.exchange.is_open() ~= true then
-        core.log("Bot: exchange: price loading stopped, the window closed")
-        scan = nil
+        failed("price loading stopped, exchange window closed")
         return
     end
-    local now = core.get_update_time()
+    if now-scan.progress>SCAN_STALL_MS then failed("market prices made no progress for 30s");return end
     local okB, b = pcall(core.exchange.book)
     if not scan.ready then
         if okB and b and b.have and b.have.id == EXALT then
-            scan.ready = true
+            scan.ready = true;scan.progress=now
         else
             if not scan.at or now - scan.at > REPLY_TIMEOUT_MS then
                 if okB and b and b.want and b.want.id == EXALT then pick_neutral(EXALT, EXALT) else core.exchange.select(nil, cname(EXALT), { wait = false }) end
@@ -2161,31 +2296,36 @@ function M.scan_tick()
         end
     end
     if scan.cur then
-        if okB and b and b.want and b.want.id == scan.cur and b.current and not b.loading then
+        if okB and book_matches(b,scan.cur,EXALT) and b.current and not b.loading then
             local snap = parse_book(b, scan.cur, EXALT)
             if snap then
                 store().books[pair_key(scan.cur, EXALT)] = snap
                 scan.got = scan.got + 1
-            end
+                scan.progress=now;scan.failures=0
+            else scan.failures+=1 end
             scan.cur = nil
         elseif now - scan.at > REPLY_TIMEOUT_MS then
             core.log("Bot: exchange: no market answer for " .. cname(scan.cur))
-            scan.cur = nil
+            scan.failures+=1;scan.cur=nil
         else
             return
         end
     end
+    if scan.failures>=QUOTE_FAIL_LIMIT then failed("three consecutive currency price requests failed");return end
+    if now<(scan.next_try or 0) then return end
     scan.i = scan.i + 1
     local id = scan.ids[scan.i]
     if not id then
         save()
+        if scan.got==0 and #scan.ids>0 then failed("no market prices loaded");return end
         core.log(string.format("Bot: exchange: loaded %d market prices in %.1f s", scan.got, (now - scan.started) / 1000))
-        scan = nil
+        scan_result={failed=false}; scan=nil
         return
     end
     local r, why = core.exchange.select(cname(id), nil, { wait = false })
     if not r then
         core.log("Bot: exchange: pick refused for " .. cname(id) .. ": " .. tostring(why))
+        scan.failures+=1;scan.i-=1;scan.next_try=now+1000
         return
     end
     scan.cur, scan.at = id, now
