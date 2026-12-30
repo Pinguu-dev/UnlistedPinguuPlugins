@@ -1316,6 +1316,23 @@ local function start_relog(ctx, why)
     Bot.event("relogging: " .. why)
 end
 
+-- Town-only recovery requested by Currency Exchange. Keep the existing
+-- session alive (do not toggle or restart Mapbot) throughout selection/loading.
+function Bot.request_exchange_relog(ctx, why)
+    if not Bot.running or Bot.relogging or not ctx or not ctx.me or not ctx.area
+        or not (ctx.area:is_hideout() or ctx.area:is_town()) then return false end
+    local name=ctx.me:get_name()
+    if type(name)~="string" or name=="" then return false end
+    Move.release_all()
+    Move.reset()
+    pcall(core.game_ui.close_panels)
+    Bot.relog_failed=false
+    Bot.relogging={at=ctx.now,why=why,name=name,exchange=true}
+    Bot.status="Currency Exchange: relogging to refresh prices"
+    Bot.event("Currency Exchange: relogging "..name.." ("..tostring(why)..")")
+    return true
+end
+
 local function poll_relog(now)
     local r = Bot.relogging
     if not r then return false end
@@ -1330,8 +1347,7 @@ local function poll_relog(now)
         local okP, whyP = core.login.play(type(r.ticket) == "string" and r.ticket or nil)
         Bot.status = "relogging (" .. tostring(okP and "entering" or whyP) .. ")"
         if okP then
-            Bot.relogging = nil
-            Bot.event("relog done")
+            if r.exchange then r.entered=true; r.ticket=nil else Bot.relogging=nil; Bot.event("relog done") end
         end
         return true
     end
@@ -1387,7 +1403,7 @@ local function poll_relog(now)
                 Bot.stop("relog entered the wrong character " .. tostring(name))
                 return true
             end
-            Bot.event("relog done")
+            Bot.event(r.exchange and "Currency Exchange: same character re-entered, Mapbot still running" or "relog done")
         end
         return true
     end
@@ -1407,8 +1423,7 @@ local function poll_relog(now)
     end
     Bot.status = "relogging (" .. tostring(ok and "entering" or why) .. ")"
     if ok then
-        Bot.relogging = nil
-        Bot.event("relog done")
+        if r.exchange then r.entered=true else Bot.relogging=nil; Bot.event("relog done") end
     elseif why ~= "pending" and why ~= "already_logging_out" and why ~= "not_in_game" then
         core.log_warning("Bot: relog refused: " .. tostring(why))
     end
