@@ -644,6 +644,13 @@ local function rebuild(ctx)
     if c.kill_rares or rares_needed(ctx) then req.rares = request_rares(ctx) end
     local sp = ctx.bot.by_id.specials
     if sp and sp.stone_hunting() then want_explore = true end
+    if sp and sp.gateway_locked and sp.gateway_locked(ctx) then
+        req.hints={}
+        local open={}
+        for _,r in ipairs(req.completion) do if not r.boss then open[#open+1]=r end end
+        req.completion=open
+        want_explore=true
+    end
     if want_explore then req.explore = find_explore(ctx) end
     st.req = req
 end
@@ -921,13 +928,15 @@ function M.propose(ctx, out)
             t.interrupt, t.score = true, FREED_SCORE
         end
     end
-    local boss_waits = false
+    local special=ctx.bot.by_id.specials
+    local gateway_waits=not bar_fight and special and special.gateway_locked and special.gateway_locked(ctx)
+    local boss_waits = gateway_waits or false
     for _, id in ipairs(BEFORE_BOSS) do
         local m = ctx.bot.by_id and ctx.bot.by_id[id]
         if not bar_fight and m ~= nil and ctx.bot.enabled(m) and m.before_boss(ctx) then boss_waits = true end
     end
     for _, r in ipairs(st.req.completion) do
-        if not (boss_waits and r.boss and r.cell and Move.dist(ctx.pos, r.cell) > BOSS_WAIT_CELLS) then add(r, "clear_boss") end
+        if not (gateway_waits and r.boss) and not (boss_waits and r.boss and r.cell and Move.dist(ctx.pos, r.cell) > BOSS_WAIT_CELLS) then add(r, "clear_boss") end
     end
     for _, r in ipairs(st.req.rares) do add(r, "clear_rares") end
     if c.kill_nearby then
@@ -968,6 +977,8 @@ function M.propose(ctx, out)
 end
 
 local function run_boss(task, ctx)
+    local special=ctx.bot.by_id.specials
+    if special and special.gateway_locked and special.gateway_locked(ctx) then return "defer","Gateway boss locked until all four platform levers are pulled" end
     local approach = task.state.approach
     local res, why = Move.to(ctx, approach or task.cell, task.key .. (approach and ":approach" or ""), { near = approach and 6 or 15 })
     if res == "fail" and not approach and tostring(why):find("no_way", 1, true) then

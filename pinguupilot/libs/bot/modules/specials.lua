@@ -686,10 +686,31 @@ local function gateway_lift()
     return nil
 end
 
+-- Only the Western Gateway has the four boss-platform levers.
+function M.gateway_locked(ctx)
+    if tostring(ctx.area:get_id() or "")~="MapUniqueReactor_02" then return false end
+    if st.gateway_all_four then return false end
+    local lift=gateway_lift()
+    local count=lift and tonumber(state_of(lift,"levers"))
+    if count and count>=4 then
+        st.gateway_all_four=true
+        core.log("Bot: Gateway all four platform levers verified (4/4); boss route unlocked")
+        return false
+    end
+    return true
+end
+
 function MAP.Gateway(ctx, out)
     local lift = gateway_lift()
     local lp = lift and lift:get_position()
-    if lift and state_num(lift, "levers") == 4 then
+    -- Keep the same platform lever task through its activation animation,
+    -- even when the entity temporarily becomes untargetable.
+    if st.gateway_pending then
+        local pending=st.gateway_pending
+        out[#out+1]=pending.task
+        return
+    end
+    if lift and state_num(lift, "levers") >= 4 then
         if lp and not reachable(lp, 6) then
             for _, lever in ipairs(by_path(GATEWAY_LEVER, { range = 600 })) do
                 live(out, "gateway_watch" .. tostring(lever:get_id()), lever:get_position(), "Observing Gateway boss lift from lever location", 10)
@@ -700,13 +721,13 @@ function MAP.Gateway(ctx, out)
         local best, best_dist
         for _, lever in ipairs(by_path(GATEWAY_LEVER, { range = 600 })) do
             local p = lever:get_position()
-            if targetable(lever) and p and reachable(p, 12) then
+            if targetable(lever) and not st.used[lever:get_id()] and p and reachable(p, 12) then
                 local d = Move.dist(ctx.pos, p)
                 if not best_dist or d < best_dist then best, best_dist = lever, d end
             end
         end
         if best then
-            use(out, best, "Pull the boss platform lever", { urgent = true, gateway_lever = true })
+            use(out, best, "Pull the boss platform lever", { urgent = true, gateway_lever = true, platform_lever = true })
             return
         end
     end
@@ -2120,6 +2141,31 @@ function M.run(task, ctx)
         end
         return "running", "walking to the trigger"
     end
+    if t.platform_lever and st.gateway_pending and st.gateway_pending.task.id==t.id then
+        local p=st.gateway_pending
+        local lever=core.object_manager.get_entity(t.id)
+        local lift=gateway_lift()
+        local count=lift and tonumber(state_of(lift,"levers"))
+        local advanced=type(count)=="number" and type(p.count)=="number" and count>p.count
+        if lever and lever:is_targetable()==false then p.quiet=p.quiet or ctx.now else p.quiet=nil end
+        if advanced or (count==nil and p.quiet and ctx.now-p.quiet>=1400 and ctx.now-p.at>=1800) then
+            core.log("Bot: Gateway platform lever confirmed pulled "..tostring(t.id))
+            st.gateway_pending=nil; st.used[t.id]=true; st.at=-math.huge
+            ctx.bot.hold_combat_until=nil
+            M.gateway_locked(ctx)
+            return "done","lever confirmed pulled"
+        end
+        if ctx.now-p.at<2500 then
+            Move.stop_moving()
+            if ctx.pilot.interrupt_channel then ctx.pilot.interrupt_channel("confirming Gateway lever") end
+            ctx.bot.encounter_pause(ctx.now,500)
+            return "running","waiting for actual lever activation"
+        end
+        st.gateway_pending=nil; st.at=-math.huge
+        ctx.bot.hold_combat_until=nil
+        if not lever or lever:is_targetable()~=true then return "defer","lever activation not confirmed; revisit" end
+        core.log("Bot: Gateway platform lever not confirmed, retrying "..tostring(t.id))
+    end
     if t.recheck and not listed(t.id) then
         if t.talk and dialog_step(ctx, t.choice) then return "running", "closing the dialog" end
         return "done", "no longer needed"
@@ -2153,6 +2199,14 @@ function M.run(task, ctx)
         if resS == "fail" then return "fail", whyS end
         if resS ~= "arrived" then return "running", "moving" end
     end
+    local before_count
+    if t.platform_lever then
+        local lift=gateway_lift()
+        before_count=lift and tonumber(state_of(lift,"levers"))
+        if Move.dist(ctx.pos,task.cell)<=20 and ctx.pilot.interrupt_channel and ctx.pilot.interrupt_channel("pulling Gateway lever") then
+            return "running","releasing Cyclone for lever"
+        end
+    end
     local res, why = ctx.act.interact(ctx, e, task.key, { force = true, retry_ms = 900, range = t.stand and 40 or nil, quick_chest = t.gateway_lever or nil })
     if res == "fail" then
         if not t.gateway_lever then st.used[t.id] = true end
@@ -2161,6 +2215,18 @@ function M.run(task, ctx)
     if res == "sent" then
         if t.talk then st.talk = { at = ctx.now, choice = t.choice } end
         st.sends[t.id] = (st.sends[t.id] or 0) + 1
+        if t.platform_lever then
+            st.gateway_pending={task=t,at=ctx.now,count=before_count}
+            ctx.bot.hold_combat_until=ctx.now+2600
+            st.at=-math.huge
+            Move.stop_moving()
+            ctx.bot.encounter_pause(ctx.now,500)
+            if st.sends[t.id]>=SEND_LIMIT then
+                st.sends[t.id]=0
+                core.log("Bot: Gateway lever still unconfirmed; retaining retryable task")
+            end
+            return "running","confirming lever activation"
+        end
         if st.sends[t.id] >= SEND_LIMIT and not t.seal then
             st.used[t.id] = true
             return "done", "no reaction"

@@ -114,7 +114,8 @@ return Pickup.module({
             task.state.pause = ctx.now + 300
             clicks += 1
         end
-        return "running", "opening essence (" .. clicks .. " clicks)"
+        if res=="moving" then return "running","approaching essence ("..clicks.." clicks)" end
+        return "running", "opening essence (" .. clicks .. " clicks)" .. (why and ": "..tostring(why) or "")
     end,
     settings = function(mc, W)
         W.toggle(mc, "corrupt", "Corrupt essences", "Uses a Vaal Orb on the essence before opening it, whenever one is in the inventory")
