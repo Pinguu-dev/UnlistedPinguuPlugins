@@ -303,7 +303,7 @@ function Act.approach(ctx, entity, key, opts)
         if type(point)~="table" or not point.x or not point.y then point=p end
         local gap=Move.dist(ctx.pos,point)
         local ready=readable and ip.in_range==true and (not ip.requires_los or ip.sight_ok==true)
-        if ready and gap<=6 and not approach.chest_missed then return "arrived" end
+        if ready and not approach.chest_missed then return "arrived" end
         if not readable and gap<=5 and not approach.chest_missed then return "arrived" end
         local bad=approach.chest_bad
         local function sk(c) return math.floor(c.x+0.5)..":"..math.floor(c.y+0.5) end
@@ -314,7 +314,7 @@ function Act.approach(ctx, entity, key, opts)
             approach.chest_missed=nil
         end
         if dest and Move.dist(ctx.pos,dest)<=2 then bad[sk(dest)]=true;dest=nil end
-        if not dest and gap>18 and readable and ip.nav and not bad[sk(ip.nav)] then dest=ip.nav end
+        if not dest and readable and ip.nav and (ip.status=="found" or ip.status=="center" or ip.status=="exact") and Move.dist(ctx.pos,ip.nav)>1 and not bad[sk(ip.nav)] then dest=ip.nav end
         if not dest then
             local best,bd=nil,math.huge
             for _,r in ipairs({4,6,8}) do
@@ -336,7 +336,10 @@ function Act.approach(ctx, entity, key, opts)
             return "fail","no path to verified chest interaction range"
         end
         approach.chest_goal=dest
-        if ctx.now-(approach.chest_started or ctx.now)>12000 then return "fail","no chest approach progress" end
+        if ctx.now-(approach.chest_started or ctx.now)>18000 or ctx.now-approach.at>8000 then
+            core.log(string.format("Bot: chest approach timeout %s gap %.1f range %s status %s sight %s", tostring(entity:get_path()),gap,tostring(readable and ip.range),tostring(readable and ip.status),tostring(readable and ip.sight_ok)))
+            return "fail","no chest approach progress"
+        end
         local st,why=Move.to(ctx,dest,key..":chest:"..sk(dest),{near=1,urgent=opts.force,no_sprint=true})
         if st=="arrived" or st=="fail" then
             bad[sk(dest)]=true;approach.chest_goal=nil
@@ -573,7 +576,7 @@ function Act.interact(ctx, entity, key, opts)
     local rush=Act.rush_target(ctx,entity,key)
     if rush then opts.force=true; opts.rush_interaction=true end
     if rush and container_state(entity)=="closed" then opts.quick_chest=true end
-    if approach.sent_at and approach.key == key and approach.id == entity:get_id() and ctx.now - approach.sent_at < (rush and 350 or opts.quick_chest and 650 or SETTLE_MS) then
+    if approach.sent_at and approach.key == key and approach.id == entity:get_id() and ctx.now - approach.sent_at < (opts.quick_chest and 650 or rush and 350 or SETTLE_MS) then
         approach.seen = ctx.now
         return "waiting"
     end
