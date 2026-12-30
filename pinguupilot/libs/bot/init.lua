@@ -646,7 +646,7 @@ function survive.strike_now(ctx, near)
         s.since = nil
     end
     if casting and s.since then s.since = now end
-    local must = Bot.dodge_must and now < Bot.dodge_must or survive.now ~= nil and survive.now.share < survive.STRIKE_MIN_SHARE and not survive.is_cornered(now)
+    local must = Bot.dodge_must and now < Bot.dodge_must or (survive.now ~= nil and (survive.now.share < survive.STRIKE_MIN_SHARE or (Bot.pilot.sand_low_shield and Bot.pilot.sand_low_shield(survive.now))) and not survive.is_cornered(now))
     if s.open then
         s.cast = s.cast or casting
         local done = s.cast and not casting and not survive.acting(ctx.me)
@@ -1059,6 +1059,7 @@ end
 local function evade(ctx)
     local e = ctx.cfg.evade
     if not e.enabled then return false end
+    local low_shield=Bot.pilot.sand_low_shield and Bot.pilot.sand_low_shield()
     if evading.calm and not Dangers.due then
         evading.calm = false
         return rain_ahead(ctx)
@@ -1121,7 +1122,7 @@ local function evade(ctx)
         evading.low_since = ctx.now
     end
     local travelling = Move.travelling(ctx.now, ctx.pos)
-    if not d.high and not evading.far and (travelling or ctx.now < evading.calm_until) then
+    if not low_shield and not d.high and not evading.far and (travelling or ctx.now < evading.calm_until) then
         evading.cell = nil
         return false
     end
@@ -1137,7 +1138,7 @@ local function evade(ctx)
     if tid then target = core.object_manager.get_entity(tid) end
     local unbuffed=Bot.pilot.sand_unbuffed and Bot.pilot.sand_unbuffed()
     local safe
-    if unbuffed and d.high then
+    if (unbuffed and d.high) or low_shield then
         -- A forward dodge or a target-biased evade can roll into the next
         -- pack. Prefer a verified safe retreat with the lowest enemy density.
         local cell=retreat_cell(ctx)
@@ -1145,8 +1146,8 @@ local function evade(ctx)
     end
     if not safe then
         local evade_target=target
-        if unbuffed then evade_target=nil end
-        safe = (not unbuffed and travelling and Move.safe_ahead(ctx.pos, EVADE_AHEAD))
+        if unbuffed or low_shield then evade_target=nil end
+        safe = (not unbuffed and not low_shield and travelling and Move.safe_ahead(ctx.pos, EVADE_AHEAD))
             or core.nav.find_safe_cell(ctx.pos, { target = evade_target, max_distance = 30, reachable = true })
     end
     if target and d.high and not (safe and safe.safe) then safe = core.nav.find_safe_cell(ctx.pos, { max_distance = 40, reachable = true }) end
@@ -1172,7 +1173,7 @@ local function evade(ctx)
         end
         return false
     end
-    if not d.high and not evading.cell and not evading.far then
+    if not low_shield and not d.high and not evading.cell and not evading.far then
         local recent = { ctx.now }
         for _, at in ipairs(evading.starts) do
             if ctx.now - at < 8000 then recent[#recent + 1] = at end
@@ -1185,7 +1186,7 @@ local function evade(ctx)
         end
     end
     local boss = target ~= nil and target:get_rarity() == "unique"
-    if e.stay_in_range and not d.high and target then
+    if e.stay_in_range and not low_shield and not d.high and target then
         local okT, tp = pcall(target.get_position, target)
         local reach = Bot.pilot.reach and Bot.pilot.reach() or 0
         if okT and tp and reach > 0 and Move.dist(safe, tp) > reach then return false end
@@ -1194,8 +1195,8 @@ local function evade(ctx)
     Bot.pilot.interrupt_channel("danger movement")
     if boss then evading.boss_at = ctx.now end
     if d.high or evading.far or ctx.now - evading.boss_at < BOSS_MEMORY_MS and ctx.now - evading.low_since < LOW_HOLD_MS then Bot.dodge_until = ctx.now + DODGE_HOLD_MS end
-    local boss_ok = not e.dodge_boss_only or boss
-    local low_ok = (not e.dodge_high_only or (e.dodge_low_near_boss and boss)) and evading.low_since ~= nil and ctx.now - evading.low_since > WALK_FIRST_MS
+    local boss_ok = low_shield or not e.dodge_boss_only or boss
+    local low_ok = (low_shield or not e.dodge_high_only or (e.dodge_low_near_boss and boss)) and evading.low_since ~= nil and ctx.now - evading.low_since > WALK_FIRST_MS
     if e.dodge and (evading.far or boss_ok and (d.high or low_ok)) and not Dangers.can_walk(ctx.pos, safe) then
         local dr = core.movement.get_dodge_roll()
         if dr and dr.ready and Act.every("dodge", 900, ctx.now) then
