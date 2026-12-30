@@ -11,7 +11,8 @@ function H:canUse(target)
     if not target and not free then return false, "no target" end
     local ok, why = self:baseCanUse(target, {cooldown=false, glory=false, cost=false})
     if not ok then return false, why end
-    if target and not SELF[self.item.id] and not self:isInRange(target, self.settings.range, true, true) then return false, "target out of range" end
+    local spin=self.item.id=="cyclone" and self.runner.sand_approach and self.runner.sand_approach()
+    if target and not SELF[self.item.id] and not self:isInRange(target, self.settings.range, not spin, true) then return false, "target out of range" end
     if self.item.id == "snipers_mark" and target:hasBuff("snipers_mark") then return false, "already marked" end
     return self.runner.live_ready(self)
 end
