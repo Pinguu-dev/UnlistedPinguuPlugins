@@ -31,7 +31,6 @@ local ICON_IGNORE_RADIUS = 20
 local CLOSEST_REACHABLE_LIMIT = 40
 local NEARBY_CAP = 30
 local IDLE_GIVE_UP_MS = 6000
-local WAKE_FAR_MS = 4000
 local PARK_AFTER_MS = 20000
 local PARK_MS = 90000
 local PARK_RANGE = 80
@@ -806,7 +805,7 @@ local function emit_fight(ctx, out, r, pri)
         local e = core.object_manager.get_entity(r.id)
         if ctx.bot.encounter_blocked({ id = r.id, entity = e }) then return end
         if not r.boss and e and not require("snapshot").attackable(e) then return end
-        out[#out + 1] = { key = "fight:" .. r.id, kind = "fight", retry_path = not r.boss, label = r.label, entity_id = r.id, cell = r.cell, boss = r.boss, score = score(ctx, pri, r.cell) }
+        out[#out + 1] = { key = "fight:" .. r.id, kind = "fight", retry_path = true, label = r.label, entity_id = r.id, cell = r.cell, boss = r.boss, score = score(ctx, pri, r.cell) }
     end
 end
 
@@ -1037,8 +1036,8 @@ local function run_fight(task, ctx)
     local d = Move.dist(ctx.pos, p)
     local reach = ctx.pilot.reach()
     local tid = ctx.pilot.target_id()
-    local fighting = tid ~= nil
     local on_target = tid == id
+    local fighting = tid ~= nil and (not bossish or on_target)
     local ds = task.state.dest
     if not ds or ctx.now - ds.at > 2000 or Move.dist(ds.p, p) > 6 then
         local c, ok = closest_reachable(p, 80)
@@ -1076,19 +1075,40 @@ local function run_fight(task, ctx)
     end
     if not ds.cell and bossish and not dormant then
         local fr = task.state.front
+        -- An active boss needs a reachable attack position, not a wake-up lap.
+        if fr and fr.spot and Move.dist(ctx.pos, fr.spot) <= 8 then
+            local hp = e:get_health()
+            if not fr.contact or (type(hp) == "number" and type(fr.hp) == "number" and hp < fr.hp) then
+                fr.contact, fr.hp = ctx.now, hp
+            end
+            if ctx.now - fr.contact > 3000 then
+                fr.bad[fr.spot.x .. ":" .. fr.spot.y] = true
+                fr.spot, fr.at, fr.contact = nil, 0, nil
+                Move.reset()
+            end
+        end
         if not fr or Move.dist(fr.boss, p) > 15 or (not fr.spot and ctx.now - fr.at > 2000) then
             local okT, t = pcall(ctx.area.get_terrain, ctx.area)
             local spot, sd = nil, math.huge
             local bad = (fr and fr.bad) or {}
             if okT and type(t) == "table" then
-                for r = 8, 80, 4 do
-                    for a = 0, 345, 15 do
+                local okS, body = pcall(e.get_object_size, e)
+                local size = okS and type(body) == "table" and (body.footprint or body.size) or 0
+                size = tonumber(size) or 0
+                for r = 8, 80, 12 do
+                    for a = 0, 315, 45 do
                         local x = math.floor(p.x + math.cos(math.rad(a)) * r)
                         local y = math.floor(p.y + math.sin(math.rad(a)) * r)
                         local okW, w = pcall(t.is_walkable, x, y)
                         if okW and w == true and not bad[x .. ":" .. y] then
                             local d = Move.dist({ x = x, y = y }, ctx.pos)
-                            if d < sd then spot, sd = { x = x, y = y }, d end
+                            if d < sd and reachable({ x = x, y = y }, 0) then
+                                local ex, ey = Poe.edge(x, y, p.x, p.y, size)
+                                local okR, ray = pcall(core.nav.raycast, { x = x, y = y }, { x = ex, y = ey }, { layer = "sight" })
+                                if not okR or type(ray) ~= "table" or ray.blocked ~= true then
+                                    spot, sd = { x = x, y = y }, d
+                                end
+                            end
                         end
                     end
                     if spot then break end
@@ -1102,19 +1122,20 @@ local function run_fight(task, ctx)
             if res == "fail" then
                 fr.bad[fr.spot.x .. ":" .. fr.spot.y] = true
                 fr.spot, fr.at = nil, 0
-            else
-                ctx.bot.hold_combat_until = ctx.now + 500
             end
             return "running", "walking in front of the boss"
         end
+        if not fr.spot then
+            Move.reset()
+            return "fail", "no path to reachable boss attack position"
+        end
         return "running", "fighting the boss from in front of it"
     end
-    if fighting and not dormant then
-        task.state.idle_since = nil
+    if not dormant then
         task.state.wander = nil
+        if fighting then task.state.idle_since = nil end
     end
     if not fighting or dormant then task.state.idle_since = task.state.idle_since or ctx.now end
-    local idle_ms = task.state.idle_since and ctx.now - task.state.idle_since or 0
     local own = st.uniques[id]
     if own and d < PARK_RANGE then
         local okL, life = pcall(e.get_health, e)
@@ -1124,7 +1145,13 @@ local function run_fight(task, ctx)
         if own.tried_at and ctx.now - own.tried_at < 1000 then own.tried = (own.tried or 0) + ctx.now - own.tried_at end
         own.tried_at = ctx.now
     end
-    if bossish and own and (own.tried or 0) > PARK_AFTER_MS then
+    if bossish and own and (own.tried or 0) > PARK_AFTER_MS and not dormant then
+        core.log("Bot: active boss took no damage; refreshing approach to " .. tostring(own.name))
+        own.tried = 0
+        task.state.dest, task.state.front, task.state.wander = nil, nil, nil
+        Move.reset()
+    end
+    if bossish and dormant and own and (own.tried or 0) > PARK_AFTER_MS then
         local name, parked = own.name, 0
         local okM, machine = pcall(e.get_state_machine, e)
         local states = {}
@@ -1144,7 +1171,7 @@ local function run_fight(task, ctx)
         task.repeatable = true -- parked, not defeated; re-evaluate on activation
         return "done", "does not wake up"
     end
-    local waking = bossish and (dormant or (idle_ms > 1200 and d <= reach) or (idle_ms > WAKE_FAR_MS and Move.dist(ctx.pos, dest) <= 8))
+    local waking = bossish and dormant
     if waking or (bossish and task.state.wander) then
         local center = p
         local s = st.boss and st.boss.spots and st.boss.spots[1]
@@ -1202,7 +1229,7 @@ local function run_fight(task, ctx)
         if on_target then Move.circle(ctx, p, reach * 0.7) end
         return "running", "fighting"
     end
-    local idle = ctx.now - task.state.idle_since
+    local idle = ctx.now - (task.state.idle_since or ctx.now)
     if not bossish and idle > IDLE_GIVE_UP_MS then
         ctx.bot.ignore(id)
         return "fail", "could not engage"
