@@ -2015,6 +2015,14 @@ local function map_tick(ctx)
                 Move.reset()
                 Bot.event("no way on, looking for doors and retrying (" .. m.retries .. (boss_open and ", boss still alive)" or "/3)"))
             end
+            if not boss_open and (m.retries or 0)>=2 and ctx.now-m.idle_since>=18000
+                and not m.route_idle_attempted and not m.route_recovery then
+                m.route_idle_attempted=true
+                local w=m.route_block or {}
+                m.route_recovery={x=ctx.pos.x,y=ctx.pos.y,at=ctx.now,phase="checkpoint",tiles=w.tiles,keys=w.keys}
+                Bot.event("no remaining reachable objectives: checking checkpoint or portal re-entry")
+                return
+            end
             if m.retry_at and ctx.now - m.retry_at < 15000 then
                 Bot.status = "looking for a way on (doors, stairs)"
                 return
