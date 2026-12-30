@@ -1,5 +1,8 @@
+local STYLES = { "Sharp", "Classic" }
+
 local cfg = {
     enabled = true,
+    style = "Sharp",
     slim_small = true,
     buff_icons = true,
     max_distance = 70,
@@ -23,6 +26,7 @@ local cfg = {
     show_monster_buffs = true,
     mark_mine = true,
     show_cast = true,
+    glass = true,
     glow = true,
     fade_far = true,
     scale_by_rarity = true,
@@ -37,21 +41,19 @@ local cfg = {
 }
 
 local RARITY = {
-    normal  = { tint = { 206, 200, 188, 255 }, frame = 0,   scale = 0.80, rank = 1, label = "Normal" },
-    magic   = { tint = { 98, 138, 206, 255 },  frame = 1.5, scale = 0.95, rank = 2, label = "Magic" },
-    rare    = { tint = { 222, 188, 84, 255 },  frame = 2,   scale = 1.12, rank = 3, label = "Rare" },
-    unique  = { tint = { 212, 110, 52, 255 },  frame = 3,   scale = 1.30, rank = 4, label = "Unique" },
+    normal  = { tint = { 196, 200, 208, 255 }, scale = 0.80, rank = 1, label = "Normal" },
+    magic   = { tint = { 110, 160, 255, 255 }, scale = 0.95, rank = 2, label = "Magic" },
+    rare    = { tint = { 240, 210, 100, 255 }, scale = 1.12, rank = 3, label = "Rare" },
+    unique  = { tint = { 225, 140, 70, 255 },  scale = 1.30, rank = 4, label = "Unique" },
 }
 
-local LIFE, LIFE_BACK = { 150, 36, 30, 250 }, { 34, 15, 13, 235 }
+local LIFE_HI = { 104, 206, 122, 255 }
+local LIFE_MID = { 226, 190, 86, 255 }
 local LIFE_LO = { 214, 78, 78, 255 }
-local LOST = { 206, 160, 116, 235 }
-local ES_COLOR, ES_BACK = { 70, 110, 170, 250 }, { 17, 25, 38, 235 }
-local ES_CHIP = { 146, 176, 220, 255 }
-local WARD_COLOR, WARD_BACK = { 92, 84, 176, 250 }, { 23, 20, 42, 235 }
-local WARD_CHIP = { 172, 166, 228, 255 }
-local DARK, LINE = { 14, 12, 11, 235 }, { 104, 94, 80, 230 }
-local CLEAR = { 0, 0, 0, 0 }
+local ES_COLOR = { 128, 196, 255, 255 }
+local WARD_COLOR = { 48, 122, 255, 255 }
+local WARD_CHIP = { 120, 172, 255, 255 }
+local TRACK = { 14, 16, 20, 205 }
 local INK = { 236, 238, 243, 255 }
 local SHADOW = { 0, 0, 0, 190 }
 
@@ -103,12 +105,14 @@ local FLASH_MS = 160
 local FLASH_GAP_MS = 250
 local FLASH_DROP = 0.015
 local LOW_LIFE = 0.2
-local IMPACT_COLOR = { 240, 58, 70, 255 }
-local CAST_COLOR = { 214, 158, 84, 255 }
+local SHARP_HI = { 58, 208, 112, 255 }
+local SHARP_MID = { 255, 176, 46, 255 }
+local SHARP_LO = { 240, 58, 70, 255 }
+local CAST_COLOR = { 255, 186, 92, 255 }
 local WHITE = { 255, 255, 255, 255 }
-local IMMUNE_FILL = { 92, 88, 82, 250 }
-local IMMUNE = { "IMMUNE", { 226, 218, 202, 255 } }
-local GROUP_NEAR, GROUP_FAR = 200, 250
+local IMMUNE_FILL = { 128, 136, 152, 255 }
+local IMMUNE_STRIPE = { 62, 67, 78, 255 }
+local IMMUNE_TEXT = "IMMUNE"
 local IMMUNE_READ_MS = 150
 local THREAT_READS = 3
 local THREAT_RETRY_MS = 500
@@ -141,7 +145,6 @@ local bosses_at = -math.huge
 local missing_icon = {}
 local still = false
 local trails = {}
-local plates = {}
 local CONFIG_VERSION = 5
 local stats = { drawn = 0, scanned = 0 }
 local known_icons = nil
@@ -185,6 +188,13 @@ local function lerp(a, b, t)
         a[3] + (b[3] - a[3]) * t,
         (a[4] or 255) + ((b[4] or 255) - (a[4] or 255)) * t,
     }
+end
+
+local function life_color(fraction)
+    if fraction > 0.5 then
+        return lerp(LIFE_MID, LIFE_HI, (fraction - 0.5) * 2)
+    end
+    return lerp(LIFE_LO, LIFE_MID, fraction * 2)
 end
 
 local function short_number(n)
@@ -274,7 +284,7 @@ local function trim(list)
 end
 
 local function icon_of(entity, name, now)
-    if not cfg.buff_icons or not name then return nil end
+    if not cfg.buff_icons or cfg.style ~= "Sharp" or not name then return nil end
     if buff_icon[name] == nil and now >= (icon_retry[name] or -math.huge) then
         icon_retry[name] = now + ICON_RETRY_MS
         for _, b in ipairs(entity:get_buffs() or {}) do
@@ -358,48 +368,21 @@ local function collect_buffs(entity, now)
     return trim(debuffs), trim(buffs)
 end
 
--- From the outside in: a dark line, the rarity, a lighter line.
-local function frame_parts(x, y, w, h, thick, tint, line, alpha)
-    local parts = {}
-    local function rect(out, fill, border, width)
-        parts[#parts + 1] = { "rect", x = x - out, y = y - out, w = w + 2 * out, h = h + 2 * out, fill = fill, border = border, border_width = width }
-    end
-    rect(thick + 2, with_alpha(DARK, alpha))
-    if thick > 0 then rect(1.5 + thick / 2, nil, with_alpha(tint, alpha), thick) end
-    rect(1, nil, with_alpha(line or thick > 0 and lerp(tint, WHITE, 0.33) or LINE, alpha * (thick > 0 and 0.8 or 1)), 1)
-    return parts
-end
-
-local function draw_frame(p, ...)
-    for _, r in ipairs(frame_parts(...)) do
-        p:rect(r.x, r.y, r.w, r.h, { color = r.fill or CLEAR, border = r.border, border_width = r.border_width })
-    end
-end
-
-local function frame_width(style, res)
-    return style.frame > 0 and math.max(1, math.floor(style.frame * res + 0.5)) or 0
-end
-
-local function draw_bar(p, x, y, w, h, share, color, back, alpha, trail)
-    p:rect(x, y, w, h, { color = with_alpha(back, alpha) })
-    if trail and trail > share + 0.002 then p:rect(x, y, w * trail, h, { color = with_alpha(LOST, alpha) }) end
-    if share > 0 then p:rect(x, y, math.max(w * share, 1), h, { color = with_alpha(color, alpha) }) end
-end
-
 local function draw_badge(p, x, y, text, color, size, alpha, strong)
     local tw = p:measure(text, { size = size, font = "semibold" })
     local w = tw + size * 0.9
     local h = size + size * 0.55
+    local fill = strong and 0.62 or 0.16
     p:rect(x, y, w, h, {
-        color = with_alpha(strong and lerp(DARK, color, 0.45) or DARK, alpha),
-        rounding = 2,
-        border = with_alpha(strong and WHITE or LINE, (strong and 0.7 or 1) * alpha),
+        color = { color[1] * fill, color[2] * fill, color[3] * fill, 230 * alpha },
+        rounding = h * 0.5,
+        border = with_alpha(strong and { 255, 255, 255, 255 } or color, (strong and 0.7 or 0.8) * alpha),
         border_width = 1,
     })
     p:text(x + w * 0.5, y + (h - size) * 0.5 - 1, text, {
         size = size,
         font = "semibold",
-        color = with_alpha(strong and WHITE or color, alpha),
+        color = strong and with_alpha({ 255, 255, 255, 255 }, alpha) or with_alpha(color, alpha),
         align = "center",
     })
     return w, h
@@ -460,9 +443,9 @@ local function draw_name(p, s)
         local lh = ts * 1.05
         local ly = ny + (nh - lh) * 0.5
         p:rect(nx, ly, lvl_w, lh, {
-            color = with_alpha(DARK, alpha),
-            rounding = 2,
-            border = with_alpha(LINE, alpha),
+            color = { style.tint[1] * 0.2, style.tint[2] * 0.2, style.tint[3] * 0.2, 230 * alpha },
+            rounding = lh * 0.3,
+            border = with_alpha(style.tint, 0.9 * alpha),
             border_width = 1,
         })
         p:text(nx + lvl_w * 0.5, ly + (lh - ts * 0.78) * 0.5 - 1, lvl_text, {
@@ -496,7 +479,25 @@ local function is_immune(entity, id, now)
     return c.value
 end
 
+local function draw_immune_text(p, s, y, size)
+    local mark = icon("shield")
+    local tw = p:measure(IMMUNE_TEXT, { size = size, font = "bold" })
+    local gap = mark and size * 1.25 or 0
+    local x = s.sx - (tw + gap) * 0.5
+    if mark then p:icon(x, y + size * 0.08, mark, { size = size, color = with_alpha(WHITE, s.alpha) }) end
+    p:text(x + gap, y, IMMUNE_TEXT, { size = size, font = "bold", color = with_alpha(WHITE, s.alpha), outline = with_alpha({ 0, 0, 0, 255 }, s.alpha) })
+end
+
 local function draw_numbers(p, s, below)
+    if s.immune then
+        local size = s.h * 0.82
+        if size >= 11 then
+            draw_immune_text(p, s, s.y + (s.h - size) * 0.5 - 1, size)
+            return below
+        end
+        draw_immune_text(p, s, below, s.ts)
+        return below + s.ts * 1.25
+    end
     if not cfg.show_numbers and not cfg.show_percent then return below end
     local parts = {}
     if cfg.show_numbers then
@@ -527,73 +528,42 @@ local function draw_numbers(p, s, below)
     return below + s.ts
 end
 
-local function is_major(s)
-    return s.style.rank >= 3 or s.info.boss
-end
-
-local function is_slim(s)
-    return cfg.slim_small and s.style.rank < 3 and not s.info.boss
-end
-
-local function is_plain(s)
-    return is_slim(s) and s.style.rank == 1
-end
-
-local function tags_of(s)
-    local tags = {}
-    if s.immune then tags[1] = IMMUNE end
-    if cfg.show_tags and not is_plain(s) then
-        for i = 1, math.min(#s.info.tags, 4) do tags[#tags + 1] = TAG_BADGES[s.info.tags[i]] end
+local function draw_chips(p, s, below, casting)
+    local chips = {}
+    if casting then chips[#chips + 1] = { "CASTING", CAST_COLOR } end
+    if s.ward_fraction > 0 and cfg.show_numbers then
+        chips[#chips + 1] = { "WARD " .. short_number(s.ward), WARD_CHIP }
     end
-    return tags
-end
-
--- A pack tells once what its monsters have in common; a rare, a unique and a boss always name their own traits.
-local function share_tags(bars)
-    local told, kept = {}, {}
-    for _, s in ipairs(bars) do
-        s.tags = {}
-        for _, tag in ipairs(tags_of(s)) do
-            local word = tag[1]
-            local key, places = s.id .. word, told[word] or {}
-            local reach, free = plates[key] and GROUP_NEAR or GROUP_FAR, true
-            for _, at in ipairs(places) do
-                if (s.hx - at.hx) ^ 2 + (s.hy - at.hy) ^ 2 < reach * reach then free = false end
-            end
-            if not kept[key] and (free or is_major(s) and tag ~= IMMUNE) then
-                told[word], places[#places + 1], kept[key] = places, s, true
-                s.tags[#s.tags + 1] = tag
-            end
+    if s.es_fraction > 0 and cfg.show_numbers then
+        chips[#chips + 1] = { "ES " .. short_number(s.es), ES_COLOR }
+    end
+    if cfg.show_tags then
+        for i = 1, math.min(#s.info.tags, 4) do
+            local badge = TAG_BADGES[s.info.tags[i]]
+            if badge then chips[#chips + 1] = badge end
         end
     end
-    plates = kept
-end
-
-local function draw_chips(p, s, below)
-    local words = {}
-    for _, tag in ipairs(s.tags) do words[#words + 1] = tag end
-    if cfg.show_numbers and not is_plain(s) then
-        if s.ward_fraction > 0 then words[#words + 1] = { "WARD " .. short_number(s.ward), WARD_CHIP } end
-        if s.es_fraction > 0 then words[#words + 1] = { "ES " .. short_number(s.es), ES_CHIP } end
-    end
-    if #words == 0 then return below end
+    if #chips == 0 then return below end
 
     local size = s.ts * 0.7
-    local gap, h = size * 0.9, size * 1.55
-    local widths, w = {}, gap * #words
-    for i, c in ipairs(words) do
-        widths[i] = p:measure(c[1], { size = size, font = "semibold" })
-        w = w + widths[i]
+    local spacing = 4 * s.res
+    local widths = {}
+    local total = 0
+    for i, c in ipairs(chips) do
+        local bw = p:measure(c[1], { size = size, font = "semibold" }) + size * 0.9
+        widths[i] = bw
+        total = total + bw + spacing
     end
-    local x = s.sx - w * 0.5
-    p:rect(x, below, w, h, { color = with_alpha(DARK, s.alpha), rounding = 2, border = with_alpha(LINE, s.alpha), border_width = 1 })
-    x = x + gap * 0.5
-    for i, c in ipairs(words) do
-        p:text(x, below + (h - size) * 0.5 - 1, c[1], { size = size, font = "semibold", color = with_alpha(lerp(c[2], LINE, 0.15), s.alpha) })
-        x = x + widths[i] + gap
-        if i < #words then p:circle(x - gap * 0.5, below + h * 0.5, math.max(1, s.res), { color = with_alpha(LINE, s.alpha) }) end
+    local bx = s.sx - (total - spacing) * 0.5
+    for i, c in ipairs(chips) do
+        draw_badge(p, bx, below, c[1], c[2], size, s.alpha)
+        bx = bx + widths[i] + spacing
     end
-    return below + h + 4 * s.res
+    return below + size + size * 0.55 + 4 * s.res
+end
+
+local function is_major(s)
+    return s.style.rank >= 3 or s.info.boss
 end
 
 local function draw_icon(p, x, y, size, c, alpha, share)
@@ -661,6 +631,37 @@ local function draw_buffs(p, s, below, now)
     draw_row(buffs, 0.85)
 end
 
+local function clip(points, axis, limit)
+    local out = {}
+    for i, a in ipairs(points) do
+        local b = points[i % #points + 1]
+        local a_in, b_in = a[axis] <= limit, b[axis] <= limit
+        if a_in then out[#out + 1] = a end
+        if a_in ~= b_in then
+            local t = (limit - a[axis]) / (b[axis] - a[axis])
+            out[#out + 1] = { a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t }
+        end
+    end
+    return out
+end
+
+local function slant_shape(x, y, w, h, fraction)
+    local k = h * 0.55
+    local run = (w - k) * fraction
+    return { { x + k, y }, { x + k + run, y }, { x + run, y + h }, { x, y + h } }
+end
+
+local function gem_shape(x, y, w, h, fraction)
+    local k = h * 0.6
+    local points = { { x, y + h * 0.5 }, { x + k, y }, { x + w - k, y }, { x + w, y + h * 0.5 }, { x + w - k, y + h }, { x + k, y + h } }
+    if fraction < 1 then return clip(points, 1, x + w * fraction) end
+    return points
+end
+
+local function fill_shape(p, points, color)
+    if #points >= 3 then p:polyline(points, { closed = true, thickness = 1, color = color, fill = color }) end
+end
+
 local function next_impact(entity, fraction)
     local pattern = entity:get_damage_pattern()
     local impact = nil
@@ -674,12 +675,23 @@ end
 local function draw_meters(p, s, below)
     local cached = cfg.show_meters and s.detailed and is_major(s) and buff_cache[s.id]
     if not cached or not cached.meters then return below end
-    local x, w, h = s.x, s.w, math.max(3, math.floor(s.h * 0.2))
+    local h = math.max(4, math.floor(s.h * 0.24))
+    local x, w = s.x + s.h * 0.6, s.w - s.h * 1.2
     for _, m in ipairs(cached.meters) do
-        if m.primed then p:glow(x, below + 2, w, h, { color = with_alpha(m.color, 0.6 * s.alpha), size = 6 * s.scale }) end
-        draw_frame(p, x, below + 2, w, h, 0, nil, m.primed and WHITE or nil, s.alpha)
-        draw_bar(p, x, below + 2, w, h, m.fraction, lerp(m.color, DARK, 0.2), DARK, s.alpha)
-        below = below + h + 4 + 3 * s.res
+        if m.primed then
+            p:glow(x, below, w, h, { color = with_alpha(m.color, 0.8 * s.alpha), size = 8 * s.scale, rounding = h * 0.5 })
+        end
+        if cfg.style == "Classic" then
+            p:rect(x, below, w, h, { color = { 12, 13, 17, 235 * s.alpha }, rounding = h * 0.5 })
+            p:rect(x, below, math.max(w * m.fraction, 1), h, { color = with_alpha(m.color, s.alpha), rounding = h * 0.5 })
+        else
+            fill_shape(p, slant_shape(x, below, w, h, 1), { 12, 13, 17, 235 * s.alpha })
+            fill_shape(p, slant_shape(x, below, w, h, m.fraction), with_alpha(m.color, s.alpha))
+        end
+        if m.primed then
+            p:polyline(slant_shape(x, below, w, h, 1), { closed = true, thickness = 1.5, color = with_alpha(WHITE, s.alpha) })
+        end
+        below = below + h + 3 * s.res
     end
     return below
 end
@@ -707,7 +719,7 @@ local function draw_damage(p, s, now)
     local age = (now - hit.at) / HIT_SHOW_MS
     if hit.amount < 1 or age >= 1 then return end
     local size = s.ts * 0.95
-    p:text(s.x + s.w + 12 * s.res, s.y + (s.h - size) * 0.5 - 1, "-" .. short_number(math.floor(hit.amount)), {
+    p:text(s.x + s.w + 8 * s.res, s.y + (s.h - size) * 0.5 - 1, "-" .. short_number(math.floor(hit.amount)), {
         size = size, font = "bold", color = with_alpha(HIT_COLOR, s.alpha * math.min(1, (1 - age) * 2)),
         outline = with_alpha(SHADOW, s.alpha * math.min(1, (1 - age) * 2)),
     })
@@ -726,70 +738,131 @@ local function read_cast(entity, with_impact)
     return fraction, skill and skill.display_name, impact, impact_s
 end
 
--- Life with the shield and the ward as strips above it, all in one frame. Returns where the frame ends.
-local function draw_body(p, s, x, y, w, h, now)
-    local style, alpha = s.style, s.alpha
-    local trail, flash = trail_of(s.id, s.fraction, now)
-    local strip = math.max(3, math.floor(h * 0.3))
-    local es_y = s.es_fraction > 0 and y - strip - 1 or y
-    local top = s.ward_fraction > 0 and es_y - strip - 1 or es_y
-    local thick = frame_width(style, s.res)
-    local out = thick + 2
-
-    if cfg.glow and style.rank >= 3 then
-        p:glow(x - out, top - out, w + 2 * out, y + h - top + 2 * out, { color = with_alpha(style.tint, (0.16 + flash * 0.25) * alpha), size = 8 * s.scale, rounding = 2 })
+local function stripes(p, x, y, w, h, alpha)
+    local step = math.max(8, h * 0.9)
+    local sx = x + h * 0.6
+    while sx + step * 0.5 <= x + w - h * 0.6 do
+        fill_shape(p, { { sx + h * 0.4, y }, { sx + h * 0.4 + step * 0.4, y }, { sx + step * 0.4 - h * 0.1, y + h }, { sx - h * 0.1, y + h } }, with_alpha(IMMUNE_STRIPE, alpha))
+        sx = sx + step
     end
-    if s.fraction < LOW_LIFE and not s.immune and not is_slim(s) then
-        local beat = still and 0.6 or 0.5 + 0.5 * math.sin(now / 1000 * 7)
-        p:glow(x - out, top - out, w + 2 * out, y + h - top + 2 * out, { color = with_alpha(LIFE_LO, beat * 0.5 * alpha), size = 10 * s.scale, rounding = 2 })
-    end
-
-    draw_frame(p, x, top, w, y + h - top, thick, style.tint, nil, alpha)
-    if s.ward_fraction > 0 then draw_bar(p, x, top, w, strip, s.ward_fraction, WARD_COLOR, WARD_BACK, alpha) end
-    if s.es_fraction > 0 then draw_bar(p, x, es_y, w, strip, s.es_fraction, ES_COLOR, ES_BACK, alpha) end
-    draw_bar(p, x, y, w, h, s.fraction, lerp(s.immune and IMMUNE_FILL or LIFE, WHITE, flash * 0.35), LIFE_BACK, alpha, trail)
-    s.top = top - out
-    return y + h + out
 end
 
-local function slim_size(w, h, magic)
-    return math.floor(w * (magic and 0.72 or 0.62) + 0.5), math.max(4, math.floor(h * (magic and 0.4 or 0.32) + 0.5))
+local function life_fill(s, flash)
+    if s.immune then return IMMUNE_FILL end
+    local f = s.fraction
+    local color = f > 0.5 and lerp(SHARP_MID, SHARP_HI, (f - 0.5) * 5) or lerp(SHARP_LO, SHARP_MID, (f - LOW_LIFE) / (0.5 - LOW_LIFE))
+    return lerp(color, WHITE, flash * 0.75)
+end
+
+local function is_slim(s)
+    return cfg.style ~= "Classic" and cfg.slim_small and s.style.rank < 3 and not s.info.boss
 end
 
 local function draw_slim(p, s, now)
-    local w, h = slim_size(s.w, s.h, s.style.rank == 2)
+    local magic = s.style.rank == 2
+    local w = math.floor(s.w * (magic and 0.72 or 0.62) + 0.5)
+    local h = math.max(3, math.floor(s.h * (magic and 0.34 or 0.24) + 0.5))
     local x, y = math.floor(s.sx - w * 0.5 + 0.5), s.y + s.h - h
-    draw_chips(p, s, draw_body(p, s, x, y, w, h, now) + 3 * s.res)
+    local trail, flash = trail_of(s.id, s.fraction, now)
+    local alpha = s.alpha
+    p:rect(x - 1, y - 1, w + 2, h + 2, {
+        color = { 8, 9, 12, 200 * alpha }, rounding = h * 0.5 + 1,
+        border = s.immune and with_alpha(WHITE, 0.9 * alpha) or magic and with_alpha(s.style.tint, 0.85 * alpha) or nil,
+        border_width = (magic or s.immune) and 1 or nil,
+    })
+    if trail > s.fraction + 0.002 then
+        p:rect(x, y, w * trail, h, { color = with_alpha({ 255, 236, 200, 255 }, 0.8 * alpha), rounding = h * 0.5 })
+    end
+    p:rect(x, y, math.max(w * s.fraction, 1), h, { color = with_alpha(life_fill(s, flash), alpha), rounding = h * 0.5 })
+    local strip_y = y - 4 * s.res
+    if s.es_fraction > 0 then
+        p:rect(x, strip_y, w * s.es_fraction, math.max(2, 2 * s.res), { color = with_alpha(ES_COLOR, alpha), rounding = 1 })
+        strip_y = strip_y - 4 * s.res
+    end
+    if s.ward_fraction > 0 then
+        local wh = math.max(3, 3 * s.res)
+        p:rect(x - 1, strip_y - 2, w + 2, wh + 2, { color = { 8, 9, 12, 200 * alpha }, rounding = 1 })
+        p:rect(x, strip_y - 1, w * s.ward_fraction, wh, { color = with_alpha(WARD_COLOR, alpha), rounding = 1 })
+        strip_y = strip_y - wh - 1
+    end
+    if s.immune then
+        local size = s.ts * 0.85
+        draw_immune_text(p, s, strip_y - size, size)
+    end
+    if magic then draw_chips(p, s, y + h + 4 * s.res) end
 end
 
-local function draw_monster(p, s, now)
+local function draw_sharp(p, s, now)
     if is_slim(s) then return draw_slim(p, s, now) end
-    if (s.info.boss or s.style.rank == 4) and not s.fixed then
+    local boss = s.info.boss or s.style.rank == 4
+    local shape = boss and gem_shape or slant_shape
+    if boss and not s.fixed then
         s.w = math.floor(s.w * 1.35 + 0.5)
         s.x = math.floor(s.sx - s.w * 0.5 + 0.5)
         s.ts = s.ts * 1.12
     end
-    local x, y, w, h, alpha = s.x, s.y, s.w, s.h, s.alpha
-    local bottom = draw_body(p, s, x, y, w, h, now)
-    for i = 1, 3 do
-        p:rect(math.floor(x + w * i / 4), y, 1, h, { color = { 0, 0, 0, 90 * alpha } })
+    local x, y, w, h, alpha, tint = s.x, s.y, s.w, s.h, s.alpha, s.style.tint
+    local trail, flash = trail_of(s.id, s.fraction, now)
+
+    if s.es_fraction > 0 then
+        local eh = math.max(3, math.floor(h * 0.2))
+        local ey, ex, ew = y - eh - 2 * s.res, x + h * 0.6, w - h * 1.2
+        p:rect(ex, ey, ew, eh, { color = { 8, 9, 12, 190 * alpha }, rounding = 1 })
+        fill_shape(p, slant_shape(ex, ey, ew, eh, s.es_fraction), with_alpha(ES_COLOR, alpha))
+        s.top = ey
+    end
+    if s.ward_fraction > 0 then
+        local wh = math.max(5, math.floor(h * 0.38))
+        local wy, wx, ww = s.top - wh - 2 * s.res, x + h * 0.6, w - h * 1.2
+        fill_shape(p, slant_shape(wx, wy, ww, wh, 1), { 12, 13, 17, 235 * alpha })
+        local points = slant_shape(wx, wy, ww, wh, s.ward_fraction)
+        fill_shape(p, points, with_alpha(WARD_COLOR, alpha))
+        fill_shape(p, clip(points, 2, wy + wh * 0.4), with_alpha(lerp(WARD_COLOR, WHITE, 0.4), alpha))
+        s.top = wy
     end
     draw_name(p, s)
 
+    if cfg.glow and s.style.rank >= 3 then
+        p:glow(x + h * 0.3, y, w - h * 0.6, h, { color = with_alpha(tint, (0.35 + flash * 0.4) * alpha), size = 10 * s.scale, rounding = h * 0.3 })
+    end
+    if s.fraction < LOW_LIFE and not s.immune then
+        local beat = still and 0.6 or 0.5 + 0.5 * math.sin(now / 1000 * 7)
+        p:glow(x + h * 0.3, y, w - h * 0.6, h, { color = with_alpha(LIFE_LO, beat * 0.8 * alpha), size = 14 * s.scale, rounding = h * 0.3 })
+    end
+
+    fill_shape(p, shape(x, y, w, h, 1), { 12, 13, 17, 235 * alpha })
+    local ix, iy, iw, ih = x + 3, y + 2, w - 6, h - 4
+    if trail > s.fraction + 0.002 then
+        fill_shape(p, shape(ix, iy, iw, ih, trail), with_alpha({ 255, 236, 200, 255 }, 0.8 * alpha))
+    end
+    if iw * s.fraction >= 2 then
+        local fill = life_fill(s, flash)
+        local points = shape(ix, iy, iw, ih, s.fraction)
+        fill_shape(p, points, with_alpha(lerp(fill, { 0, 0, 0, 255 }, 0.18), alpha))
+        fill_shape(p, clip(points, 2, iy + ih * 0.45), with_alpha(lerp(fill, WHITE, 0.2), alpha))
+    end
+    if s.immune then stripes(p, ix, iy, iw, ih, alpha) end
+    for i = 1, 3 do
+        local tx = ix + iw * i / 4
+        p:line(tx + (boss and 0 or ih * 0.27), iy, tx - (boss and 0 or ih * 0.27), iy + ih, { thickness = boss and 2 or 1, color = { 0, 0, 0, 130 * alpha } })
+    end
+    p:polyline(shape(x, y, w, h, 1), {
+        closed = true, thickness = s.immune and 2.5 or boss and 2 or 1.5, color = with_alpha(s.immune and WHITE or lerp(tint, WHITE, flash * 0.6), 0.95 * alpha),
+    })
+
     draw_damage(p, s, now)
-    local below = draw_numbers(p, s, draw_meters(p, s, bottom + 3 * s.res))
+    local below = draw_numbers(p, s, draw_meters(p, s, y + h + 5 * s.res))
     local cast, skill, impact, impact_s
     if s.detailed then cast, skill, impact, impact_s = read_cast(s.entity, cfg.show_impact and is_major(s)) end
     if cast then
         local cw, ch = w * 0.6, math.max(3, 4 * s.res)
         local cx = s.sx - cw * 0.5
-        below = below + 2
-        draw_frame(p, cx, below, cw, ch, 0, nil, nil, alpha)
-        draw_bar(p, cx, below, cw, ch, cast, lerp(CAST_COLOR, LIFE_LO, cast), DARK, alpha)
+        p:rect(cx - 1, below - 1, cw + 2, ch + 2, { color = { 8, 9, 12, 210 * alpha }, rounding = ch * 0.5 + 1 })
+        p:rect(cx, below, math.max(cw * cast, 1), ch, { color = with_alpha(lerp(CAST_COLOR, LIFE_LO, cast), alpha), rounding = ch * 0.5 })
         if impact then
             local mx = cx + cw * impact
             p:rect(mx - 2.5, below - 4, 5, ch + 8, { color = { 8, 9, 12, 230 * alpha }, rounding = 1 })
-            p:rect(mx - 1.5, below - 3, 3, ch + 6, { color = with_alpha(IMPACT_COLOR, alpha), rounding = 1 })
+            p:rect(mx - 1.5, below - 3, 3, ch + 6, { color = with_alpha(SHARP_LO, alpha), rounding = 1 })
         end
         below = below + ch + 4 * s.res
         local label = type(skill) == "string" and skill or ""
@@ -800,6 +873,91 @@ local function draw_monster(p, s, now)
         end
     end
     draw_buffs(p, s, draw_chips(p, s, below), now)
+end
+
+local function draw_classic(p, s, now)
+    local x, y, w, h, r, alpha, style = s.x, s.y, s.w, s.h, s.h * 0.5, s.alpha, s.style
+    if s.ward_fraction > 0 then
+        local wh = math.max(4, math.floor(h * 0.36))
+        local wy = y - wh - 3 * s.res
+        p:rect(x + r, wy, w - h, wh, { color = { 8, 9, 12, 220 * alpha }, rounding = wh * 0.5 })
+        p:rect(x + r, wy, math.max((w - h) * s.ward_fraction, 1), wh, {
+            gradient = { with_alpha(lerp(WARD_COLOR, WHITE, 0.35), alpha), with_alpha(WARD_COLOR, alpha) }, vertical = true, rounding = wh * 0.5,
+        })
+        s.top = wy
+    end
+    draw_name(p, s)
+
+    if cfg.glow and style.rank >= 3 then
+        p:glow(x, y, w, h, { color = with_alpha(style.tint, 0.45 * alpha), size = 10 * s.scale, rounding = r })
+    end
+
+    p:rect(x - 2, y - 1, w + 4, h + 4, { color = { 0, 0, 0, 120 * alpha }, rounding = r + 2 })
+
+    if cfg.glass then
+        p:glass(x - 1, y - 1, w + 2, h + 2, { rounding = r + 1, ink = 0.55 })
+    end
+
+    p:rect(x, y, w, h, {
+        gradient = { with_alpha({ 8, 9, 12, 255 }, 0.92 * alpha), with_alpha({ 26, 28, 34, 255 }, 0.92 * alpha) },
+        vertical = true,
+        rounding = r,
+    })
+
+    local inner_x, inner_y, inner_w, inner_h = x + 2, y + 2, w - 4, h - 4
+    local ir = inner_h * 0.5
+
+    local trail = trail_of(s.id, s.fraction, now)
+    if trail > s.fraction + 0.002 then
+        p:rect(inner_x, inner_y, inner_w * trail, inner_h, { color = with_alpha({ 255, 236, 200, 255 }, 0.75 * alpha), rounding = ir })
+    end
+
+    local fill = s.immune and IMMUNE_FILL or life_color(s.fraction)
+    local fw = inner_w * s.fraction
+    if fw >= 1 then
+        p:rect(inner_x, inner_y, math.max(fw, inner_h), inner_h, {
+            gradient = { with_alpha(lerp(fill, WHITE, 0.28), alpha), with_alpha(lerp(fill, { 0, 0, 0, 255 }, 0.30), alpha) },
+            vertical = true,
+            rounding = ir,
+        })
+        p:rect(inner_x + ir * 0.6, inner_y + 1, math.max(fw - ir * 1.2, 1), inner_h * 0.34, {
+            color = { 255, 255, 255, 46 * alpha },
+            rounding = inner_h * 0.17,
+        })
+    end
+
+    if s.immune then
+        stripes(p, inner_x, inner_y, inner_w, inner_h, alpha)
+    elseif style.rank >= 3 and w > 60 then
+        for i = 1, 9 do
+            local tx = inner_x + inner_w * i / 10
+            p:line(tx, inner_y + 1, tx, inner_y + inner_h - 1, { thickness = 1, color = { 0, 0, 0, 70 * alpha } })
+        end
+    end
+
+    if s.es_fraction > 0 then
+        local eh = math.max(2, math.floor(inner_h * 0.32))
+        p:rect(inner_x, inner_y, inner_w * s.es_fraction, eh, {
+            gradient = { with_alpha({ 170, 225, 255, 255 }, alpha), with_alpha(ES_COLOR, alpha) },
+            rounding = eh * 0.5,
+        })
+    end
+
+    p:rect(x, y, w, h, {
+        color = { 0, 0, 0, 0 },
+        rounding = r,
+        border = with_alpha(s.immune and WHITE or style.tint, (s.immune and 1 or style.rank >= 3 and 0.95 or 0.6) * alpha),
+        border_width = s.immune and 2 or style.rank >= 3 and 1.5 or 1,
+    })
+
+    draw_damage(p, s, now)
+    local below = draw_numbers(p, s, draw_meters(p, s, y + h + 5 * s.res))
+    local casting = false
+    if cfg.show_cast and s.detailed then
+        local action = s.entity:get_action_state()
+        casting = action ~= nil and action.attacking == true
+    end
+    draw_buffs(p, s, draw_chips(p, s, below, casting), now)
 end
 
 local function locate(entity, id, now)
@@ -962,6 +1120,7 @@ local player_pos = nil
 
 local SCENE_READ_MS = 250
 local SCENE_FADES = 5
+local LIFE_STEPS = 14
 local scene = { layer = nil, looks = nil, broken = false, items = {}, count = 0 }
 
 local function fade_step(x, y)
@@ -972,6 +1131,17 @@ local function fade_step(x, y)
     return math.floor((alpha - 0.35) / 0.65 * SCENE_FADES + 0.5)
 end
 
+local function life_steps(alpha)
+    local steps = { { LOW_LIFE, with_alpha(life_fill({ fraction = LOW_LIFE }, 0), alpha) } }
+    local width = 0.5 / LIFE_STEPS
+    for i = 1, LIFE_STEPS do
+        local top = LOW_LIFE + i * width
+        steps[#steps + 1] = { top, with_alpha(life_fill({ fraction = top - width * 0.5 }, 0), alpha) }
+    end
+    steps[#steps + 1] = { 1, with_alpha(SHARP_HI, alpha) }
+    return steps
+end
+
 local function scene_looks()
     local _, screen_h = core.render.screen_size()
     local res = (screen_h or 1080) / 1080
@@ -980,14 +1150,16 @@ local function scene_looks()
     for _, rarity in ipairs({ "normal", "magic" }) do
         local style, magic = RARITY[rarity], rarity == "magic"
         local scale = (cfg.scale_by_rarity and style.scale or 1) * res
-        local w, h = slim_size(math.floor(cfg.bar_width * scale + 0.5), math.floor(cfg.bar_height * scale + 0.5), magic)
+        local w = math.floor(math.floor(cfg.bar_width * scale + 0.5) * (magic and 0.72 or 0.62) + 0.5)
+        local h = math.max(3, math.floor(math.floor(cfg.bar_height * scale + 0.5) * (magic and 0.34 or 0.24) + 0.5))
         local x, y = -math.floor(w * 0.5 + 0.5), -math.floor(cfg.y_offset * res + 0.5) - h
         for step = 0, SCENE_FADES do
             local alpha = 0.35 + 0.65 * step / SCENE_FADES
-            local parts = frame_parts(x, y, w, h, frame_width(style, res), style.tint, nil, alpha)
-            parts[#parts + 1] = { "bar", x = x, y = y, w = w, h = h, share = { source = "life" }, track = with_alpha(LIFE_BACK, alpha), fill = with_alpha(LOST, alpha), ease = 0.6 }
-            parts[#parts + 1] = { "bar", x = x, y = y, w = w, h = h, share = { source = "life" }, track = CLEAR, fill = with_alpha(LIFE, alpha) }
-            local ok, why = core.scene.look(rarity .. step, parts)
+            local ok, why = core.scene.look(rarity .. step, {
+                { "rect", x = x - 1, y = y - 1, w = w + 2, h = h + 2, fill = { 8, 9, 12, 200 * alpha }, rounding = h * 0.5 + 1, border = magic and with_alpha(style.tint, 0.85 * alpha) or nil, border_width = magic and 1 or nil },
+                { "bar", x = x, y = y, w = w, h = h, share = { source = "life" }, track = { 0, 0, 0, 0 }, fill = with_alpha({ 255, 236, 200, 255 }, 0.8 * alpha), rounding = h * 0.5, ease = 0.6 },
+                { "bar", x = x, y = y, w = w, h = h, share = { source = "life" }, track = { 0, 0, 0, 0 }, steps = life_steps(alpha), rounding = h * 0.5 },
+            })
             if not ok then return why end
         end
     end
@@ -1060,7 +1232,7 @@ end
 
 local function scene_sync(list, now)
     if scene.broken or not core.scene then return end
-    if not cfg.slim_small or cfg.hide_full then
+    if cfg.style == "Classic" or not cfg.slim_small or cfg.hide_full then
         scene_clear()
         return
     end
@@ -1179,10 +1351,9 @@ function on_render()
     for _, s in ipairs(bars) do all[#all + 1] = s end
     refresh_details(all, now)
 
-    share_tags(bars)
-    for _, s in ipairs(top) do s.tags = tags_of(s) end
-    for i = #bars, 1, -1 do draw_monster(p, bars[i], now) end
-    for _, s in ipairs(top) do draw_monster(p, s, now) end
+    local draw = cfg.style == "Classic" and draw_classic or draw_sharp
+    for i = #bars, 1, -1 do draw(p, bars[i], now) end
+    for _, s in ipairs(top) do draw(p, s, now) end
 
     stats.drawn = #bars + (next(by_scene) and scene.count or 0)
 end
@@ -1197,7 +1368,6 @@ function on_area_change()
     bosses_at = -math.huge
     tracked = {}
     trails = {}
-    plates = {}
 end
 
 function on_workspace()
@@ -1298,7 +1468,7 @@ function on_workspace()
                         if ch then cfg.show_buff_time = v; save() end
                     end, { detail = "A ring around each icon runs down" })
                 end)
-                kit.reveal("impact", cfg.show_cast, function()
+                kit.reveal("impact", cfg.show_cast and cfg.style ~= "Classic", function()
                     kit.field("Hit timing", function()
                         local ch, v = kit.toggle("simpact", cfg.show_impact)
                         if ch then cfg.show_impact = v; save() end
@@ -1332,7 +1502,7 @@ function on_workspace()
                 kit.field("Immune", function()
                     local ch, v = kit.toggle("simmune", cfg.show_immune)
                     if ch then cfg.show_immune = v; save() end
-                end, { detail = "Grey bar and a small sign while a monster cannot be damaged" })
+                end, { detail = "Grey striped bar while a monster cannot be damaged" })
                 kit.field("Runic Ward", function()
                     local ch, v = kit.toggle("sward", cfg.show_ward)
                     if ch then cfg.show_ward = v; save() end
@@ -1372,14 +1542,26 @@ function on_workspace()
             end)
 
             kit.card("Look", function()
-                kit.field("Slim bars for normal and magic", function()
-                    local ch, v = kit.toggle("slim", cfg.slim_small)
-                    if ch then cfg.slim_small = v; save() end
-                end, { detail = "Without name, numbers and buffs" })
-                kit.field("Buff icons", function()
-                    local ch, v = kit.toggle("bicons", cfg.buff_icons)
-                    if ch then cfg.buff_icons = v; save() end
-                end, { detail = "The game's own icons instead of text" })
+                kit.field("Style", function()
+                    local ch, i = kit.dropdown("style", STYLES, cfg.style == "Classic" and 2 or 1)
+                    if ch then cfg.style = STYLES[i]; save() end
+                end, { detail = "Sharp has slanted bars, hit flashes and an attack bar" })
+                kit.reveal("sharp", cfg.style ~= "Classic", function()
+                    kit.field("Slim bars for normal and magic", function()
+                        local ch, v = kit.toggle("slim", cfg.slim_small)
+                        if ch then cfg.slim_small = v; save() end
+                    end, { detail = "Without name, numbers and buffs" })
+                    kit.field("Buff icons", function()
+                        local ch, v = kit.toggle("bicons", cfg.buff_icons)
+                        if ch then cfg.buff_icons = v; save() end
+                    end, { detail = "The game's own icons instead of text" })
+                end)
+                kit.reveal("classic", cfg.style == "Classic", function()
+                    kit.field("Frosted glass", function()
+                        local ch, v = kit.toggle("glass", cfg.glass)
+                        if ch then cfg.glass = v; save() end
+                    end, { detail = "Blurs the game behind each bar" })
+                end)
                 kit.field("Glow on rare and unique", function()
                     local ch, v = kit.toggle("glow", cfg.glow)
                     if ch then cfg.glow = v; save() end
@@ -1394,8 +1576,8 @@ function on_workspace()
             end)
 
             kit.card("Danger tags", function()
-                kit.text("A small sign names the most dangerous traits of a monster, at most four in this order. " ..
-                    "A pack shows each one once.", { muted = true })
+                kit.text("A badge appears for the most dangerous traits a monster carries, " ..
+                    "at most four per bar in this order:", { muted = true })
                 kit.space(4)
                 local labels = {}
                 for i = 1, 12 do
