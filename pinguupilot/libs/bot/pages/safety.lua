@@ -87,7 +87,10 @@ local function roll_card(e)
         kit.reveal("sprint", e.sprint_travel == true, function()
             W.number(e, "sprint_range", "Stop when one is within", { min = 30, max = 200, unit = "cells" })
         end)
-        W.number(e, "interaction_clear_radius", "Essence and chest safe zone", { min = 10, max = 120, unit = "cells", detail = "Clear living hostiles around you and the container before opening" })
+        W.toggle(e, "rush_interactions", "Activate encounters immediately", "Open available Essences, Ritual altars, chests and other map interactables without first clearing nearby monsters. Dodging and actual encounter locks still apply.")
+        kit.reveal("interaction_clear_radius", e.rush_interactions == false, function()
+            W.number(e, "interaction_clear_radius", "Essence and chest safe zone", { min = 10, max = 120, unit = "cells", detail = "Clear living hostiles around you and the container before opening" })
+        end)
     end)
 end
 
