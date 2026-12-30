@@ -367,7 +367,7 @@ function W.candidate(specs, f, tab, global, requirement)
     for index, spec in ipairs(specs) do
         if spec.enabled ~= false then
             local ev = W.evaluate(spec, f, global)
-            local ok = ev.unmet == nil
+            local ok = ev.matches == true and ev.unmet == nil
             if ok and spec.preroll == false and f.rank < (W.RANK[spec.rarity or "rare"] or 3) then ok = false end
             if ok then
                 return {
