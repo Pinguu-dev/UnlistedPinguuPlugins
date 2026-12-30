@@ -6,6 +6,7 @@ local Atlas = require("bot.atlas")
 local Hideouts = require("bot.hideouts")
 local Marks = require("bot.marks")
 local W = require("bot.waystones")
+local King = require("bot.king")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then EF = nil end
 
@@ -105,6 +106,7 @@ local M = {
             { name = "Default Rare", tiers = "5-16", rarity = "rare", required = "", blacklist = "", preroll = true, exalt = false, exalt_max = 6, vaal = false, omen_rolling = false, omens = "", prefer = "highest" },
             { name = "Default Magic", tiers = "1-4", rarity = "magic", required = "", blacklist = "", preroll = true, exalt = false, exalt_max = 6, vaal = false, omen_rolling = false, omens = "", prefer = "highest" },
         },
+        attempted_specs = { W.ANY_WAYSTONE },
         tablets = {
             { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
             { enabled = false, contains = "", type = "Any", blacklist = "", optional = true, roll = true, regal = "off" },
@@ -121,6 +123,7 @@ local MAX_RUN_FAILS = 6
 local MAX_SENDS = 3
 local CRAFT_LIMIT = 15
 local TAB_WAIT_MS = 10000
+local TAB_EMPTY_MS, TAB_LOADING_MS = 1500, 5000
 local OMEN_TOGGLE_WAIT = 1000
 local BLOOM_NAME = "Sacred Bloom"
 local MAX_BLOOM_TRIES = 3
@@ -204,6 +207,12 @@ local bloom_tries = {}
 function M.on_area(area)
     if area and not area:is_hideout() and not area:is_town() then
         run_fails = 0
+        if st.node and st.node.area and area:get_id() ~= st.node.area then
+            local ok, stats = pcall(area.get_stats, area)
+            if ok and type(stats) == "table" and (tonumber(stats.map_corrupted_waystone_world_area_is_random_map) or 0) > 0 then
+                core.log("Bot: " .. tostring(st.node.name) .. " opened as " .. tostring(area:get_name()) .. ": your Atlas tree makes corrupted waystones open a random map, it still counts as " .. tostring(st.node.name))
+            end
+        end
         if st.node then node_fails[place_of(st.node)] = nil end
     end
     st = fresh(st.pins)
@@ -248,9 +257,10 @@ end
 M.pick_waystone = pick_waystone
 
 function M.sell_reason(row)
-    local ok, Store = pcall(require, "bot.store")
-    if not ok then return nil end
-    return W.sell_reason(Store.module(M.id), row)
+    local own, mc = Store.module(M.id), King.mcfg(M.id)
+    local why = W.sell_reason(mc, row)
+    if why and mc ~= own then return W.sell_reason(own, row) end
+    return why
 end
 
 local function step(name, note)
@@ -363,8 +373,21 @@ local function with_rule_tabs(tabs, class, kind)
     return out
 end
 
+local king_tabs = {}
+
+function M.king_tabs()
+    local names, all = {}, Stash.stash_tabs()
+    if not all or #all == 0 then return king_tabs end
+    for _, n in ipairs(Stash.list_of(Store.module("stash").dump_tabs)) do
+        for _, t in ipairs(Stash.find_tabs(all, n)) do names[#names + 1] = t.name end
+    end
+    king_tabs = with_rule_tabs(names, "TowerAugmentation", "map")
+    return king_tabs
+end
+
 local function tablet_tab_names(mc)
     local tabs = Stash.list_of(mc.tablet_tabs)
+    if #tabs == 0 and mc.strategy == King.NAME then return M.king_tabs() end
     return #tabs > 0 and with_rule_tabs(tabs, "TowerAugmentation") or tabs
 end
 
@@ -431,6 +454,24 @@ local function loaded_rows(tabs)
     return out, unloaded
 end
 
+local function contents_pending(ctx, tab, label)
+    st.tab_loaded = st.tab_loaded or {}
+    local since = st.tab_loaded[label]
+    if since == true then return false end
+    if not since then
+        since = ctx.now
+        st.tab_loaded[label] = since
+    end
+    local rows, why = core.stash.get_items(tab)
+    local filled, waited = rows ~= nil and #rows > 0, ctx.now - since
+    if filled or waited >= (rows == nil and TAB_LOADING_MS or TAB_EMPTY_MS) then
+        st.tab_loaded[label] = true
+        if waited > 0 then core.log("Bot: stash tab " .. label .. " was empty for " .. math.floor(waited) .. " ms after it opened, " .. (filled and "now " .. #rows .. " items" or "still empty " .. tostring(why or ""))) end
+        return false
+    end
+    return true
+end
+
 local function ensure_tab(ctx, tab, what)
     local state = core.stash.get_tab_state(tab)
     local label = tab_label(tab)
@@ -441,7 +482,10 @@ local function ensure_tab(ctx, tab, what)
             return "running", "opening " .. what .. " stash tab " .. tostring(parent.name)
         end
     end
-    if state and state.loaded then return nil end
+    if state and state.loaded then
+        if contents_pending(ctx, tab, label) then return "running", "reading " .. what .. " stash tab " .. label end
+        return nil
+    end
     if state and not state.shown and (not state.hidden or state.layout == "breach") then
         if ctx.act.every("device_show_" .. label, 900, ctx.now) then core.stash.show_tab(tab) end
         return "running", "opening " .. what .. " stash tab " .. label
@@ -809,6 +853,11 @@ local function choose_node(mc, tier)
     local marks = mc.use_marks ~= false and Marks.resolve(considered) or nil
     local picked = {}
     for _, n in ipairs(marks and marks.run or {}) do picked[n.id] = true end
+    if King.active() then
+        for _, n in ipairs(considered) do
+            if M.on_line(n) then picked[n.id] = true end
+        end
+    end
     local skip_words = W.words(mc.map_filter)
     if #skip_words > 0 then
         local kept = {}
@@ -1192,6 +1241,39 @@ function M.abyss_slots(mc, slots)
     return goal_slots(slots, "Abyss", mc.abyss_tablet_count, mc.abyss_tablet_must, mc.abyss_tablet_roll, ABYSS_PREFER[mc.abyss_tablet_for] or ABYSS_PREFER["More Abysses"])
 end
 
+local KING_PREFER = {
+    { "towerritualrerollcostincrease", "towerritualdefercostincrease", "towerritualomenchance", "towerritualtributeincrease", "towerritualadditionalreroll" },
+    { "towerritualdefercostincrease", "towerritualomenchance", "towerritualtributeincrease", "towerritualadditionalreroll", "towerritualrerollcostincrease" },
+    { "towerritualtributeincrease", "towerritualadditionalreroll", "towerritualomenchance", "towerritualdefercostincrease", "towerritualrerollcostincrease" },
+}
+
+function M.king_slots(mode)
+    local out = {}
+    if mode == "transit" then return out end
+    local s = King.settings()
+    local function add(contains, prefer, optional, yields)
+        out[#out + 1] = {
+            enabled = true, contains = contains, type = "Ritual", blacklist = "", optional = optional, roll = false, regal = "off",
+            number = #out + 1, prefer = prefer, yields = yields,
+        }
+    end
+    if s.faith == true then add("Freedom of Faith", {}, true, true) end
+    local must = mode == "tablet" or s.tablet_must == true
+    for i, prefer in ipairs(KING_PREFER) do add("", prefer, i > 1 or not must, false) end
+    return out
+end
+
+function M.on_line(node)
+    for _, n in ipairs(King.line(core.get_update_time())) do
+        if n.x == node.x and n.y == node.y then return true end
+    end
+    return false
+end
+
+function M.king_mode(node, mode)
+    return mode or M.on_line(node) and "rite" or Atlas.is_ritual(node) and "ritual" or "tablet"
+end
+
 function M.tablet_list(mc, role)
     if role == "grand" and mc.exp_grand_own == true then return mc.exp_grand_tablets or {} end
     if role == "way" and mc.exp_way_own == true then return mc.exp_way_tablets or {} end
@@ -1199,12 +1281,12 @@ function M.tablet_list(mc, role)
 end
 
 local function tablet_slots_cfg(mc)
+    if st.node and st.node.king then return M.king_slots(st.node.king) end
     local out = {}
     for _, t in ipairs(M.tablet_list(mc, st.node and st.node.expedition)) do
-        out[#out + 1] = {
-            enabled = t.enabled == true, contains = t.contains or "", type = t.type or "Any", blacklist = t.blacklist or "",
-            optional = t.optional ~= false, roll = t.roll ~= false, regal = t.regal or "off", number = #out + 1,
-        }
+        local slot = W.tablet_slot(t)
+        slot.number = #out + 1
+        out[#out + 1] = slot
     end
     if st.node and st.node.ritual and mc.ritual_tablets ~= false then return ritual_slots(mc, out, st.node.ritual) end
     if st.node and st.node.breach and mc.breach_tablets ~= false then return M.breach_slots(mc, out, st.node.breach) end
@@ -1229,7 +1311,11 @@ end
 local function tablet_choices(ctx, mc, slots, with_stash)
     local stash_list, unloaded = {}, {}
     local tabs = tablet_tab_names(mc)
-    if with_stash and #tabs > 0 then stash_list, unloaded = loaded_rows(tabs) end
+    if with_stash and #tabs > 0 then
+        stash_list, unloaded = loaded_rows(tabs)
+    elseif with_stash and st.node.king and not stash_open() then
+        unloaded = { "stash" }
+    end
     local tower = core.inventory.get_items(tower_inv(), { details = true }) or {}
     local choices, closed = W.tablet_choices(slots, st.usable, tower, main_rows(ctx), stash_list, mc.tablet_exalt)
     return choices, unloaded, closed or {}
@@ -1276,6 +1362,12 @@ local function prepare_tablets(ctx, mc)
     return nil
 end
 
+local function open_slots(usable)
+    local n = 0
+    for i = 1, 4 do if usable and usable[i] then n += 1 end end
+    return n
+end
+
 local function tablet_stash(ctx, mc)
     local open, note = ctx.act.open_stash(ctx)
     if not open then return "running", note end
@@ -1284,6 +1376,14 @@ local function tablet_stash(ctx, mc)
     local r, n = ensure_tabs(ctx, tabs, "tablet")
     if r then return r, n end
     local choices = tablet_choices(ctx, mc, slots, true)
+    if next(choices) == nil then
+        local rows, unloaded = loaded_rows(tabs)
+        local seen = 0
+        for _, r in ipairs(rows) do
+            if tostring(r.row.class or "") == W.TABLET_CLASS then seen += 1 end
+        end
+        ctx.log_once("tablets none " .. tostring(ctx.now), "Bot: no fitting tablet in stash tab " .. table.concat(tabs, ", ") .. ": " .. #rows .. " items, " .. seen .. " tablets, " .. #unloaded .. " tabs not loaded, " .. open_slots(st.usable) .. " slots open")
+    end
     for index, slot in ipairs(slots) do
         local c = choices[index]
         if c and slot.enabled then
@@ -1304,12 +1404,6 @@ local function tablet_stash(ctx, mc)
         end
     end
     return nil
-end
-
-local function open_slots(usable)
-    local n = 0
-    for i = 1, 4 do if usable and usable[i] then n += 1 end end
-    return n
 end
 
 local function tablets_stopped(s, left, why)
@@ -1524,6 +1618,7 @@ function M.run(ctx)
                 no_waystone = EF ~= nil and EF.no_waystone(mc, node) or nil,
                 area = node.area, player_hideout = Hideouts.is_hideout(node), hideout_mod = Hideouts.is_modded(node), reward = Hideouts.reward(node),
                 ritual = mc.strategy == Atlas.RITUAL_FARMER and (mode or (Atlas.is_ritual(node) and "ritual" or "tablet")) or nil,
+                king = mc.strategy == King.NAME and M.king_mode(node, mode) or nil,
                 breach = mc.strategy == Atlas.BREACH_FARMER and Atlas.breach_role(node) or nil,
                 abyss = mc.strategy == Atlas.ABYSS_FARMER and Atlas.abyss_role(node) or nil,
                 expedition = EF ~= nil and mc.strategy == EF.NAME and (EF.is_grand(node) and "grand" or "way") or nil,

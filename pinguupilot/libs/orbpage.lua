@@ -1,4 +1,5 @@
 local W = require("bot.widgets")
+local Parts = require("bot.parts")
 
 local O = {}
 
@@ -84,24 +85,32 @@ local function draw_picture(p, theme, s, walking)
 end
 
 local function summary(s, walking, combat_on)
-    if s.orb_key:get() == 0 then return "Pick a key to use the Orbwalker." end
+    if s.orb_key:get() == 0 then return "Hold a key and your character walks to the mouse." end
     if walking then return combat_on and "Walking and fighting" or "Walking" end
     local text = "Hold " .. W.key_name(s.orb_key:get()) .. " and your character walks to the mouse."
     return text .. (combat_on and " Your rotation keeps casting." or " Turn Combat on to cast while you walk.")
 end
 
-function O.draw(s, walking, combat_on)
-    local theme = core.ui.theme()
+local function key_link(theme, s)
+    local key = s.orb_key:get()
+    local missing = key == 0
+    Parts.link(missing and "Pick a key first" or "Hold " .. W.key_name(key) .. " to walk", missing and "The Orbwalker does nothing without a key" or "Change it on Keys and screen",
+        "controls", nil, { icon = "keyboard", color = missing and theme.warning or nil })
+end
+
+function O.draw(theme, ctx)
+    local s, walking, combat_on = ctx.s, ctx.walking == true, ctx.combat_on == true
     kit.columns({ 1, 1 }, function(col)
         if col == 1 then
-            kit.card("What it does", function()
+            kit.card("How it works", function()
                 kit.canvas(nil, PICTURE_H, function(p) draw_picture(p, theme, s, walking) end)
                 kit.text(summary(s, walking, combat_on), { muted = not walking })
             end)
             return
         end
-        kit.card("Settings", function()
-            kit.field("Hold to walk", function() W.setting_key(s.orb_key) end)
+        kit.card("How do you walk?", function()
+            key_link(theme, s)
+            kit.space(4)
             local changed, stop = kit.slider("Stop before the mouse", s.orb_stop:get(), 0, STOP_MAX, { default = s.orb_stop:default() })
             if changed then s.orb_stop:set(math.floor(stop + 0.5)) end
             W.setting_toggle(s.orb_roll, "Keep dodge rolling", "Rolls whenever a roll is ready")

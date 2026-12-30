@@ -430,52 +430,54 @@ function M.run(task, ctx)
     return "running", "walking through the mirror"
 end
 
-function M.settings(mc, W)
-    W.number(mc, "max_distance", "Mirrors within", { min = 0, max = 300, unit = "cells", detail = "0 = any distance" })
-    W.toggle(mc, "spawners", "Small mirrors in the fog", "Walks through them, more monsters appear")
-    require("kit").reveal("delirium_spawners", mc.spawners == true, function()
-        W.toggle(mc, "skip_shards", "Skip the smallest ones")
-        W.number(mc, "spawner_distance", "Small mirrors within", { min = 20, max = 400, unit = "cells" })
-    end)
-    W.toggle(mc, "grand_mirror", "Use the Grand Mirror", "Picks the Atlas node with the fewest jumps")
-    W.toggle(mc, "prefer_cleansed", "Grand Mirror: prefer cleansed nodes")
-    W.toggle(mc, "prefer_corrupted", "Grand Mirror: prefer corrupted nodes")
-    W.toggle(mc, "biome_priority", "Grand Mirror: biome priority", "Limits the first passes to the enabled biomes. Fewer jumps still beat a higher biome in the list")
-    if mc.biome_priority then
-        if M.ensure_biomes(mc) then Store.touch() end
-        local kit = require("kit")
-        local list = mc.mirror_biomes
-        local swap, offset = nil, 0
-        local up, down = W.icon("arrow-up"), W.icon("arrow-down")
-        for i, e in ipairs(list) do
-            core.imgui.push_id("mirror_biome" .. i)
-            kit.field(i .. ". " .. tostring(e.name), function()
-                local ch, v = kit.switch("##on", e.enabled == true)
-                if ch then
-                    e.enabled = v
-                    Store.touch()
-                end
-                if i > 1 then
-                    kit.same_line()
-                    core.imgui.push_id("up")
-                    if kit.button(up and "" or "Up", { kind = "ghost", icon = up }) then swap, offset = i, -1 end
-                    core.imgui.pop_id()
-                end
-                if i < #list then
-                    kit.same_line()
-                    core.imgui.push_id("down")
-                    if kit.button(down and "" or "Down", { kind = "ghost", icon = down }) then swap, offset = i, 1 end
-                    core.imgui.pop_id()
-                end
-            end)
-            core.imgui.pop_id()
-        end
-        if swap then
-            local other = swap + offset
-            list[swap], list[other] = list[other], list[swap]
-            Store.touch()
-        end
+local function biome_list(mc, W)
+    if mc.biome_priority and M.ensure_biomes(mc) then Store.touch() end
+    local kit = require("kit")
+    local list = mc.mirror_biomes or {}
+    local swap, offset = nil, 0
+    local function arrow(id, icon, i, by)
+        kit.same_line()
+        core.imgui.push_id(id)
+        if kit.button("", { kind = "ghost", icon = icon }) then swap, offset = i, by end
+        core.imgui.pop_id()
     end
+    for i, e in ipairs(list) do
+        core.imgui.push_id("mirror_biome" .. i)
+        kit.field(i .. ". " .. tostring(e.name), function()
+            local ch, v = kit.switch("##on", e.enabled == true)
+            if ch then
+                e.enabled = v
+                Store.touch()
+            end
+            if i > 1 then arrow("up", "arrow-up", i, -1) end
+            if i < #list then arrow("down", "arrow-down", i, 1) end
+        end)
+        core.imgui.pop_id()
+    end
+    if swap then
+        list[swap], list[swap + offset] = list[swap + offset], list[swap]
+        Store.touch()
+    end
+end
+
+function M.settings(mc, W)
+    local kit, Parts = require("kit"), require("bot.parts")
+    W.toggle(mc, "spawners", "Small mirrors in the fog", "Walks through them for more monsters")
+    W.toggle(mc, "grand_mirror", "Use the Grand Mirror", "On the Atlas map with the fewest jumps")
+    kit.reveal("delirium_grand", mc.grand_mirror == true, function()
+        kit.section("Where to use the Grand Mirror")
+        Parts.switches({
+            { t = mc, key = "prefer_cleansed", label = "Cleansed maps first", icon = "sparkles" },
+            { t = mc, key = "prefer_corrupted", label = "Corrupted maps first", icon = "skull" },
+        })
+        W.toggle(mc, "biome_priority", "Prefer some biomes", "Fewer jumps still win")
+        kit.reveal("delirium_biomes", mc.biome_priority == true, function() biome_list(mc, W) end)
+    end)
+    Parts.more("delirium", "Fine tuning", function()
+        W.number(mc, "max_distance", "Big mirrors within", { min = 0, max = 300, unit = "cells", detail = "0 = any distance" })
+        W.number(mc, "spawner_distance", "Small mirrors within", { min = 20, max = 400, unit = "cells" })
+        W.toggle(mc, "skip_shards", "Skip the smallest mirrors")
+    end)
 end
 
 return M

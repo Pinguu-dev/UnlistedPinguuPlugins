@@ -116,7 +116,7 @@ local CORES = {
 
 A.on_way = {
     ["G3_6_1>G3_6_2"] = { CORES },
-    ["G3_town>G3_8"] = { { "click", OBJ .. "3_town/Objects/SunkenCityEntrance" }, { "near", OBJ .. "3_town/Objects/SunkenCityEntrance" } },
+    ["G3_town>G3_8"] = { { "click", OBJ .. "3_town/Objects/SunkenCityEntrance" }, { "near", OBJ .. "3_town/Objects/SunkenCityEntrance" }, { "room", "3_town/Objects/SunkenCityEntrance" } },
 }
 
 A.steps = {

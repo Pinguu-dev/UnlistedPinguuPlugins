@@ -3,6 +3,7 @@ local Items = require("bot.items")
 local Rules = require("bot.rules")
 local Tasks = require("bot.tasks")
 local Favours = require("bot.favours")
+local King = require("bot.king")
 
 local M = {
     id = "ritual",
@@ -239,6 +240,45 @@ function M.before_boss(ctx)
     return minutes <= 0 or map == nil or ctx.now - map.started < minutes * 60000 - BOSS_TIME_MS
 end
 
+local BOSS_MISSING_MS = 5000
+local BOSS_IDLE_MS = 20000
+local ALTAR_LOOK_MS = 10000
+local MISSING = {
+    none = "this map has none", lost = "it cannot be reached", explored = "the map is explored without finding it", idle = "nothing leads to it",
+}
+
+local function boss_over(ctx)
+    local clear = ctx.bot.by_id.clear
+    if not ctx.bot.enabled(clear) then return "Map Clearing is off" end
+    if clear.boss_down() then return "dead" end
+    local minutes = tonumber(King.settings().boss_minutes) or 0
+    if minutes > 0 and ctx.now - ctx.bot.map.started >= minutes * 60000 then return minutes .. " minutes are over" end
+    local why = clear.boss_missing(ctx)
+    if why ~= st.missing then st.missing, st.missing_at = why, ctx.now end
+    if why and ctx.now - st.missing_at >= (why == "idle" and BOSS_IDLE_MS or BOSS_MISSING_MS) then return MISSING[why] end
+    return nil
+end
+
+function M.waits_for_boss(ctx)
+    local map = ctx.bot.map
+    if not map or map.sub or map.boss_over or not King.active() or King.settings().boss_first ~= true then return false end
+    if ctx.area:get_area_type() ~= 6 then return false end
+    local why = boss_over(ctx)
+    if not why then return true end
+    map.boss_over = true
+    if why ~= "dead" then core.log("Bot: starting the Rituals without a dead map boss, " .. why) end
+    return false
+end
+
+function M.engaged()
+    return st.engaged == true
+end
+
+function M.pending(ctx)
+    if not King.active() or not st.free_at or st.all_tried then return false end
+    return ctx.now - math.max(st.free_at, st.pending_at or -math.huge) < ALTAR_LOOK_MS
+end
+
 local function note_pending(ctx, out, first)
     for i = first, #out do
         if not ctx.tasks.blacklist[out[i].key] then
@@ -260,7 +300,7 @@ end
 local function update_summary(ctx)
     local map = ctx.bot.map
     if not map then return end
-    local goal = require("bot.store").module("device").strategy == require("bot.atlas").RITUAL_FARMER
+    local goal = require("bot.store").module("device").strategy == require("bot.atlas").RITUAL_FARMER or King.active()
     local _, completed, total = altar_info(true)
     if not map.ritual and not goal and (total or 0) == 0 then return end
     local r = summary(ctx)
@@ -292,8 +332,10 @@ local function propose(ctx, out)
         if okF and type(fav) == "table" then ctx.act.close_panels(ctx.now) end
     end
 
+    st.engaged = false
     for _, r in ipairs(recs) do
         if is_running(r) and actor_at(actors, r) then
+            st.engaged = true
             local radius = cells(r.radius)
             if Move.dist(ctx.pos, r) <= radius then
                 out[#out + 1] = {
@@ -312,6 +354,9 @@ local function propose(ctx, out)
             return
         end
     end
+
+    if M.waits_for_boss(ctx) then return end
+    st.free_at = st.free_at or ctx.now
 
     local actionable = false
     for _, a in ipairs(actors) do
@@ -712,8 +757,9 @@ local function per_tribute(a, b)
     return dearer(a, b)
 end
 
-local function best_buys(list, tribute, use_prices)
+local function best_buys(list, tribute, use_prices, dearest)
     if not use_prices then return (greedy(list, tribute, by_cost)) end
+    if dearest then return (greedy(list, tribute, dearer)) end
     local dear, dear_worth = greedy(list, tribute, dearer)
     local dense, dense_worth = greedy(list, tribute, per_tribute)
     return dense_worth > dear_worth and dense or dear
@@ -769,6 +815,10 @@ local function take_loot(task, ctx, fav, pred, opts)
         for _, o in ipairs(fav.offers or {}) do priced = priced or Items.value_ex(o.item) ~= nil end
         if not priced then
             if opts.rest then return nil end
+            if opts.strict then
+                ctx.log_once("ritual prices", "Bot: no market prices for the favours, leaving them alone")
+                return nil
+            end
             ctx.log_once("ritual prices", "Bot: no market prices for the favours, ignoring the minimum value")
             min_ex, defer_min = 0, 0
         end
@@ -784,7 +834,7 @@ local function take_loot(task, ctx, fav, pred, opts)
             local ex = item and Items.value_ex(o.item) or 0
             local pick = item and M.pick_of(mc, item.name)
             local barred = not item or pick == "never" or pick ~= "first" and Rules.first(mc.ignore_rules, item) ~= nil
-            if not barred and (price <= tribute or (discount < price and deferral <= budget)) and (ex >= min_ex or price <= discount and not opts.rest) and pred(item) then
+            if not barred and (price <= tribute or (discount < price and deferral <= budget)) and (ex >= min_ex or price <= discount and not opts.rest and not opts.strict) and pred(item) then
                 total = total + price
                 wanted[#wanted + 1] = {
                     o = o, item = item, index = index, ex = ex, base = base ~= 0xffff and base or price, price = price, discount = discount,
@@ -814,9 +864,9 @@ local function take_loot(task, ctx, fav, pred, opts)
     local open = {}
     for _, v in ipairs(wanted) do
         v.room = room_for(v.item)
-        if (buying or v.max_deferred) and v.price <= tribute and (v.room or not s.no_town) then open[#open + 1] = v end
+        if (buying or v.max_deferred and not opts.strict) and v.price <= tribute and (v.room or not s.no_town) then open[#open + 1] = v end
     end
-    local picks = best_buys(open, tribute, mc.use_prices)
+    local picks = best_buys(open, tribute, mc.use_prices, opts.dearest)
     for _, v in ipairs(wanted) do
         if picks[v] then
             if not v.room then return "full" end
@@ -870,11 +920,31 @@ local function go_to_town(task, ctx, open)
     return res, why
 end
 
-local function can_reroll(task, fav, mc)
+local SHOP_MS = 60000
+local SHOP_MAX_MS = 240000
+local SHOP_REROLL_MS = 5000
+local SHOP_LAST_MS = 15000
+local MAX_REROLLS, MAX_KING_REROLLS = 20, 60
+
+local function shop_limit(s)
+    if not King.active() then return SHOP_MS end
+    return math.min(SHOP_MAX_MS, SHOP_MS + (s.rerolls or 0) * SHOP_REROLL_MS)
+end
+
+local function unlimited_rerolls(ctx)
+    if not King.active() then return false end
+    local stats = ctx.area:get_stats()
+    return stats ~= nil and (stats.map_ritual_unlimited_reward_rerolls or 0) ~= 0
+end
+
+local function can_reroll(task, ctx, fav, mc)
     local s = task.state
-    if s.reroll_stopped or (s.rerolls or 0) >= 20 then return false end
+    local king = King.active()
+    local book = king and summary(ctx) or s
+    if s.reroll_stopped or (book.rerolls or 0) >= (king and MAX_KING_REROLLS or MAX_REROLLS) then return false end
     if fav.can_reroll == false then return false end
-    if fav.rerolls_used and fav.rerolls_allowed and fav.rerolls_used >= fav.rerolls_allowed then return false end
+    if fav.rerolls_used and fav.rerolls_allowed and fav.rerolls_used >= fav.rerolls_allowed and not unlimited_rerolls(ctx) then return false end
+    if king and ctx.now - s.shop_start > shop_limit(s) - SHOP_LAST_MS then return false, "the time is needed for buying" end
     local tribute = tonumber(fav.tribute) or 0
     if tribute < (tonumber(mc.reroll_min) or 0) then return false, "less than " .. tostring(mc.reroll_min) .. " tribute left" end
     local fees = 0
@@ -893,7 +963,7 @@ local function learn_reroll_cost(task, fav)
 end
 
 local function reroll(task, ctx, fav, sig)
-    local allowed, held = can_reroll(task, fav, ctx.mcfg(M.id))
+    local allowed, held = can_reroll(task, ctx, fav, ctx.mcfg(M.id))
     if not allowed then
         if held then ctx.log_once("ritual reroll " .. held, "Bot: no reroll of the favours, " .. held) end
         return false
@@ -903,6 +973,8 @@ local function reroll(task, ctx, fav, sig)
         local r, why = core.league.ritual.reroll()
         if r then
             s.rerolls = (s.rerolls or 0) + 1
+            local a = King.active() and summary(ctx)
+            if a then a.rerolls = (a.rerolls or 0) + 1 end
             s.tribute_before = tonumber(fav.tribute)
             s.rerolled_at = ctx.now
             s.wait_sig, s.wait_at = sig, ctx.now
@@ -987,7 +1059,7 @@ local function shop(task, ctx)
         return "running", "opening the Favours panel"
     end
     s.shop_start = s.shop_start or ctx.now
-    if ctx.now - s.shop_start > 60000 then return finish_shop(ctx, "favours took too long, closing") end
+    if ctx.now - s.shop_start > shop_limit(s) then return finish_shop(ctx, "favours took too long, closing") end
     local sig = table.concat(fav.favours or {}, ",") .. "|" .. table.concat(fav.inventory or {}, ",") .. "|" .. tostring(fav.tribute)
     if s.wait_sig and s.wait_sig == sig and ctx.now - (s.wait_at or 0) < 1000 then return "running", "waiting for the Ritual inventory to update" end
     s.wait_sig = nil
@@ -997,12 +1069,23 @@ local function shop(task, ctx)
 
     local full_shop = ctx.area:get_area_type() == 6
     local any_priority = M.any_first(mc)
-    local waiting_reroll = full_shop and mc.reroll and mc.only_buy_after_rerolls and can_reroll(task, fav, mc)
+    local waiting_reroll = full_shop and mc.reroll and mc.only_buy_after_rerolls and can_reroll(task, ctx, fav, mc)
     local can_defer = full_shop and mc.defer == true
     local filter = mc.defer_filter or "Auto"
 
-    local prio_pred = function(item) return M.pick_of(mc, item.name) == "first" or Rules.first(mc.priority_rules, item) ~= nil end
-    local r = take_loot(task, ctx, fav, prio_pred, { buying = not waiting_reroll, defer = can_defer, optimized = mc.optimized_defer ~= false })
+    local king = King.active()
+    local saving, later = King.saving(ctx.now)
+    if saving and not s.told_saving then
+        s.told_saving = true
+        ctx.event("ritual: only deferring, " .. (later and later .. " more maps on the path" or "the path is not readable"))
+    end
+    local buying = not waiting_reroll and not saving
+    local prio_pred = function(item)
+        return M.pick_of(mc, item.name) == "first" or Rules.first(mc.priority_rules, item) ~= nil
+    end
+    local r = take_loot(task, ctx, fav, prio_pred, {
+        buying = buying, defer = can_defer, optimized = mc.optimized_defer ~= false and not saving, strict = king,
+    })
     if r == "full" then return bag_full(task, ctx) end
     if r then return "running", "spending tribute (priority rules)" end
 
@@ -1012,9 +1095,18 @@ local function shop(task, ctx)
 
     if mc.use_loot_rules ~= false then
         local defer_loot = can_defer and ((filter == "Auto" and not any_priority) or filter == "All")
-        r = take_loot(task, ctx, fav, loot_pred(ctx), {
-            buying = not waiting_reroll, defer = defer_loot, min = tonumber(mc.min_value) or 0, defer_min = tonumber(mc.defer_min) or 0, defer_max = tonumber(mc.defer_max) or 0,
-        })
+        local opts = {
+            buying = buying, defer = defer_loot, min = tonumber(mc.min_value) or 0, defer_min = tonumber(mc.defer_min) or 0, defer_max = tonumber(mc.defer_max) or 0,
+            strict = king,
+        }
+        if mc.omens_first == true then
+            opts.dearest = true
+            r = take_loot(task, ctx, fav, function(item) return item.class == "Omen" end, opts)
+            opts.dearest = nil
+            if r == "full" then return bag_full(task, ctx) end
+            if r then return "running", "spending tribute (Omens)" end
+        end
+        r = take_loot(task, ctx, fav, loot_pred(ctx), opts)
         if r == "full" then return bag_full(task, ctx) end
         if r then return "running", "spending tribute (loot rules)" end
     end
@@ -1023,7 +1115,7 @@ local function shop(task, ctx)
         return "running", "rerolling the favours"
     end
 
-    if mc.spend_rest then
+    if mc.spend_rest and not saving then
         s.no_town = true
         if take_loot(task, ctx, fav, function() return true end, { buying = true, defer = false, min = tonumber(mc.rest_min) or 0, rest = true }) then
             return "running", "spending what is left"
@@ -1081,12 +1173,16 @@ function M.click_target(altar, p, skip)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "explore", "Search the map for altars")
-    W.toggle(mc, "run_in_acts", "Also in the campaign")
-    require("kit").reveal("ritual_acts", mc.run_in_acts == true, function()
-        W.toggle(mc, "explore_acts", "Search for altars there too", "Can slow down the campaign")
+    local kit, Parts = require("kit"), require("bot.parts")
+    Parts.switches({
+        { t = mc, key = "explore", label = "Search for altars", icon = "search" },
+        { t = mc, key = "run_in_acts", label = "Also in the campaign", icon = "book-open" },
+    })
+    kit.reveal("ritual_acts", mc.run_in_acts == true, function()
+        W.toggle(mc, "explore_acts", "Search in the campaign too", "Can slow down the campaign")
     end)
-    require("bot.favourshop").link(mc)
+    kit.space(4)
+    Parts.link("What your tribute buys", "Set it up in the Ritual shop", "ritualshop")
 end
 
 return M

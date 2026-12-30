@@ -3,6 +3,7 @@ local W = require("bot.widgets")
 local Store = require("bot.store")
 local Pictures = require("bot.pictures")
 local Bot = require("bot.init")
+local Nav = require("nav")
 
 local Parts = {}
 
@@ -66,6 +67,129 @@ function Parts.more(id, label, body)
     if kit.button(on and "Show less" or label or "More options", { kind = "ghost", icon = W.icon(on and "chevron-up" or "chevron-down") }) then opened[id] = not on end
     core.imgui.pop_id()
     kit.reveal("more_" .. id, on, body)
+end
+
+local LINK_H = 44
+
+function Parts.link(title, text, page, part, opts)
+    if kit.running() then return end
+    opts = opts or {}
+    local theme = core.ui.theme()
+    local clicked = false
+    kit.canvas(nil, LINK_H, function(p)
+        local w, h = p:size()
+        local over, hit = p:hit(0, 0, w, h)
+        clicked = hit
+        local color = opts.color or theme.accent
+        p:rect(0, 0, w, h, { color = over and faded(theme.muted, 30) or { 0, 0, 0, 40 }, rounding = 10, border = faded(opts.color or theme.muted, opts.color and 120 or 40), border_width = 1 })
+        p:icon(13, h / 2 - 9, W.icon(opts.icon or Nav.BY_ID[page].icon) or "map", { size = 18, color = color })
+        p:text(43, text and 6 or 13, D.fit(p, title, w - 76, { size = 13, font = "semibold" }), { size = 13, font = "semibold", color = theme.text })
+        if text then p:text(43, 24, D.fit(p, text, w - 76, { size = 11 }), { size = 11, color = theme.muted }) end
+        p:icon(w - 26, h / 2 - 7, "chevron-right", { size = 14, color = over and theme.text or theme.muted })
+    end)
+    if clicked then Nav.open(page, part) end
+end
+
+function Parts.views(id, views, open)
+    local names, index = {}, 1
+    for i, v in ipairs(views) do
+        names[i] = v.title
+        if v.id == open then index = i end
+    end
+    local _, chosen = kit.segmented("views_" .. id, names, index)
+    kit.space(4)
+    return views[chosen].id, views[chosen]
+end
+
+local SWITCH_H = 36
+
+local function draw_switch(theme, item, on)
+    local clicked = false
+    kit.canvas(nil, SWITCH_H, function(p)
+        local w, h = p:size()
+        local over, hit = p:hit(0, 0, w, h)
+        clicked = hit
+        p:rect(0, 0, w, h, {
+            color = on and faded(theme.accent, over and 44 or 26) or over and faded(theme.muted, 30) or { 0, 0, 0, 40 }, rounding = 9,
+            border = on and faded(theme.accent, 120) or faded(theme.muted, 40), border_width = 1,
+        })
+        local x = 12
+        local icon = W.icon(item.icon)
+        if icon then
+            p:icon(x, h / 2 - 8, icon, { size = 16, color = on and theme.accent or theme.muted })
+            x = 36
+        end
+        p:text(x, h / 2 - 9, D.fit(p, item.label, w - x - 52, { size = 13 }), { size = 13, color = on and theme.text or theme.text2 })
+        D.switch(p, w - 44, h / 2 - 9, on, theme)
+    end)
+    if clicked and item.detail then kit.tooltip(item.detail) end
+    return clicked
+end
+
+function Parts.switches(list, opts)
+    if kit.running() then
+        for _, item in ipairs(list) do W.toggle(item.t, item.key, item.label, item.detail) end
+        return
+    end
+    local theme = core.ui.theme()
+    kit.grid(#list, function(i)
+        local item = list[i]
+        local on = item.t[item.key] == true
+        if draw_switch(theme, item, on) then
+            item.t[item.key] = not on
+            Store.touch()
+        end
+    end, { min = opts and opts.min or 200, gap = GAP })
+    kit.space(2)
+end
+
+function Parts.matrix(id, columns, rows)
+    if kit.running() then
+        for _, r in ipairs(rows) do
+            for i, cell in ipairs(r) do
+                if cell.unit then
+                    W.number(cell.t, cell.key, r.label .. ": " .. columns[i], cell)
+                else
+                    W.toggle(cell.t, cell.key, r.label .. ": " .. columns[i])
+                end
+            end
+        end
+        return
+    end
+    local theme = core.ui.theme()
+    local ratios = { 1.5 }
+    for i = 1, #columns do ratios[i + 1] = 1 end
+    kit.columns(ratios, function(i)
+        if i > 1 then kit.text(columns[i - 1], { muted = true }) end
+    end)
+    for n, r in ipairs(rows) do
+        kit.columns(ratios, function(i)
+            if i == 1 then
+                kit.canvas(nil, 32, function(p)
+                    local w, h = p:size()
+                    p:text(0, h / 2 - 9, D.fit(p, r.label, w, { size = 13 }), { size = 13, color = theme.text })
+                end)
+                return
+            end
+            local cell = r[i - 1]
+            if not cell then return end
+            local name = id .. "_" .. n .. "_" .. i .. "##" .. cell.key
+            if cell.unit then
+                local ch, v = kit.number(name, cell.t[cell.key] or 0, { min = cell.min, max = cell.max, step = cell.step, unit = cell.unit, width = math.min(130, kit.width()) })
+                if ch then
+                    cell.t[cell.key] = v
+                    Store.touch()
+                end
+            else
+                kit.space(6)
+                local ch, v = kit.switch(name, cell.t[cell.key] == true)
+                if ch then
+                    cell.t[cell.key] = v
+                    Store.touch()
+                end
+            end
+        end)
+    end
 end
 
 function Parts.intro(picture, icon, text)

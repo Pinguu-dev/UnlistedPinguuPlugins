@@ -95,8 +95,10 @@ A.steps = {
         end,
         does = {
             { "click", OBJ .. "1_1/Objects/TutorialNPCZombie" },
-            { "click", "Metadata/Chests/GallowsTutorialChest2" },
-            { "fight", MON .. "SwollenMiller/SwollenMiller.ao" },
+            { "click", "Metadata/Chests/GallowsTutorialChest1" }, { "click", "Metadata/Chests/GallowsTutorialChest2" },
+            { "click", OBJ .. "1_1/Objects/TutorialChest1" }, { "click", OBJ .. "1_1/Objects/TutorialChest2" },
+            { "fight", MON .. "SwollenMiller/SwollenMiller.ao" }, { "weapon" }, { "loot", { "Metadata/Items/Gem" } },
+            { "rooms", "1_1/Objects/TutorialBlocker" }, { "room", "SwollenMiller/Objects/BossRoomMinimapIcon" },
         },
     },
     {
@@ -104,7 +106,7 @@ A.steps = {
         way = { { "near", OBJ .. "1_1/Objects/EncampmentSpikeLadder" }, { "near", MON .. "SwollenMiller/Objects/BossRoomMinimapIcon" } },
     },
     {
-        name = "Talk to Renly", area = "G1_town", quest = "TheMiller", min = 2, started = true,
+        name = "Talk to Renly", area = "G1_town", quest = "TheMiller", min = 2, started = true, reward = true,
         does = { { "click", NPC .. "RenlyIntro" }, { "click", NPC .. "Renly" } },
     },
     {

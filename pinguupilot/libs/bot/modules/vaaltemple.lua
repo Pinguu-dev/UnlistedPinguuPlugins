@@ -163,62 +163,99 @@ function M.takeover(ctx)
     return Hub.build(ctx, mc, planned)
 end
 
+local LOCK_ORDERS = { "MostProtection", "SnakeOrder" }
+
+local function plan_state(mc, kit)
+    if (mc.plan_url or "") == "" then
+        kit.callout("info", "Build a plan on " .. Sulo.Url .. " and paste its link here.")
+        return
+    end
+    local grid, err = plan(mc)
+    if not grid then
+        kit.callout("error", "This plan could not be read: " .. tostring(err))
+        return
+    end
+    local rooms = 0
+    for i = 0, Data.GRID_WIDTH * Data.GRID_HEIGHT - 1 do
+        if grid.tiles[i].room.Id ~= "Nothing" then rooms += 1 end
+    end
+    local fine = true
+    Solver.ValidatePlan(mc, grid, nil, function(bad, text)
+        fine = false
+        kit.callout(bad and "error" or "warning", text)
+    end)
+    if fine then kit.callout("success", "Your plan is ready: " .. rooms .. " rooms.") end
+end
+
+local function building(mc, W, kit)
+    kit.section("Rooms")
+    kit.reveal("temple_planned", mc.unplanned ~= true, function()
+        kit.field("Protect first", function()
+            local ch, i = kit.dropdown("Protect first##locking_priority", { "Rooms that protect the most", "The longest path" }, table.find(LOCK_ORDERS, mc.locking_priority) or 1)
+            if ch then
+                mc.locking_priority = LOCK_ORDERS[i]
+                require("bot.store").touch()
+            end
+        end)
+        W.toggle(mc, "architect_moving", "Move the Architect", "To his place in your plan")
+        W.toggle(mc, "center_trash", "Spare rooms in the middle", "They are lost first, not your good ones")
+        kit.reveal("temple_trash", mc.center_trash == true, function()
+            W.number(mc, "center_trash_radius", "How far from the middle", { min = 1, max = 5, detail = "1 = only the middle, 5 = anywhere" })
+            W.toggle(mc, "center_trash_margin", "Keep room for the path", "For the next 5 rooms of your plan")
+            W.toggle(mc, "center_trash_only_non_path", "Only rooms that are no path")
+        end)
+    end)
+    W.toggle(mc, "dont_level_sac_chamber", "Sacrificial Chamber stays low", "So you can sacrifice rooms by hand")
+    W.toggle(mc, "block_synthflesh", "Never place a Synthflesh Lab")
+end
+
+local function medallions(mc, W, kit)
+    kit.section("Medallions")
+    W.toggle(mc, "use_capacity_medallions", "Use medallions for space", "You can hold more crystals")
+    W.toggle(mc, "use_reroll_hand", "Use medallions for new cards", "After your planned rooms are placed")
+    kit.reveal("temple_reroll", mc.use_reroll_hand == true, function()
+        W.number(mc, "min_cards_reroll", "Only with at least", { min = 1, max = 6, unit = "cards" })
+    end)
+    W.toggle(mc, "sixth_alternative", "Keep a special 6th medallion", "Instead of one that locks a room")
+    kit.reveal("temple_sixth", mc.sixth_alternative == true, function()
+        W.toggle(mc, "sixth_reroll", "One for new cards")
+        W.toggle(mc, "sixth_bonus", "One for a bonus room")
+        W.toggle(mc, "sixth_levelup", "One for a better room")
+    end)
+end
+
+local function running(mc, W, kit)
+    kit.section("Inside the temple")
+    W.toggle(mc, "avoid_atziri", "Stay away from Atziri")
+    kit.reveal("temple_atziri", mc.avoid_atziri == true, function()
+        W.toggle(mc, "panic_atziri", "Also skip the room before her")
+    end)
+    W.toggle(mc, "building_mode", "Leave early", "For the next temple. Loot may be left behind")
+    kit.reveal("temple_early", mc.building_mode == true, function()
+        W.number(mc, "building_completion", "Until this many rooms", { min = 1, max = 81, unit = "of 81", detail = "Planned rooms that are placed" })
+    end)
+    W.toggle(mc, "ignore_benches", "Skip the crafting benches")
+    kit.reveal("temple_benches", mc.ignore_benches == true, function()
+        W.toggle(mc, "keep_sac_bench", "But use the Sacrificial Chamber")
+    end)
+    W.toggle(mc, "unstuck_respawn", "Go to a checkpoint when stuck", "After 20 seconds in the same place")
+    W.toggle(mc, "debug_log", "Write every step to the log")
+end
+
 function M.settings(mc, W)
     local kit = require("kit")
-    kit.callout("warning", "Beta: if you have a temple already built and do not want to lose it, do not run temples with this module.")
-    W.number(mc, "min_crystals", "At least", { min = CRYSTAL_COST, max = 60, step = CRYSTAL_COST, unit = "crystals", detail = "Minimum crystals required to start a temple session between maps. Once in the hub, leftover crystals are still used until fewer than 6 remain." })
-    W.toggle(mc, "unplanned", "Unplanned", "Runs the temple without a planned grid. This will not give an optimal layout and it will mess up a temple you already have.")
-    W.text(mc, "plan_url", "Temple plan URL", "Paste a link from the temple builder at " .. Sulo.Url)
-    local grid, err = plan(mc)
-    if not mc.unplanned then
-        if err then
-            kit.callout("error", "Plan: " .. tostring(err))
-        elseif grid then
-            local rooms = 0
-            for i = 0, Data.GRID_WIDTH * Data.GRID_HEIGHT - 1 do
-                if grid.tiles[i].room.Id ~= "Nothing" then rooms += 1 end
-            end
-            local msgs = {}
-            Solver.ValidatePlan(mc, grid, nil, function(e, m) msgs[#msgs + 1] = { e, m } end)
-            for _, m in ipairs(msgs) do kit.callout(m[1] and "error" or "warning", m[2]) end
-            if #msgs == 0 then kit.callout("success", "Plan loaded: " .. rooms .. " rooms.") end
-        else
-            kit.callout("info", "No plan yet. Paste a temple builder URL or turn on Unplanned.")
-        end
-        W.toggle(mc, "architect_moving", "Architect Moving", "Path to the Architect so it can be moved to the planned position")
-        W.toggle(mc, "center_trash", "Center Trash", "Place trash rooms in the center of the temple as bait for destabilisation")
-        if mc.center_trash then
-            W.number(mc, "center_trash_radius", "Center Trash radius", { min = 1, max = 5, detail = "At 5 trash rooms may go anywhere, at 1 only on the center tile" })
-            W.toggle(mc, "center_trash_margin", "Center Trash extra snake margin", "Prevent center trash that would interfere with the next 5 snake placements")
-            W.toggle(mc, "center_trash_only_non_path", "Center Trash only non-path", "Only place non-path rooms as center trash")
-        end
-        W.choice(mc, "locking_priority", "Locking priority", { "MostProtection", "SnakeOrder" }, "MostProtection locks the rooms that protect the most rooms. SnakeOrder locks along the longest snake first.")
-    end
-    W.toggle(mc, "use_capacity_medallions", "Use capacity medallions", "Use the medallions that raise crystal (Xopec's) and medallion (Azcapa's) capacity")
-    W.toggle(mc, "use_reroll_hand", "Use Reroll Hand medallion", "Reroll the hand after placing the planned rooms")
-    if mc.use_reroll_hand then
-        W.number(mc, "min_cards_reroll", "Reroll when at least", { min = 1, max = 6, unit = "cards" })
-    end
-    W.toggle(mc, "dont_level_sac_chamber", "Don't level Sacrificial Chamber", "Keep the Sacrificial Chamber at a lower level for sacrificing rooms by hand")
-    W.toggle(mc, "block_synthflesh", "Block Synthflesh Lab placement", "Never place Synthflesh Lab rooms")
-    W.toggle(mc, "building_mode", "Building mode", "Leave the temple early after getting enough locks, to start the next temple sooner. It leaves and closes the temple at once and may leave loot behind.")
-    if mc.building_mode then
-        W.number(mc, "building_completion", "Until rooms placed", { min = 1, max = 81, unit = "/ 81", detail = "Planned rooms placed, counting the entrance and the Architect but not empty tiles" })
-    end
-    W.toggle(mc, "sixth_alternative", "6th medallion alternative", "Allow a Reroll Hand, Bonus Room or Level Up medallion to be kept as the 6th medallion instead of a lock")
-    if mc.sixth_alternative then
-        W.toggle(mc, "sixth_reroll", "Reroll Hand", nil)
-        W.toggle(mc, "sixth_bonus", "Bonus Room", nil)
-        W.toggle(mc, "sixth_levelup", "Level Up Room", nil)
-    end
-    W.toggle(mc, "unstuck_respawn", "Unstuck to checkpoint", "Travel to a checkpoint when standing in the same spot for 20 s")
-    W.toggle(mc, "ignore_benches", "Ignore crafting benches", "Do not take currency from the temple crafting benches")
-    if mc.ignore_benches then
-        W.toggle(mc, "keep_sac_bench", "Except Sacrificial Chamber", "Still use the Morphology Mechanism bench in the Sacrificial Chamber for the Vaal Cultivation Orb")
-    end
-    W.toggle(mc, "avoid_atziri", "Avoid Atziri", "Stay out of Atziri's arena while clearing the temple")
-    if mc.avoid_atziri then W.toggle(mc, "panic_atziri", "Panic mode", "Also stay out of the room leading to Atziri") end
-    W.toggle(mc, "debug_log", "Debug log", "Write every solver step to the log")
+    local Parts = require("bot.parts")
+    kit.callout("warning", "Still being tested. It can ruin a temple you have already built.")
+    W.number(mc, "min_crystals", "Start with at least", { min = CRYSTAL_COST, max = 60, step = CRYSTAL_COST, unit = "crystals" })
+    W.toggle(mc, "unplanned", "Build without a plan", "Works, but the temple gets worse")
+    kit.reveal("temple_plan", mc.unplanned ~= true, function()
+        W.text(mc, "plan_url", "Link to your plan")
+        kit.space(6)
+        plan_state(mc, kit)
+    end)
+    Parts.more("temple_build", "Rooms", function() building(mc, W, kit) end)
+    Parts.more("temple_medals", "Medallions", function() medallions(mc, W, kit) end)
+    Parts.more("temple_run", "Inside the temple", function() running(mc, W, kit) end)
 end
 
 return M

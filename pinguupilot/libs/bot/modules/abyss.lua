@@ -773,17 +773,21 @@ function M.run(task, ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "troves", "Open Abyssal Troves")
-    require("kit").reveal("abyss_troves", mc.troves == true, function() W.choice(mc, "trove_rarity", "Troves from", RARITY) end)
-    W.toggle(mc, "explore", "Search the map for them", "Until the Abyss objective is done")
-    W.toggle(mc, "enter_depths", "Go into the Abyssal Depths")
-    W.toggle(mc, "enter_dark_domain", "Fight in the Dark Domain", "Boss")
-    W.toggle(mc, "enter_lightless_void", "Fight in the Lightless Void", "Boss")
-    W.toggle(mc, "full_explore", "Explore those areas completely")
-    W.toggle(mc, "zone_chests", "Open normal chests there")
-    require("kit").reveal("abyss_chests", mc.zone_chests == true, function()
-        W.choice(mc, "zone_chest_rarity", "Chests from", RARITY)
-    end)
+    local kit, Parts = require("kit"), require("bot.parts")
+    Parts.switches({
+        { t = mc, key = "troves", label = "Open Abyssal Troves", icon = "package" },
+        { t = mc, key = "explore", label = "Search for pits", icon = "search", detail = "Until the Abyss objective is done" },
+    })
+    kit.reveal("abyss_troves", mc.troves == true, function() W.choice(mc, "trove_rarity", "Troves from", RARITY) end)
+    kit.section("Abyssal Depths and bosses")
+    Parts.switches({
+        { t = mc, key = "enter_depths", label = "Go into the Depths", icon = "arrow-down" },
+        { t = mc, key = "full_explore", label = "Explore everything", icon = "compass", detail = "In the Depths and the boss areas" },
+        { t = mc, key = "enter_dark_domain", label = "Dark Domain boss", icon = "skull" },
+        { t = mc, key = "enter_lightless_void", label = "Lightless Void boss", icon = "skull" },
+        { t = mc, key = "zone_chests", label = "Open chests there", icon = "package" },
+    })
+    kit.reveal("abyss_chests", mc.zone_chests == true, function() W.choice(mc, "zone_chest_rarity", "Chests from", RARITY) end)
 end
 
 return M

@@ -52,13 +52,23 @@ function W.key_field(id, label, vk, set, detail)
     kit.field(label, function() W.key_button(id, vk, set) end, { detail = detail })
 end
 
+local LIKE = {
+    home = "house", ["alert-triangle"] = "triangle-alert", ["arrow-down"] = "chevron-down", ["arrow-right"] = "chevron-right", ["arrow-left-right"] = "refresh-cw",
+    ["bar-chart-3"] = "trending-up", bomb = "zap", book = "scroll-text", ["book-open"] = "scroll-text", box = "package", circle = "target", ["circle-dot"] = "target",
+    cloud = "layers", ["cloud-fog"] = "layers", crown = "trophy", ["door-open"] = "external-link", droplet = "flask-conical", droplets = "flask-conical",
+    flag = "pin", flame = "zap", gift = "package", ["git-branch"] = "network", hammer = "wand-sparkles", hand = "user", ["key-round"] = "key", landmark = "library",
+    ["log-in"] = "download", ["log-out"] = "upload", ["message-circle"] = "user", mountain = "layers", ["mouse-pointer"] = "crosshair", pyramid = "library",
+    send = "rocket", square = "power", sun = "star", trees = "map", ["undo-2"] = "refresh-cw", users = "user", waypoints = "network",
+}
+
 function W.icon(name)
     if icons == nil then
         icons = {}
         for _, n in ipairs(core.ui.icons() or {}) do icons[n] = true end
     end
     if name and icons[name] then return name end
-    return nil
+    local like = LIKE[name]
+    return like and icons[like] and like or nil
 end
 
 function W.cfg_key(t, key, label, detail)

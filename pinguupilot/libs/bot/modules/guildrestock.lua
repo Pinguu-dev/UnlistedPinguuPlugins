@@ -21,7 +21,7 @@ local function fresh()
 end
 
 local st = fresh()
-local ui = { search = {}, found = {}, tabs = {}, tabs_at = -math.huge }
+local ui = { open = nil, search = "", found = {}, tabs = {}, tabs_at = -math.huge }
 
 function M.on_area()
     st = fresh()
@@ -313,9 +313,9 @@ end
 
 local function tabs_field(rule, kit)
     local names = guild_tab_list()
-    kit.field("Guild stash tabs", function()
+    kit.field("Take from", function()
         if #names == 0 then
-            local ch, v = kit.input("gr_tabs", rule.tabs or "", { hint = "Tab names, comma separated" })
+            local ch, v = kit.input("gr_tabs", rule.tabs or "", { hint = "Names of guild tabs" })
             if ch then
                 rule.tabs = v
                 Store.touch()
@@ -337,61 +337,71 @@ local function tabs_field(rule, kit)
             rule.tabs = table.concat(out, ", ")
             Store.touch()
         end
-    end, { detail = "Taken from these tabs in order" })
+    end, { detail = "Tabs of your guild stash" })
 end
 
-local function items_field(i, rule, kit, W)
+local function items_field(rule, kit, W)
     local list = rule_items(rule)
-    kit.field("Items", function()
-        local q = ui.search[i] or ""
-        local ch, v = kit.input("gr_search", q, { hint = "Search a base type to add" })
-        if ch then
-            ui.search[i] = v
-            ui.found[i] = Items.find_bases(v, 8)
-        end
-        for j, name in ipairs(ui.found[i] or {}) do
-            local present = false
-            for _, n in ipairs(list) do
-                if lower(n) == lower(name) then present = true end
-            end
-            if not present then
-                if j > 1 then kit.same_line() end
-                if kit.button(name .. "##gr_add_" .. j, { kind = "ghost", icon = W.icon("plus") }) then
-                    list[#list + 1] = name
-                    Store.touch()
-                end
-            end
-        end
-        local removed = kit.chips("gr_items", list)
-        if removed then
-            table.remove(list, removed)
-            Store.touch()
-        end
-    end, { detail = "Every item is restocked on its own" })
-end
-
-function M.settings(mc, W)
-    local kit = require("kit")
-    mc.rules = mc.rules or {}
-    kit.text("Each item of a rule is kept at the rule's amount, counted over your inventory and your loaded stash tabs. Missing items are taken from the guild stash tabs of the rule.", { muted = true })
-    for i, rule in ipairs(mc.rules) do
-        core.imgui.push_id("gr_rule_" .. i)
-        kit.section("Rule " .. i)
-        W.toggle(rule, "enabled", "Rule enabled")
-        items_field(i, rule, kit, W)
-        W.number(rule, "amount", "Amount", { min = 1, max = 100000 })
-        tabs_field(rule, kit)
-        local remove = kit.button("Remove rule", { kind = "danger", icon = W.icon("trash-2") })
-        core.imgui.pop_id()
-        if remove then
-            table.remove(mc.rules, i)
-            ui.search, ui.found = {}, {}
+    local ch, v = kit.input("gr_search", ui.search, { hint = "Type an item name to add it" })
+    if ch then
+        ui.search, ui.found = v, Items.find_bases(v, 8)
+    end
+    for i, name in ipairs(ui.found) do
+        if not table.find(list, name) and kit.item("gr_add_" .. i, name, { image = Items.base_art(name), icon = W.icon("plus"), detail = "add" }) then
+            list[#list + 1] = name
+            ui.search, ui.found = "", {}
             Store.touch()
             break
         end
     end
-    if kit.button("Add rule", { kind = "secondary", icon = W.icon("plus") }) then
-        mc.rules[#mc.rules + 1] = { enabled = true, items = {}, amount = 1, tabs = "" }
+    if #list == 0 then return end
+    local removed = kit.chips("gr_items", list)
+    if removed then
+        table.remove(list, removed)
+        Store.touch()
+    end
+end
+
+local function rule_row(rule)
+    local list = rule_items(rule)
+    local tabs = rule.tabs or ""
+    return {
+        key = rule.key, enabled = rule.enabled ~= false, picture = list[1] and Items.base_art(list[1]), icon = "boxes",
+        title = #list == 0 and "Choose an item" or #list > 2 and list[1] .. " +" .. #list - 1 or table.concat(list, ", "),
+        sub = tabs == "" and "Choose a guild tab" or "From " .. tabs, state = "Have " .. (rule.amount or 1),
+    }
+end
+
+function M.settings(mc, W)
+    local kit = require("kit")
+    local RowList = require("rowlist")
+    mc.rules = mc.rules or {}
+    kit.section("What you always want to have")
+    local rows = {}
+    for i, rule in ipairs(mc.rules) do
+        if not rule.key then
+            rule.key = "gr_" .. i .. "_" .. os.time()
+            Store.touch()
+        end
+        rows[i] = rule_row(rule)
+    end
+    if #rows == 0 then kit.text("Nothing yet. Add the first item, for example Scrolls of Wisdom.", { muted = true }) end
+    local event = RowList.draw("guild_rules", rows, { open = ui.open, body = function(i)
+        local rule = mc.rules[i]
+        items_field(rule, kit, W)
+        W.number(rule, "amount", "How many", { min = 1, max = 100000, detail = "Bag and stash together, of each item" })
+        tabs_field(rule, kit)
+    end })
+    if event then
+        local before, changed = ui.open, nil
+        ui.open, changed = RowList.apply(event, mc.rules, ui.open)
+        if before ~= ui.open then ui.search, ui.found = "", {} end
+        if changed then Store.touch() end
+    end
+    if kit.button("Add item", { kind = "secondary", icon = W.icon("plus") }) then
+        local rule = { enabled = true, items = {}, amount = 1, tabs = "", key = "gr_new_" .. (#mc.rules + 1) .. "_" .. math.floor(core.get_update_time()) }
+        mc.rules[#mc.rules + 1] = rule
+        ui.open, ui.search, ui.found = rule.key, "", {}
         Store.touch()
     end
 end

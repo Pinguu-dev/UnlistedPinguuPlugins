@@ -9,6 +9,18 @@ local NEAR_CELLS = 40
 local HOLD_SCORE = 1e13
 local SPOT_MS = 3000
 local SPOT_CELLS = 20
+local CALM_CELLS = 40
+local CALM_MS = 20000
+
+local function busy_fight(st, limit, now)
+    local n = core.combat.count_enemies(core.object_manager.get_local_player(), CALM_CELLS, { los = true }) or 0
+    if n < limit then
+        st.busy_since = nil
+        return false
+    end
+    st.busy_since = st.busy_since or now
+    return now - st.busy_since < CALM_MS
+end
 
 local function stand_at(st, id, t, now)
     local s = st.spots[id]
@@ -52,6 +64,7 @@ function Pickup.module(spec)
             st.at = ctx.now
             local ok, list = pcall(spec.scan, ctx, mc)
             st.list = ok and type(list) == "table" and list or {}
+            st.busy = spec.calm ~= nil and next(st.memory) ~= nil and busy_fight(st, spec.calm, ctx.now)
             if not ok then ctx.log_once("scan " .. M.id, "Bot: " .. M.id .. " scan failed: " .. tostring(list)) end
             if spec.remember == false then st.memory = {} end
             local seen = {}
@@ -65,6 +78,7 @@ function Pickup.module(spec)
                 if not seen[id] and Move.dist(ctx.pos, t) < 25 then st.used[id] = true end
             end
         end
+        if st.busy then return end
         for id, t in pairs(st.memory) do
             if not st.used[id] then
                 local far = Move.dist(ctx.pos, t)

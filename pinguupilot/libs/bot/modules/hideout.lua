@@ -117,9 +117,9 @@ function M.run(ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "continue_dialogs", "Click through NPC dialogues")
-    W.toggle(mc, "start_quests", "Talk to NPCs that offer a quest")
-    W.toggle(mc, "buy_waystones", "Buy waystones from Doryani", "Buys every waystone Doryani sells for gold")
+    W.toggle(mc, "continue_dialogs", "Click through conversations")
+    W.toggle(mc, "start_quests", "Pick up new quests")
+    W.toggle(mc, "buy_waystones", "Buy waystones from Doryani", "All he sells for gold")
 end
 
 return M

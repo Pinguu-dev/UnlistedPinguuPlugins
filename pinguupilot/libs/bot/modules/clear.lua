@@ -2,6 +2,7 @@ local Trace = require("bot.trace")
 local Poe = require("poe")
 local Move = require("bot.move")
 local Crystals = require("bot.crystals")
+local King = require("bot.king")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then EF = nil end
 
@@ -232,6 +233,7 @@ local function objectives(ctx)
             if not x.completed then
                 open += 1
                 if x.id == "RareMonsters" then o.rares = true end
+                if tostring(x.id):find("Boss", 1, true) then o.boss_open = true end
             end
         end
         local done = 0
@@ -346,13 +348,15 @@ local function scan_boss(ctx)
         st.boss_at = ctx.now
         Trace.log("clear get_boss2")
         info = info or ctx.area:get_boss()
+        local left = 0
         for _, e in ipairs((info and info.entities) or {}) do
             local id = e:get_id()
             if id then
                 st.boss.ids[id] = true
-                if e:is_alive() == false then st.boss.dead = true end
+                if e:is_alive() == false then st.boss.dead = true else left += 1 end
             end
         end
+        st.boss.left = left
     end
 end
 
@@ -523,8 +527,9 @@ local REGION_FRESH_MS = 5000
 
 local function next_frontier(from, links)
     if links and st.floor then
-        local res = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = false })
+        local res, why = core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = false })
         if res and res.cell then return res end
+        if not res and tostring(why) ~= "no_frontier" then return nil, why end
     end
     return core.nav.find_frontier(done_list(), { from = from, mode = "end_tile", links = links })
 end
@@ -593,6 +598,15 @@ local function rares_needed(ctx)
     return o ~= nil and (o.rares == true or o.boss_done == true)
 end
 
+local function open_count(list, ctx)
+    local n = 0
+    for _, r in ipairs(list or {}) do
+        local key = r.icon and ("icon:" .. r.icon) or ("fight:" .. tostring(r.id))
+        if not ctx.tasks.blacklist[key] then n += 1 end
+    end
+    return n
+end
+
 local function rebuild(ctx)
     local c = ctx.cfg.clearing
     if EXPLORE_AREAS[ctx.area:get_id()] then
@@ -605,9 +619,10 @@ local function rebuild(ctx)
     local completion, completion_ok = nil, false
     local hints, hints_ok = nil, false
     local want_explore = false
-    if c.require_completed and not map_complete(ctx) then
+    if st.boss_first or c.require_completed and not map_complete(ctx) then
         completion, completion_ok = request_completion_mobs(ctx)
         req.completion = completion
+        if st.boss_first then completion_ok = open_count(completion, ctx) > 0 end
         if not completion_ok then
             hints, hints_ok = request_boss_hints(ctx)
             req.hints = hints
@@ -615,7 +630,7 @@ local function rebuild(ctx)
         end
     end
     if (c.explore_pct or 0) > 0 and (st.explored or 0) * 100 < c.explore_pct then want_explore = true end
-    if c.kill_bosses and not completion then
+    if King.kills_boss(c) and not completion then
         completion = request_completion_mobs(ctx)
         req.completion = completion
     end
@@ -705,19 +720,44 @@ function M.boss_state()
     return "alive"
 end
 
-local function open_count(list, ctx)
-    local n = 0
-    for _, r in ipairs(list or {}) do
-        local key = r.icon and ("icon:" .. r.icon) or ("fight:" .. tostring(r.id))
-        if not ctx.tasks.blacklist[key] then n += 1 end
+function M.boss_down()
+    if M.boss_state() ~= "dead" then return false end
+    return st.objectives ~= nil and st.objectives.boss_done == true or (st.boss.left or 0) == 0
+end
+
+local function boss_target(ctx)
+    local cur = ctx.tasks.current
+    if cur and cur.boss or open_count(st.req.completion, ctx) > 0 then return true end
+    for _, h in ipairs(st.req.hints) do
+        if not ctx.tasks.blacklist[h.spot and "boss_spot" or "boss_hint:" .. h.tile] then return true end
     end
-    return n
+    return false
+end
+
+function M.boss_missing(ctx)
+    if boss_target(ctx) then return nil end
+    local b, o = st.boss, st.objectives
+    if M.boss_state() == "none" then return "none" end
+    if b and #b.spots == 0 and #b.names == 0 and o and o.open and not o.boss_open then return "none" end
+    if ctx.tasks.blacklist.boss_spot then return "lost" end
+    for id in pairs(b and b.ids or {}) do
+        if ctx.tasks.blacklist["fight:" .. id] then return "lost" end
+    end
+    if st.exhausted then return "explored" end
+    if M.exploring(ctx) or M.frontier_pending(ctx.now) then return nil end
+    return "idle"
 end
 
 function M.complete(ctx)
     local c = ctx.cfg.clearing
     if is_simulacrum(ctx) or EF and EF.no_clearing(ctx.area:get_id()) then return false, {} end
     local list = {}
+    if st.boss_first then list[#list + 1] = { label = "Map boss before the Rituals", ok = false, detail = "open" } end
+    local ritual = ctx.bot.by_id and ctx.bot.by_id.ritual
+    if ritual and ritual.pending(ctx) then
+        local r = ctx.bot.map.ritual
+        list[#list + 1] = { label = "Ritual altars done", ok = false, detail = r and (r.done .. " / " .. r.total) or "?" }
+    end
     if c.require_completed then
         local o = objectives(ctx)
         local done = map_complete(ctx)
@@ -728,7 +768,7 @@ function M.complete(ctx)
         list[#list + 1] = { label = "Explored " .. c.explore_pct .. "%", ok = (st.explored or 0) * 100 >= c.explore_pct,
             detail = string.format("%d%%", math.floor((st.explored or 0) * 100)) }
     end
-    if c.kill_bosses then
+    if King.kills_boss(c) then
         local n = open_count(st.req.completion, ctx)
         list[#list + 1] = { label = "Map completion mobs killed", ok = n == 0, detail = n .. " left" }
     end
@@ -785,16 +825,30 @@ end
 
 local BOSS_WAIT_CELLS = 60
 local BEFORE_BOSS = { "ritual", "abyss" }
+local BOSS_LANE = 1e8
+local LANE_CELLS = 40
+local AIDS = { doors = true, transitions = true, loot = true, specials = true }
 
 local function score(ctx, key, cell)
     return BASE * ctx.priority(key) * depth_mult(cell)
 end
 
-local function emit_fight(ctx, out, r, pri)
+local function emit_fight(ctx, out, r, pri, lane)
+    local worth = score(ctx, pri, r.cell) * (lane or 1)
     if r.icon then
-        out[#out + 1] = { key = "icon:" .. r.icon, kind = "icon", label = r.label, cell = r.cell, icon = r.icon, score = score(ctx, pri, r.cell) }
+        out[#out + 1] = { key = "icon:" .. r.icon, kind = "icon", label = r.label, cell = r.cell, icon = r.icon, score = worth }
     else
-        out[#out + 1] = { key = "fight:" .. r.id, kind = "fight", retry_path = not r.boss, label = r.label, entity_id = r.id, cell = r.cell, boss = r.boss, score = score(ctx, pri, r.cell) }
+        out[#out + 1] = { key = "fight:" .. r.id, kind = "fight", retry_path = not r.boss, label = r.label, entity_id = r.id, cell = r.cell, boss = r.boss, score = worth }
+    end
+end
+
+local function add_aids(ctx, out)
+    for _, t in ipairs(ctx.tasks.proposals) do
+        if not t.via and AIDS[t.module.id] and (t.interrupt or t.data and t.data.interrupt) then
+            local own = table.clone(t)
+            own.via, own.score = t.module, t.worth * BOSS_LANE
+            out[#out + 1] = own
+        end
     end
 end
 
@@ -859,6 +913,10 @@ function M.propose(ctx, out)
     objectives(ctx)
     scan_boss(ctx)
     scan_entities(ctx)
+    local ritual = ctx.bot.by_id and ctx.bot.by_id.ritual
+    st.boss_first = ritual ~= nil and ritual.waits_for_boss(ctx)
+    local hunting = st.boss_first and not ritual.engaged()
+    local lane = hunting and BOSS_LANE or 1
     if c.kill_nearby then request_nearby(ctx, c) else st.req.nearby = {} end
     local reached = st.req.explore and st.tiles_done and st.tiles_done[st.req.explore.id]
     if reached or ctx.now - st.req_at >= REQUEST_MS then
@@ -866,11 +924,11 @@ function M.propose(ctx, out)
         rebuild(ctx)
     end
     local seen = {}
-    local function add(r, pri)
+    local function add(r, pri, own_lane)
         local key = r.icon and ("icon:" .. r.icon) or ("fight:" .. tostring(r.id))
         if seen[key] then return end
         seen[key] = true
-        emit_fight(ctx, out, r, pri)
+        emit_fight(ctx, out, r, pri, own_lane)
     end
     local bar_fight = false
     local okBB, bb = pcall(core.game_ui.get_boss_bar)
@@ -882,7 +940,7 @@ function M.propose(ctx, out)
                 local okI, id = pcall(e.get_id, e)
                 if okP and type(p) == "table" and okI and id then
                     local cell = closest_reachable({ x = p.x, y = p.y }, 80)
-                    add({ id = id, cell = cell, label = "Kill " .. tostring(b.name or "the boss") .. " (boss bar)", boss = true }, "clear_boss")
+                    add({ id = id, cell = cell, label = "Kill " .. tostring(b.name or "the boss") .. " (boss bar)", boss = true }, "clear_boss", lane)
                     bar_fight = true
                 end
             end
@@ -902,7 +960,13 @@ function M.propose(ctx, out)
         if not bar_fight and m ~= nil and ctx.bot.enabled(m) and m.before_boss(ctx) then boss_waits = true end
     end
     for _, r in ipairs(st.req.completion) do
-        if not (boss_waits and r.boss and r.cell and Move.dist(ctx.pos, r.cell) > BOSS_WAIT_CELLS) then add(r, "clear_boss") end
+        if not (boss_waits and r.boss and r.cell and Move.dist(ctx.pos, r.cell) > BOSS_WAIT_CELLS) then add(r, "clear_boss", lane) end
+    end
+    if hunting then
+        for _, r in ipairs(st.req.nearby) do
+            if Move.dist(ctx.pos, r.cell) <= LANE_CELLS then add(r, "clear_nearby", lane) end
+        end
+        add_aids(ctx, out)
     end
     for _, r in ipairs(st.req.rares) do add(r, "clear_rares") end
     if c.kill_nearby then
@@ -912,12 +976,12 @@ function M.propose(ctx, out)
         if h.spot then
             out[#out + 1] = {
                 key = "boss_spot", kind = "boss", label = "Go to " .. tostring(st.boss and st.boss.names[1] or "the boss"), cell = h.cell, spot = h.spot,
-                repeatable = true, max_fails = 6, score = score(ctx, "clear_boss", h.cell),
+                repeatable = true, max_fails = 6, score = score(ctx, "clear_boss", h.cell) * lane,
             }
         else
             out[#out + 1] = {
                 key = "boss_hint:" .. h.tile, kind = "goto", label = "Explore boss hint tile", cell = h.cell, tile_id = h.tile,
-                repeatable = true, max_fails = 2, score = score(ctx, "clear_boss", h.cell),
+                repeatable = true, max_fails = 2, score = score(ctx, "clear_boss", h.cell) * lane,
             }
         end
     end
@@ -925,7 +989,7 @@ function M.propose(ctx, out)
     if fr and fr.cell and not st.tiles_done[fr.id] then
         out[#out + 1] = {
             key = "explore:" .. tostring(fr.id), kind = "explore", label = "Explore", cell = fr.cell, tile_id = fr.id,
-            repeatable = true, score = score(ctx, "clear_explore", fr.cell),
+            repeatable = true, score = score(ctx, "clear_explore", fr.cell) * (hunting and not boss_target(ctx) and lane or 1),
         }
     end
     local lw = st.loot_wait
@@ -935,7 +999,7 @@ function M.propose(ctx, out)
         else
             out[#out + 1] = {
                 key = "boss_loot", kind = "wait_loot", label = "Wait for the " .. tostring(lw.name or "boss") .. " loot", cell = { x = lw.x, y = lw.y },
-                interrupt = true, collect = true, repeatable = true, score = 100000,
+                interrupt = true, collect = true, repeatable = true, score = 100000 * lane,
             }
         end
     end
@@ -987,6 +1051,19 @@ local function run_boss(task, ctx)
     return "fail", why
 end
 
+local STAND_NEAR = 6
+local STANDS = { ["Metadata/Monsters/TheBeast/Phase1/"] = { x = 0, y = -147 }, ["Metadata/Monsters/TheBeast/Phase2/"] = { x = 0, y = -69 } }
+
+local function stand_for(path, p)
+    for prefix, off in pairs(STANDS) do
+        if path:find(prefix, 1, true) == 1 then
+            local c = core.nav.find_walkable_cell(p.x + off.x, p.y + off.y, 10, { reachable = true })
+            return c and { x = c.x, y = c.y } or nil
+        end
+    end
+    return nil
+end
+
 local function run_fight(task, ctx)
     local id = task.entity_id
     local e = core.object_manager.get_entity(id)
@@ -1025,7 +1102,8 @@ local function run_fight(task, ctx)
         task.state.immune_at = task.state.immune_at or ctx.now
         if ctx.now - task.state.immune_at > IMMUNE_WAIT_MS then
             task.state.immune_at = nil
-            rare.parked = ctx.now + IMMUNE_PARK_MS
+            rare.immune_tries = (rare.immune_tries or 0) + 1
+            rare.parked = ctx.now + IMMUNE_PARK_MS * 2 ^ (rare.immune_tries - 1)
             st.req_at = -math.huge
             core.log("Bot: " .. tostring(rare.name) .. " cannot be damaged, doing something else first")
             return "running", "immune, coming back later"
@@ -1101,6 +1179,14 @@ local function run_fight(task, ctx)
         st.req_at = -math.huge
         core.log("Bot: trying something else first (" .. parked .. " x " .. tostring(name) .. " put off)")
         return "done", "does not wake up"
+    end
+    local stand = bossish and (dormant or e:cannot_be_damaged() == true) and stand_for(tostring(e:get_path()), p)
+    if stand then
+        if Move.dist(ctx.pos, stand) > STAND_NEAR then
+            local res = Move.to(ctx, stand, task.key .. ":stand", { near = STAND_NEAR - 2, urgent = true })
+            if res == "fail" then return "fail", "no way to the safe side" end
+        end
+        return "running", "waiting on the safe side"
     end
     local waking = bossish and (dormant or (idle_ms > 1200 and d <= reach) or (idle_ms > WAKE_FAR_MS and Move.dist(ctx.pos, dest) <= 8))
     if waking or (bossish and task.state.wander) then
@@ -1178,6 +1264,10 @@ function M.fight(task, ctx)
 end
 
 function M.run(task, ctx)
+    if task.via then
+        task.module = task.via
+        return task.via.run(task, ctx)
+    end
     if task.kind == "wait_loot" then
         local lw = st.loot_wait
         if not lw or ctx.now > lw["until"] then return "done", "loot is down" end

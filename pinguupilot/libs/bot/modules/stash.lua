@@ -2,6 +2,7 @@ local Rules = require("bot.rules")
 local Items = require("bot.items")
 local Lock = require("bot.baglock")
 local Store = require("bot.store")
+local King = require("bot.king")
 
 local R = Rules.rule
 
@@ -264,7 +265,7 @@ local function rule_tab_names(mc, row)
     end
     local searched = SEARCHED_IN[row.class]
     if searched then
-        for _, n in ipairs(list_of(Store.module("device")[searched])) do names[#names + 1] = n end
+        for _, n in ipairs(list_of(King.mcfg("device")[searched])) do names[#names + 1] = n end
     end
     for _, n in ipairs(list_of(mc.dump_tabs)) do names[#names + 1] = n end
     return names
@@ -293,7 +294,7 @@ M.currency_tabs = currency_tabs_of
 local function add_free_tabs(tabs, all)
     local known = {}
     for _, t in ipairs(tabs) do known[t.record] = true end
-    local dm = Store.module("device")
+    local dm = King.mcfg("device")
     for _, text in ipairs({ dm.waystone_tabs or "", dm.tablet_tabs or "" }) do
         for _, n in ipairs(list_of(text)) do
             for _, t in ipairs(find_tabs(all, n)) do known[t.record] = true end

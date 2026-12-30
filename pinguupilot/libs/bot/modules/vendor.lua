@@ -282,10 +282,10 @@ function M.run(ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "all_tabs", "Sell from every stash tab", "Matching items in the stash are taken out and sold")
-    if mc.all_tabs ~= true then
-        W.tabs(mc, "stash_tabs", "Sell from stash tabs", "Matching items in these tabs are taken out and sold", "None")
-    end
+    W.toggle(mc, "all_tabs", "Also sell from the whole stash", "Off = only from the tabs you choose")
+    require("kit").reveal("vendor_tabs", mc.all_tabs ~= true, function()
+        W.tabs(mc, "stash_tabs", "Also sell from these tabs", nil, "Only from my bag")
+    end)
 end
 
 function M.on_area()

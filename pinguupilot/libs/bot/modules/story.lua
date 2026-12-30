@@ -39,6 +39,8 @@ for _, class in ipairs({
     "Wand", "Dagger", "Claw", "Sceptre", "Warstaff", "Spear", "Crossbow",
 }) do WEAPONS[class] = true end
 
+local NO_PORTALS = "G1_1"
+local WEAPON_ITEMS = { "Metadata/Items/Weapons/" }
 local QUEST_MS = 500
 local STEP_MS = 400
 local SEEN_MS = 300
@@ -54,6 +56,7 @@ local BAG_CHECK_MS = 2000
 local ROOM_W, ROOM_H = 2, 3
 local MAX_BAG_RUNS = 4
 local POCKET_CELLS, POCKET_JUMP, POCKET_STEP_MS, POCKET_REST_MS = 250, 60, 2000, 120000
+local POCKET_LEAVE_MS, POCKET_RETRY_MS = 20000, 15000
 local DULL_CELLS, DULL_MS = 90, 75000
 local LEFT_CELLS, LEAVE_MS, LEAVE_TRIES = 80, 5000, 3
 local GIFT_PRICE_MS = 15000
@@ -107,8 +110,7 @@ local TRIAL_CELLS = 80
 local ROOM_REST_MS = 60000
 local ICON_REST_MS = 600000
 local PLACE_REST_MS = 900000
-local HATCH_CELLS = 250
-local PAD_CELLS = 40
+local PAD_CELLS, PLACE_CELLS = 40, 500
 local FRONT_MS, FRONT_STEP, GATE_MS = 20000, 12, 2000
 local LADDER_MS, LADDER_REST_MS, LADDER_FAIL_MS = 9000, 600000, 60000
 local WAIT_NEAR = 10
@@ -391,6 +393,14 @@ end
 function DO.gems(ctx, out) return loot(ctx, out, GEMS) end
 function DO.loot(ctx, out, d) return loot(ctx, out, d[2]) end
 
+function DO.weapon(ctx, out)
+    if #(core.inventory.get_items("Weapon1") or {}) > 0 then return false end
+    for _, row in ipairs(core.inventory.get_items("main") or {}) do
+        if WEAPONS[row.class] then return false end
+    end
+    return loot(ctx, out, WEAPON_ITEMS)
+end
+
 local function state_of(e)
     local sm = e:get_state_machine()
     return type(sm) == "table" and sm or {}
@@ -408,7 +418,7 @@ end
 function DO.fight(ctx, out, d, step)
     local found = false
     for _, e in ipairs(by_model(d[2])) do
-        if e:get_kind() == "monster" and e:is_alive() ~= false and e:is_hostile() ~= false and not (d.gone and state_of(e)[d.gone] == 1) then
+        if e:get_kind() == "monster" and e:is_alive() ~= false and e:is_hostile() ~= false and not bot.is_ignored(e:get_id()) and not (d.gone and state_of(e)[d.gone] == 1) then
             local p = ctx.act.position(e)
             local cell = p and spot(p, d.reach or 80)
             if cell and not (d.foot and not by_foot(ctx, cell)) then
@@ -790,18 +800,6 @@ function DO.seam(ctx, out, d, step)
     return false
 end
 
-function DO.hatch(ctx, out, d, step)
-    local goal = room_object(ctx, d[3])
-    if goal and core.nav.is_reachable({ x = goal.x, y = goal.y }, 25) == true then return false end
-    local best, bd = nil, HATCH_CELLS
-    for _, e in ipairs(listed("hatch:" .. d[2], { path_contains = d[2], max_distance = HATCH_CELLS })) do
-        local p = e:is_targetable() == true and not clicked_enough(ctx, e) and ctx.act.position(e)
-        local dist = p and spot(p, 12) and Move.dist(ctx.pos, p) or math.huge
-        if dist < bd then best, bd = e, dist end
-    end
-    return best ~= nil and add_use(ctx, out, best, "Clear the way")
-end
-
 function DO.pads(ctx, out, d, step)
     local here = Move.region(ctx.pos)
     if not here then return false end
@@ -818,6 +816,12 @@ function DO.pads(ctx, out, d, step)
         end
     end
     return false
+end
+
+function DO.place(ctx, out, d, step)
+    local cell = Move.dist(ctx.pos, d[2]) < PLACE_CELLS and spot(d[2], 15)
+    if not cell then return false end
+    return add_goto(ctx, out, "place:" .. d[2].x .. "," .. d[2].y, step.name, cell, BASE)
 end
 
 local LADDER = "Metadata/MiscellaneousObjects/Ladder"
@@ -947,6 +951,16 @@ function DO.room(ctx, out, d, step)
         return false
     end
     return go_once(ctx, out, "room:" .. d[2], step.name, cell, 8, ROOM_REST_MS)
+end
+
+function DO.doorstep(ctx, out, d, step)
+    local middle, outside = room_object(ctx, d[2]), room_object(ctx, d[3])
+    if not middle or not outside or spot(middle, 15) then return false end
+    local far = Move.dist(middle, outside)
+    if far <= d[4] then return false end
+    local k = d[4] / far
+    local cell = spot({ x = middle.x + (outside.x - middle.x) * k, y = middle.y + (outside.y - middle.y) * k }, 10)
+    return cell ~= nil and add_goto(ctx, out, "doorstep:" .. d[2], step.name, cell, BASE, 6)
 end
 
 local function out_of_reach(id)
@@ -1308,13 +1322,21 @@ function DO.boss_altar(ctx, out, d, step)
     return false
 end
 
+local function no_way_yet(ctx, out, first)
+    for i = first, #out do
+        local key = out[i].key
+        if not Tasks.blacklist[key] and ctx.now >= (Tasks.waiting[key] or 0) then return false end
+    end
+    return #out >= first
+end
+
 local function run_list(ctx, out, step, list)
     local any = false
     for _, d in ipairs(list or {}) do
-        local f = DO[d[1]]
+        local f, first = DO[d[1]], #out + 1
         if f and f(ctx, out, d, step) then
             any = true
-            if not step.all then return true end
+            if not step.all and not no_way_yet(ctx, out, first) then return true end
         end
     end
     return any
@@ -1639,6 +1661,7 @@ function M.leave_fight(ctx)
 end
 
 function M.need_town(ctx)
+    if ctx.area:get_id() == NO_PORTALS or act().town_flag and not S.flag(act().town_flag) then return nil end
     if dull_fight(ctx) then return M.STUCK_REASON end
     if need_town(ctx) then return "inventory full" end
     if Leveling.wants_town(ctx) then return Leveling.TOWN_REASON end
@@ -1764,6 +1787,8 @@ local function take_gift(ctx, step)
     return "taking " .. tostring(row.unique_name or row.name)
 end
 
+local take_reward
+
 function M.takeover(ctx)
     if not bot or not bot.story_on() then return nil end
     M.refresh(ctx.mcfg(M.id))
@@ -1777,7 +1802,9 @@ function M.takeover(ctx)
     end
     local gift = take_gift(ctx, step)
     if gift then return "running", gift end
-    local guided = Leveling.step(ctx)
+    local picking, picked = take_reward(ctx, step)
+    if picking then return "running", picked end
+    local guided = ctx.area:get_id() ~= NO_PORTALS and Leveling.step(ctx)
     if guided then return "running", guided end
     for _, f in ipairs({ put_down, equip_weapon }) do
         local busy, note = f(ctx)
@@ -1794,11 +1821,11 @@ local function leave_window(ctx)
     core.combat.stop_action({ queued = true })
 end
 
-local function take_reward(ctx, step)
+function take_reward(ctx, step)
     if core.game_ui.is_open("reward") ~= true then return false end
     local win = core.quests.get_reward_window()
     local items = win and win.items or {}
-    if not step.reward or win and (win.taken == true or #items == 0) then
+    if not step.reward and #items ~= 1 or win and (win.taken == true or #items == 0) then
         leave_window(ctx)
         return true, "closing the reward window"
     end
@@ -1814,10 +1841,12 @@ local function take_reward(ctx, step)
         end
         st.rewards += 1
         local wanted = type(step.reward) == "function" and step.reward(S) or nil
+        if wanted and #items == 1 and st.not_offered == wanted then wanted = nil end
         local choices = not wanted and core.quests.get_reward_choices() or {}
         local id = wanted or choices[1] and choices[1].id or items[1] and items[1].id
         local r, why
         if id and (wanted or st.rewards % 3 ~= 0) then r, why = core.quests.take_reward(id) else r, why = core.quests.take_all_rewards() end
+        if wanted then st.not_offered = not r and why == "no_such_choice" and wanted or nil end
         core.log("Bot: story: taking the reward " .. tostring(id) .. ": " .. (r and tostring(r.error or "sent") or tostring(why)))
     end
     return true, "taking the reward"
@@ -2110,12 +2139,16 @@ end
 local function leave_pocket(ctx, out)
     local pocket = st.pocket
     if pocket and Move.dist(ctx.pos, pocket) > POCKET_JUMP and ctx.now - pocket.at < POCKET_STEP_MS then
-        st.pocket, st.pocket_rest = nil, ctx.now + POCKET_REST_MS
+        st.pocket, st.pocket_until, st.pocket_rest = nil, nil, ctx.now + POCKET_REST_MS
         ctx.event("story: back out of the dead end")
         ctx.bot.by_id.clear.reset_explored()
         return false
     end
     if ctx.now < (st.pocket_rest or 0) then return false end
+    if st.pocket_until and ctx.now >= st.pocket_until then
+        st.pocket_until, st.pocket_rest = nil, ctx.now + POCKET_RETRY_MS
+        return false
+    end
     local best, bd = nil, POCKET_CELLS
     for _, e in ipairs(listed("doors out", { kind = "transition", max_distance = POCKET_CELLS })) do
         local t = e:is_targetable() == true and e:get_area_transition()
@@ -2125,6 +2158,7 @@ local function leave_pocket(ctx, out)
     end
     if not best or not add_use(ctx, out, best, "Leave the dead end") then return false end
     st.pocket = { x = ctx.pos.x, y = ctx.pos.y, at = ctx.now }
+    st.pocket_until = st.pocket_until or ctx.now + POCKET_LEAVE_MS
     return true
 end
 
@@ -2154,6 +2188,7 @@ function M.propose(ctx, out)
     st.sail = nil
     local first = #out + 1
     if in_passing(ctx, out) or levers(ctx, out) then return end
+    if st.pocket_until and leave_pocket(ctx, out) then return end
     local found
     if ctx.area:get_id() ~= step.area then
         found = go(ctx, out, step)
@@ -2162,8 +2197,8 @@ function M.propose(ctx, out)
     end
     found = hold(ctx, out, step, found)
     if found then hop(ctx, out, first) end
-    st.explore = not found
-    if st.explore and ctx.bot.by_id.clear.explore_exhausted() and ctx.now - st.reset_at > RESET_EXPLORE_MS then
+    st.explore = not found or no_way_yet(ctx, out, first)
+    if not found and ctx.bot.by_id.clear.explore_exhausted() and ctx.now - st.reset_at > RESET_EXPLORE_MS then
         st.reset_at, st.lost = ctx.now, step
         ctx.bot.by_id.clear.reset_explored()
         ctx.bot.door_search = true

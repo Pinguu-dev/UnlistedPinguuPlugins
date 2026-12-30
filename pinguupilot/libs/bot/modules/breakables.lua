@@ -195,18 +195,18 @@ local function skill_options(current)
 end
 
 local function skill_picker(mc)
-    kit.field("Breakable Skill", function()
+    kit.field("Skill", function()
         local ids, labels = skill_options(mc.skill)
         local index = 1
         for i, sid in ipairs(ids) do
             if sid == (mc.skill or "") then index = i end
         end
-        local ch, i = kit.dropdown("Breakable Skill##breakables_skill", labels, index)
+        local ch, i = kit.dropdown("Skill##breakables_skill", labels, index)
         if ch and ids[i] then
             mc.skill = ids[i]
             Store.touch()
         end
-    end, { detail = "The skill used on barrels, urns and other breakable objects" })
+    end, { detail = "What it breaks them with" })
 end
 
 return Pickup.module({
@@ -223,10 +223,12 @@ return Pickup.module({
     done_text = "broken",
     run = run,
     settings = function(mc, W)
-        W.number(mc, "range", "Range", { min = 5, max = 150, unit = "cells", detail = "How far from the bot breakable objects are looked for" })
         skill_picker(mc)
-        W.toggle(mc, "on_target", "Cast on target", "On: aim the skill at the object. Off: aim at its position")
-        W.number(mc, "cast_distance", "Cast distance", { min = 2, max = 80, unit = "cells", detail = "The bot walks this close before casting" })
-        W.toggle(mc, "walls", "Breakable walls", "Also break walls and other objects that change state when damaged")
+        W.number(mc, "range", "Within", { min = 5, max = 150, unit = "cells", detail = "Around the bot" })
+        W.toggle(mc, "walls", "Breakable walls too")
+        require("bot.parts").more("breakables", "Fine tuning", function()
+            W.number(mc, "cast_distance", "Walk this close first", { min = 2, max = 80, unit = "cells" })
+            W.toggle(mc, "on_target", "Aim at the object itself", "Off = aims at the ground there")
+        end)
     end,
 })

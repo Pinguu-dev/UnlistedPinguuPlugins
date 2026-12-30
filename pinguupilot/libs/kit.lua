@@ -2,6 +2,7 @@ local K = {}
 
 local real = core.ui.kit
 local MAX_WORDS = 20
+local LABEL_WIDTH = 280
 local NOTHING = function() end
 
 local run = nil
@@ -164,6 +165,13 @@ setmetatable(K, {
         return f
     end,
 })
+
+function K.field(label, body, opts)
+    if run then return dry.field(label, body, opts) end
+    opts = opts or {}
+    opts.label_width = opts.label_width or LABEL_WIDTH
+    return real.field(label, body, opts)
+end
 
 function K.running()
     return run ~= nil

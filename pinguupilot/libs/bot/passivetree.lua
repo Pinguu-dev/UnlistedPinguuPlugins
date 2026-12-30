@@ -72,6 +72,10 @@ local function load_classes(g)
     end
 end
 
+function T.same_start(a, b)
+    return graph ~= nil and graph.starts[a] ~= nil and graph.starts[a] == graph.starts[b]
+end
+
 function T.ready()
     return graph ~= nil
 end

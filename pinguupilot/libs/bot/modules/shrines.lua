@@ -1,6 +1,6 @@
 local Pickup = require("bot.pickup")
 
-local shrine_ids = nil
+local shrine_ids, shrine_names = nil, nil
 
 local function all_shrines()
     if shrine_ids then return shrine_ids end
@@ -16,6 +16,10 @@ local function all_shrines()
             end
         end
         table.sort(shrine_ids)
+    end
+    shrine_names = {}
+    for i, id in ipairs(shrine_ids) do
+        shrine_names[i] = id:gsub("(.)Shrine$", "%1"):gsub("_", " "):gsub("(%l)(%u)", "%1 %2"):gsub("(%a)(%d)", "%1 %2")
     end
     return shrine_ids
 end
@@ -84,11 +88,14 @@ return Pickup.module({
         return sh ~= nil and sh.available == false
     end,
     max_sends = 6,
+    calm = 4,
     settings = function(mc, W)
         local ids = all_shrines()
-        if #ids > 0 then
-            W.set(mc, "disabled", "Skip shrines", ids, "Shrine types the bot leaves alone")
-        end
-        W.text(mc, "skip_text", "Also skip (comma separated)", "Shrine ids or names, e.g. GoldShrine, Acceleration")
+        require("kit").reveal("shrine_list", #ids > 0, function()
+            require("bot.choices").named_set(mc, "disabled", "Leave these alone", ids, shrine_names, { placeholder = "None" })
+        end)
+        require("bot.parts").more("shrines", "Fine tuning", function()
+            W.text(mc, "skip_text", "Leave alone by name", "e.g. GoldShrine, Acceleration")
+        end)
     end,
 })

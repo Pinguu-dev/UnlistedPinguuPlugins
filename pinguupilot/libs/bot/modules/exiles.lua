@@ -316,7 +316,7 @@ function M.run(task, ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "spirits", "Escort tormented spirits", "Triggers a spirit and escorts it to the next rare or unique monster; rares near it are spared until it possesses one")
+    W.toggle(mc, "spirits", "Escort tormented spirits", "To the next rare or unique monster")
 end
 
 return M

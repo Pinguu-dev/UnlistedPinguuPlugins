@@ -11,6 +11,7 @@ local BLOCK_MS = 300000
 local PASSIVE_MS = 600
 local PLAN_MS = 700
 local SAFE_CELLS = 70
+local NO_STASH_MS = 8000
 local STASH_MS = 90000
 local ARRIVE_MS = 3000
 local ROWS_MS = 1500
@@ -190,7 +191,9 @@ local function uncut_tier(row, kind)
     local id = tostring(row.id or "")
     local base = UNCUT[kind]
     if id:sub(1, #base) ~= base then return nil end
-    return tonumber(id:sub(#base + 1))
+    local tier = id:sub(#base + 1)
+    if tier == "Quest" then return 1 end
+    return tonumber(tier:match("^Quest(%d+)$") or tier)
 end
 
 local known_needs, known_count = {}, 0
@@ -675,6 +678,7 @@ local function class_note(guide)
     if not guide.class then return nil end
     local ok, c = pcall(core.passives.get_class)
     if not ok or type(c) ~= "table" or not c.class then return nil end
+    if Tree.same_start(c.class, guide.class) then return nil end
     if c.class ~= guide.class then return "This guide is for the " .. guide.class .. ". For your " .. c.class .. " only the start of the passive tree is different" end
     return nil
 end
@@ -1038,7 +1042,15 @@ local function visit_stash(ctx, guide, stats, bag, gems, raw)
     end
     if ctx.now - v.since > STASH_MS then return finish("the stash took too long, going on") end
     local open, note = ctx.act.open_stash(ctx)
-    if not open then return note end
+    if not open then
+        if not tostring(note):find("no stash found", 1, true) then
+            v.missing = nil
+            return note
+        end
+        v.missing = v.missing or ctx.now
+        if ctx.now - v.missing > NO_STASH_MS then return finish("there is no stash here, going on") end
+        return note
+    end
     local Stash = ctx.bot.by_id.stash
     if not v.read then
         local all = Stash.stash_tabs()

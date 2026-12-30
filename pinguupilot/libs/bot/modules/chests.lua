@@ -72,8 +72,8 @@ return Pickup.module({
     finish_after_send = true,
     max_sends = 4,
     settings = function(mc, W)
-        W.choice(mc, "min_rarity", "Min chest rarity", RARITIES)
-        W.toggle(mc, "league_any", "League chests of any rarity", "Breach, Vaal, supply and Expedition chests")
-        W.number(mc, "radius", "Search radius", { min = 20, max = 200, unit = "cells" })
+        require("bot.choices").named(mc, "min_rarity", "Open chests from", RARITIES, W.RARITIES)
+        W.toggle(mc, "league_any", "Always open league chests", "Breach, Vaal, supply and Expedition")
+        W.number(mc, "radius", "Search within", { min = 20, max = 200, unit = "cells" })
     end,
 })

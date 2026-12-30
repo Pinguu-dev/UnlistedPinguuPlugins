@@ -104,9 +104,9 @@ return Pickup.module({
         return "running", "opening essence (" .. clicks .. " clicks)"
     end,
     settings = function(mc, W)
-        W.toggle(mc, "corrupt", "Corrupt essences", "Uses a Vaal Orb on the essence before opening it, whenever one is in the inventory")
-        if mc.corrupt then
-            W.number(mc, "keep", "Minimum Vaal Orbs to restock", { min = 0, max = 100, unit = "Vaal Orbs" })
-        end
+        W.toggle(mc, "corrupt", "Corrupt them first", "Uses a Vaal Orb if you have one")
+        require("kit").reveal("essence_corrupt", mc.corrupt == true, function()
+            W.number(mc, "keep", "Vaal Orbs to take along", { min = 0, max = 100, unit = "orbs", detail = "Refilled from your stash" })
+        end)
     end,
 })

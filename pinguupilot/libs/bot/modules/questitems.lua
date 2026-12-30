@@ -41,7 +41,7 @@ function M.run(ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "atlas_books", "Read Atlas skill books")
+    W.toggle(mc, "atlas_books", "Atlas books", "For points in the Atlas tree")
 end
 
 return M

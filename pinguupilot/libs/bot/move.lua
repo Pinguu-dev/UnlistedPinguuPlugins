@@ -13,6 +13,14 @@ local IDLE_REISSUE_MS = 400
 local SIDESTEP = 12
 local ROLL_AFTER_MS = 700
 local ROLL_GAP_MS = 1200
+local WALL_MARGIN = 5
+local ROUTE_MARGIN, ROUTE_REST_MS = 8, 15000
+local DANGER_COST = 50
+local GOAL_SLACK, GOAL_SLACK_MAX = 0.1, 40
+local KEEP_NEAR, KEEP_MS = 60, 2500
+local REPLAN_GAP_MS, DANGER_GAP_MS, LOOK_MS = 1000, 2000, 500
+local END_LEFT = 40
+local STALE_TRIES = 3
 
 local goal = nil
 local path = nil
@@ -388,7 +396,7 @@ local function hop_cell(hop)
     return { x = hop.x, y = hop.y, via = true, via_kind = "telepad", lands = hop.lands }
 end
 
-local PACE_MS, PACE_WALKED, PACE_WAYS = 15000, 400, 3
+local PACE_MS, PACE_WALKED = 15000, 400
 local PACE_FAR, PACE_CLOSER, PACE_SAME = 60, 15, 40
 local PACE_RATIO, PACE_WINDOW_MS = 3, 30000
 local STRAIGHT_MS = 30000
@@ -415,7 +423,7 @@ local function check_pace(now, pos, cell)
     if not pace.x1 then pace.x1, pace.x2, pace.y1, pace.y2 = pos.x, pos.x, pos.y, pos.y end
     pace.x1, pace.x2 = math.min(pace.x1, pos.x), math.max(pace.x2, pos.x)
     pace.y1, pace.y2 = math.min(pace.y1, pos.y), math.max(pace.y2, pos.y)
-    if now - pace.at < PACE_MS or pace.walked < PACE_WALKED or pace.ways < PACE_WAYS then return nil end
+    if now - pace.at < PACE_MS or pace.walked < PACE_WALKED then return nil end
     local dx, dy = pace.x2 - pace.x1, pace.y2 - pace.y1
     if pace.walked < PACE_RATIO * math.sqrt(dx * dx + dy * dy) then
         if now - pace.at > PACE_WINDOW_MS then pace.at, pace.walked, pace.ways, pace.x1 = now, 0, 0, nil end
@@ -442,9 +450,22 @@ local function goal_spot(to)
     return core.nav.find_walkable_cell(to.x, to.y, 30) or to
 end
 
-local function request_path(from, to, key, plain)
+local no_route_until = -math.huge
+local tally = { asked = {}, turned = 0, kept = 0 }
+
+local function same_ground(a, b)
+    local r = Move.region and Move.region(a)
+    return r ~= nil and r ~= 0 and r == Move.region(b)
+end
+
+local COMPARED = { moved = true, drift = true, danger = true }
+
+local function request_path(from, to, key, plain, reason)
     local started = core.get_update_time()
     if pace then pace.ways += 1 end
+    reason = reason or "stuck"
+    tally.asked[reason] = (tally.asked[reason] or 0) + 1
+    local old = goal and path and dist(goal, to) <= KEEP_NEAR and path or nil
     from = core.nav.find_walkable_cell(from.x, from.y, 10) or from
     local dest = goal_spot(to)
     local okH, hop = pcall(Stairs.next, from, dest, dead_links())
@@ -455,7 +476,7 @@ local function request_path(from, to, key, plain)
     if hop then
         local hj = nil
         if dist(from, hop) >= HOP_REACHED then
-            hj = core.nav.find_path_job({ x = from.x, y = from.y }, { x = hop.x, y = hop.y }, { replaces = job, soft_margin = WALL_MARGIN, avoid_danger = avoiding() and { cost = 3000 } or nil })
+            hj = core.nav.find_path_job({ x = from.x, y = from.y }, { x = hop.x, y = hop.y }, { replaces = job, soft_margin = WALL_MARGIN, avoid_danger = avoiding() and { cost = DANGER_COST } or nil })
             hop = hj and hop
         elseif job then
             pcall(job.cancel, job)
@@ -463,10 +484,10 @@ local function request_path(from, to, key, plain)
         if hop then
             job = hj
             if not goal or goal.key ~= key then Move.wait_since = nil end
-            goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, hop = hop, sync_tried = true }
+            goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, hop = hop, sync_tried = true, asked_at = started, reason = reason }
             waypoint = nil
-            path = not hj and { hop_cell(hop) } or nil
-            if path then
+            path = not hj and { hop_cell(hop) } or old
+            if not hj then
                 Move.path = path
                 Move.progress = 1
             end
@@ -475,7 +496,7 @@ local function request_path(from, to, key, plain)
     end
     local opts = { replaces = job, soft_margin = WALL_MARGIN, blocked = dead_links() }
     if stuck_level > 0 and not plain then opts.live_blockers = true end
-    if avoiding() then opts.avoid_danger = { cost = 3000 } end
+    if avoiding() then opts.avoid_danger = { cost = DANGER_COST } end
     local kept = false
     if not plain then opts.blocked, kept = shut_away(from, dest, opts.blocked) end
     local around = not plain and walls_between(from, dest)
@@ -483,6 +504,11 @@ local function request_path(from, to, key, plain)
     if around then
         j, why = core.nav.find_path_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, { replaces = job, soft_margin = WALL_MARGIN, blocked = around, avoid_danger = opts.avoid_danger, max_expanded = 400000 })
         around = j ~= nil
+    end
+    local route = false
+    if not j and not plain and started >= no_route_until and same_ground(from, dest) then
+        j = core.nav.find_route_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, { replaces = job, margin = ROUTE_MARGIN, blocked = opts.blocked, live_blockers = opts.live_blockers, avoid_danger = opts.avoid_danger })
+        route = j ~= nil
     end
     if not j then j, why = core.nav.find_way_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, opts) end
     if not j and opts.avoid_danger then
@@ -533,15 +559,30 @@ local function request_path(from, to, key, plain)
     end
     job = j
     if not goal or goal.key ~= key then Move.wait_since = nil end
-    goal = { x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, live = opts.live_blockers or kept, kept = kept, around = around or nil }
-    path, waypoint = nil, nil
+    goal = {
+        x = to.x, y = to.y, key = key, from = { x = from.x, y = from.y }, dest = dest, live = opts.live_blockers or kept, kept = kept, around = around or nil,
+        route = route, asked_at = started, reason = reason, compare = old ~= nil and COMPARED[reason] == true,
+    }
+    path = old
+    if not old then waypoint = nil end
     return true
 end
+
+local ROUTE_STEP = 2
 
 local function cells_of(res)
     local cells = {}
     if not res.legs then
-        for _, c in ipairs(res) do cells[#cells + 1] = { x = c.x, y = c.y } end
+        local prev = nil
+        for _, c in ipairs(res) do
+            local gap = prev and dist(prev, c) or 0
+            for i = 1, math.ceil(gap / ROUTE_STEP) - 1 do
+                local k = i * ROUTE_STEP / gap
+                cells[#cells + 1] = { x = math.floor(prev.x + (c.x - prev.x) * k + 0.5), y = math.floor(prev.y + (c.y - prev.y) * k + 0.5) }
+            end
+            cells[#cells + 1] = { x = math.floor(c.x + 0.5), y = math.floor(c.y + 0.5) }
+            prev = c
+        end
         return cells
     end
     for _, leg in ipairs(res.legs) do
@@ -551,6 +592,74 @@ local function cells_of(res)
         end
     end
     return cells
+end
+
+local line_of = nil
+local TURN_AHEAD, REJOIN = 25, 10
+local TURN_GAIN, TURN_MIN = 0.75, 15
+local DODGE_LOSS, DODGE_MIN = 1.5, 60
+
+local function measure(pos, cells)
+    local first, off = 1, math.huge
+    for i, c in ipairs(cells) do
+        if c.via then return nil end
+        local d = dist(pos, c)
+        if d < off then first, off = i, d end
+    end
+    local left, ahead = off, nil
+    for i = first, #cells - 1 do
+        left += dist(cells[i], cells[i + 1])
+        if not ahead and left - off >= TURN_AHEAD then ahead = cells[i + 1] end
+    end
+    return { left = left, off = off, near = cells[first], ahead = ahead or cells[#cells], last = cells[#cells] }
+end
+
+local function turns_back(pos, a, b)
+    return (a.ahead.x - pos.x) * (b.ahead.x - pos.x) + (a.ahead.y - pos.y) * (b.ahead.y - pos.y) < 0
+end
+
+local function stays_on(pos, cells)
+    local a, b = measure(pos, path), measure(pos, cells)
+    if not a or not b or not turns_back(pos, a, b) then return false end
+    local joined = a.off <= REJOIN or line_of(pos, a.near)
+    local rest = a.left + dist(a.last, b.last)
+    if goal.compare and joined then
+        if goal.reason == "danger" then
+            if b.left > rest * DODGE_LOSS + DODGE_MIN then return true end
+        elseif b.left >= rest * TURN_GAIN - TURN_MIN then
+            return true
+        end
+    end
+    tally.turned += 1
+    return false
+end
+
+local function use_path(cells)
+    job = nil
+    local me = path and core.object_manager.get_local_player()
+    local pos = me and me:get_position()
+    if pos and stays_on(pos, cells) then
+        tally.kept += 1
+        goal.kept_old = true
+        return
+    end
+    path = cells
+    Move.path = cells
+    Move.progress = 1
+    waypoint = nil
+end
+
+function Move.report()
+    local parts, total = {}, 0
+    for reason, n in pairs(tally.asked) do
+        parts[#parts + 1] = n .. " " .. reason
+        total += n
+    end
+    if total > 0 then
+        table.sort(parts)
+        core.log(string.format("Bot: walking here: %d ways planned (%s), turned around %d times, kept its way %d times", total, table.concat(parts, ", "), tally.turned, tally.kept))
+    end
+    tally = { asked = {}, turned = 0, kept = 0 }
 end
 
 local function sync_path(from)
@@ -614,27 +723,34 @@ local function poll_path()
     Move.job_why = why
     if type(res) == "table" and (res.legs or res[1]) then
         local cells = cells_of(res)
-        job = nil
         if #cells == 0 then
-            path = nil
+            job, path = nil, nil
             goal.failed = "empty_path"
             return
         end
         if goal and goal.hop then cells[#cells + 1] = hop_cell(goal.hop) end
-        path = cells
-        Move.path = cells
-        Move.progress = 1
-    elseif why and why ~= "pending" then
+        use_path(cells)
+    elseif why and why ~= "pending" and why ~= "busy" then
         job = nil
-        path = nil
         local w = tostring(why)
-        if goal and (w == "stale" or w == "cancelled") and (goal.stale_retries or 0) < 3 then
+        if goal and (w == "stale" or w == "cancelled") and (goal.stale_retries or 0) < STALE_TRIES then
             local n = (goal.stale_retries or 0) + 1
-            local ok = request_path(goal.from or goal, goal, goal.key)
+            local me = core.object_manager.get_local_player()
+            local ok = request_path(me and me:get_position() or goal.from or goal, goal, goal.key, nil, goal.reason)
             if ok and goal then goal.stale_retries = n end
             Move.status = "path went stale, searching again"
             return
         end
+        if goal and path and (w == "stale" or w == "cancelled") then
+            goal.kept_old = true
+            return
+        end
+        if goal and goal.route then
+            no_route_until = core.get_update_time() + ROUTE_REST_MS
+            core.log("Bot: no walking route (" .. w .. "), using the plain search")
+            if request_path(goal.from or goal, goal, goal.key, nil, goal.reason) then return end
+        end
+        path = nil
         if goal and goal.around and w ~= "stale" and w ~= "cancelled" then
             walls.list = {}
             core.log("Bot: there is no way around (" .. w .. "), trying straight on again")
@@ -654,7 +770,7 @@ local function poll_path()
             local j = core.nav.find_way_job({ x = from.x, y = from.y }, { x = dest.x, y = dest.y }, {})
             if j then
                 job = j
-                goal = { x = g.x, y = g.y, key = g.key, from = { x = from.x, y = from.y }, dest = { x = dest.x, y = dest.y }, retried = true }
+                goal = { x = g.x, y = g.y, key = g.key, from = { x = from.x, y = from.y }, dest = { x = dest.x, y = dest.y }, retried = true, asked_at = core.get_update_time(), reason = g.reason }
                 Move.status = "retrying the path (" .. w .. ")"
                 return
             end
@@ -719,8 +835,6 @@ local function segment_nearest(pos)
     return best, bd
 end
 
-local line_of = nil
-
 local function lookahead(pos, range)
     local start = segment_nearest(pos)
     local pick = #path
@@ -748,8 +862,8 @@ local CREEP_FAR = 30
 local creep = nil
 
 local function check_creep(ctx, now, pos, cell, key)
-    if not creep or creep.key ~= key or dist(pos, creep) >= CREEP_CELLS or dist(pos, cell) < CREEP_FAR or now - creep.seen > 2000 then
-        creep = { key = key, x = pos.x, y = pos.y, at = now, seen = now, level = 0 }
+    if not creep or creep.key ~= key and dist(creep.goal, cell) > NEW_LEG or dist(pos, creep) >= CREEP_CELLS or dist(pos, cell) < CREEP_FAR or now - creep.seen > 2000 then
+        creep = { key = key, goal = { x = cell.x, y = cell.y }, x = pos.x, y = pos.y, at = now, seen = now, level = 0 }
         return nil
     end
     creep.seen = now
@@ -829,7 +943,6 @@ local SPRINT_KEEP_RANGE = 45
 local SPRINT_AHEAD = 10
 local SPRINT_TURN = 0.5
 local SPRINT_STEER_MS = 400
-local WALL_MARGIN = 5
 
 local function path_left(pos)
     if not path or #path == 0 then return nil end
@@ -855,6 +968,65 @@ local blink_look = -math.huge
 local function high_danger(cell)
     local okG, g = pcall(core.nav.get_danger, { x = math.floor(cell.x), y = math.floor(cell.y) })
     return okG and type(g) == "table" and g.high == true
+end
+
+local BLOCK_AHEAD, BLOCK_STEP = 150, 3
+local DANGER_NEAR, DANGER_AHEAD, DANGER_STEP = 8, 45, 6
+local look = { at = -math.huge, stamp = nil, area = nil }
+
+local function cells_ahead(pos, limit, step, visit)
+    local first = segment_nearest(pos)
+    local walked, checked = 0, step
+    for i = first, #path do
+        local c = path[i]
+        if c.via then return false end
+        if i > first then
+            local d = dist(path[i - 1], c)
+            walked += d
+            checked += d
+        end
+        if walked > limit then return false end
+        if checked >= step then
+            checked = 0
+            if visit(c, walked) then return true end
+        end
+    end
+    return false
+end
+
+local function ground_changed(ctx)
+    local area = ctx.area
+    if not area then return false end
+    local okI, id = pcall(area.get_id, area)
+    local okS, stamp = pcall(area.get_terrain_stamp, area)
+    if not okI or not okS or not stamp then return false end
+    local changed = look.area == id and look.stamp ~= nil and look.stamp ~= stamp
+    look.area, look.stamp = id, stamp
+    return changed
+end
+
+local function path_trouble(ctx, now, pos)
+    if now - look.at < LOOK_MS then return nil end
+    look.at = now
+    if ground_changed(ctx) then
+        local okT, t = pcall(ctx.area.get_terrain, ctx.area)
+        if okT and type(t) == "table" and cells_ahead(pos, BLOCK_AHEAD, BLOCK_STEP, function(c) return t.is_walkable(c.x, c.y) == false end) then return "blocked" end
+    end
+    if avoiding() and now - goal.asked_at >= DANGER_GAP_MS
+        and cells_ahead(pos, DANGER_AHEAD, DANGER_STEP, function(c, walked) return walked >= DANGER_NEAR and high_danger(c) end) then
+        return "danger"
+    end
+    return nil
+end
+
+local function replan_reason(ctx, now, pos, cell, key)
+    if not goal then return "new" end
+    local slack = goal.key == key and math.clamp(dist(pos, cell) * GOAL_SLACK, REPATH_GOAL_SHIFT, GOAL_SLACK_MAX) or REPATH_GOAL_SHIFT
+    if dist(goal, cell) > slack then return dist(goal, cell) <= KEEP_NEAR and "moved" or "new" end
+    if not path or job or now - goal.asked_at < REPLAN_GAP_MS then return nil end
+    if select(2, segment_nearest(pos)) > REPATH_DRIFT then return "drift" end
+    if goal.kept_old and path_left(pos) < END_LEFT then return "end" end
+    return path_trouble(ctx, now, pos)
 end
 
 local function landing(pos, toward, hop)
@@ -1128,7 +1300,7 @@ function Move.to(ctx, cell, key, opts)
         if opts.circle then Move.circle(ctx, cell, near) end
         return "arrived"
     end
-    if goal and goal.key == key and goal.dest and dist(goal, cell) <= REPATH_GOAL_SHIFT and dist(goal.dest, cell) > near and dist(pos, goal.dest) <= math.max(near, 6) then
+    if goal and goal.dest and dist(goal, cell) <= REPATH_GOAL_SHIFT and dist(goal.dest, cell) > near and dist(pos, goal.dest) <= math.max(near, 6) then
         Move.status = "arrived (closest walkable spot)"
         return "arrived"
     end
@@ -1144,7 +1316,10 @@ function Move.to(ctx, cell, key, opts)
         Move.status = "waiting for the cast"
         return "moving"
     end
-    if not goal or goal.key ~= key or dist(goal, cell) > REPATH_GOAL_SHIFT or (path and select(2, segment_nearest(pos)) > REPATH_DRIFT) then
+    local reason = replan_reason(ctx, now, pos, cell, key)
+    if not reason then
+        goal.key = key
+    else
         local rq = Move.requests
         if not rq or rq.key ~= key or now - rq.at > 5000 then
             rq = { key = key, at = now, n = 0 }
@@ -1157,7 +1332,7 @@ function Move.to(ctx, cell, key, opts)
                 path and string.format("%.0f", select(2, segment_nearest(pos))) or "-",
                 path and path[1] and (#path .. " cells, first " .. path[1].x .. "," .. path[1].y .. (path[1].via and " via" or "")) or "-"))
         end
-        local ok, why = request_path(pos, cell, key)
+        local ok, why = request_path(pos, cell, key, nil, reason)
         if not ok then
             Move.status = "path refused: " .. tostring(why)
             if why == "busy" or tostring(why):find("^loading") then
@@ -1181,6 +1356,10 @@ function Move.to(ctx, cell, key, opts)
         local why = goal.failed
         goal = nil
         return "fail", "no path (" .. tostring(why) .. ")"
+    end
+    if job and path and now - goal.asked_at > (goal.around and WALL_SEARCH_MS or KEEP_MS) then
+        path = nil
+        Move.wait_since = goal.asked_at
     end
     if not path then
         if anchor then anchor.at = now end
@@ -1211,7 +1390,13 @@ function Move.to(ctx, cell, key, opts)
         return "moving"
     end
     Move.wait_since = nil
-    local stuck = check_creep(ctx, now, pos, cell, key) or check_stuck(now, pos)
+    local stuck = nil
+    if job and goal.reason == "stuck" then
+        if anchor then anchor.at = now end
+        if creep then creep.seen = now end
+    else
+        stuck = check_creep(ctx, now, pos, cell, key) or check_stuck(now, pos)
+    end
     if stuck == "stuck" then
         Move.reset()
         return "fail", "stuck"
@@ -1303,7 +1488,7 @@ function Move.to(ctx, cell, key, opts)
     local moving = last_pos ~= nil and dist(pos, last_pos) > 0.15
     last_pos = { x = pos.x, y = pos.y }
     local to_goal = dist(pos, cell)
-    if not rolls or rolls.key ~= key or dist(rolls.cell, cell) > NEW_LEG or (rolls.pos and dist(rolls.pos, pos) > NEW_LEG) then
+    if not rolls or dist(rolls.cell, cell) > NEW_LEG or (rolls.pos and dist(rolls.pos, pos) > NEW_LEG) then
         rolls = { key = key, n = 0, best = to_goal, cell = { x = cell.x, y = cell.y } }
     end
     if to_goal < rolls.best - 6 then
@@ -1487,6 +1672,7 @@ function Move.update_door_links(ctx)
     local aid = ctx.area:get_id()
     if doors.area ~= aid then
         core.nav.clear_offmesh_connections()
+        Move.report()
         doors = { at = ctx.now, links = {}, area = aid }
         shut = { list = {}, seen = {}, ignore_until = -math.huge }
     end

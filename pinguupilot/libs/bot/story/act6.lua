@@ -50,7 +50,8 @@ local function boss(ao, area, icon)
 end
 
 local ORIANA = room("6_5", "GardenInverseFade")
-local HOLES = { { x = 1871, y = 2084 }, { x = 2895, y = 1547 }, { x = 6008, y = 856 } }
+local HOLES = { { x = 1871, y = 2084 }, { x = 2895, y = 1547 }, { x = 6008, y = 856 }, { x = 7692, y = 1466 } }
+local EDGE, SPHINX = { x = 10098, y = 1205 }, { x = 9316, y = 1388 }
 
 local function stage(name, area, min, does, more)
     local step = { name = name, area = area, quest = MAIN, min = min, does = does }
@@ -125,7 +126,7 @@ for _, d in ipairs({
         for k, v in pairs(more or {}) do step[k] = v end
         add(step)
     end
-    dream("Find " .. d.who .. " in the dream", 7, { { "near", cocoon, near = 6 }, room(d.key, d.cocoon), { "icon", "G" .. d.key .. "_BossActive" } })
+    dream("Find " .. d.who .. " in the dream", 7, { { "fight", MON .. d.ao }, { "near", cocoon, near = 6 }, room(d.key, d.cocoon), { "icon", "G" .. d.key .. "_BossActive" } })
     dream("Speak to the Hooded One in " .. d.who .. "'s Dream", 6, { { "click", NPC .. "HoodedMentorCocoon" }, { "person", "The Hooded One" }, { "click", cocoon }, { "near", cocoon, near = 6 }, room(d.key, d.cocoon) })
     dream("Reach " .. d.who .. "'s nightmare", 4, { { "click", cocoon }, boss(d.ao, d.key, "G" .. d.key .. "_BossActive") })
     dream("Defeat " .. d.who .. "'s nightmare", 3, { boss(d.ao, d.key, "G" .. d.key .. "_BossActive") })
@@ -136,12 +137,13 @@ for _, d in ipairs({
         local order = S.quest(d.quest)
         return dreams_open(S) and order ~= nil and order <= 5 and order >= 3
     end
-    table.insert(steps, #steps - 3, patient(d.extra, 180000))
+    table.insert(d.extra.does, 1, { "fight", MON .. d.ao })
+    table.insert(steps, #steps - 3, patient(d.extra, 480000))
     if d.area == "G6_2" then
         table.insert(steps, #steps - 3, patient({
             name = "Kaladi's gift", area = d.area, flag = "G6_2UniqueGiftTaken", option = "kaladi", gift = true, when = d.extra.when,
-            does = { { "talk", NPC .. "WaterPriestess", "Take Gift" }, { "icon", "G6_2_WaterPriestessActive" }, room("6_2", "WaterfallRoomMinimapIcon") },
-        }, 180000))
+            does = { { "fight", MON .. d.ao }, { "talk", NPC .. "WaterPriestess", "Take Gift" }, { "icon", "G6_2_WaterPriestessActive" }, room("6_2", "WaterfallRoomMinimapIcon") },
+        }, 480000))
     end
 end
 
@@ -159,10 +161,10 @@ for _, step in ipairs({
     }, 60000),
     stage("Enter the Domain of the Beast", "G6_6_1", 14, {}),
     stage("Cross the Domain of the Beast", "G6_6_2", 12, { { "click", OBJ .. "6_6_1/Objects/NexusDoor" } }),
-    stage("Find the Beast", "G6_6_2", 11, { { "pads", HOLES }, { "click", OBJ .. "6_6_2/Objects/BeastArenaDoor" }, { "fight", MON .. "TheBeast/Phase1/BeastLeviathan.ao" }, { "icon", "G6_6_2_BossActive" }, room("6_6_2", "BeastArenaDoor"), room("6_6_2", "BossRoomMinimapIcon") }),
+    stage("Find the Beast", "G6_6_2", 11, { { "click", OBJ .. "6_6_2/Objects/BeastArenaDoor" }, { "pads", HOLES }, { "fight", MON .. "TheBeast/Phase3/TheBeastNervousSystem.ao" }, { "fight", MON .. "TheBeast/Phase2/BeastSphinx.ao" }, { "fight", MON .. "TheBeast/Phase1/BeastLeviathan.ao" }, { "place", SPHINX }, { "place", EDGE }, { "icon", "G6_6_2_BossActive" }, room("6_6_2", "BeastArenaDoor"), room("6_6_2", "BossRoomMinimapIcon") }),
     stage("Defeat the Beast", "G6_6_2", 10, {
         { "fight", MON .. "TheBeast/Phase3/TheBeastNervousSystem.ao" }, { "fight", MON .. "TheBeast/Phase2/BeastSphinx.ao" }, { "fight", MON .. "TheBeast/Phase1/BeastLeviathan.ao" },
-        { "pads", HOLES }, { "click", OBJ .. "6_6_2/Objects/BeastArenaDoor" }, { "icon", "G6_6_2_BossActive" }, room("6_6_2", "BossRoomMinimapIcon"),
+        { "click", OBJ .. "6_6_2/Objects/BeastArenaDoor" }, { "pads", HOLES }, { "place", SPHINX }, { "place", EDGE }, { "icon", "G6_6_2_BossActive" }, room("6_6_2", "BossRoomMinimapIcon"),
     }),
     stage("Watch the Hooded One", "G6_6_2", 9, { { "talk", NPC .. "HoodedMentorTheBeastSummon", "Freedom" }, { "click", SUMMON }, { "near", NPC .. "HoodedMentorTheBeastSummon" }, { "near", NPC .. "HoodedMentorTheBeastPhase2" }, room("6_6_2", "BossRoomMinimapIcon") }),
     patient({

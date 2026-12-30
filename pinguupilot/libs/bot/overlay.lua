@@ -1,5 +1,6 @@
 local Bot = require("bot.init")
 local Store = require("bot.store")
+local King = require("bot.king")
 local Tasks = require("bot.tasks")
 local Move = require("bot.move")
 local Atlas = require("bot.atlas")
@@ -484,7 +485,7 @@ function O.render(theme)
         end
     end
     if not full then return end
-    local device = Store.module("device")
+    local device = King.mcfg("device")
     if device.strategy == Atlas.HIDEOUT_HUNTER and device.hideout_overlay ~= false then
         panel:separator()
         HuntView.draw(panel, theme, Bot, device)

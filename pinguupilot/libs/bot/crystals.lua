@@ -34,7 +34,11 @@ local function check(c)
     local m = c.monster and core.object_manager.get_entity(c.monster)
     if not m then return end
     local immune = m:cannot_be_damaged()
-    if immune == false then c.opened = true end
+    if immune == false then
+        c.opened = true
+    elseif immune == true and not c.released then
+        c.opened = false
+    end
     c.fight = c.opened == true and immune == false and m:is_alive() ~= false and m:is_hostile() == true
     if c.fight then c.monster_at = m:get_position() or c.monster_at end
 end

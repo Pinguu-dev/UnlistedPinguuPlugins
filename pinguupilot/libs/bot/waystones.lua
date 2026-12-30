@@ -403,15 +403,7 @@ end
 
 W.ANY_WAYSTONE = { name = "Any Waystone", tiers = "1-16", rarity = "normal", required = "", blacklist = "", preroll = false, exalt = false, exalt_max = 6, vaal = false, omen_rolling = false, omens = "", prefer = "highest", keep = false }
 
-local function copy(v)
-    if type(v) ~= "table" then return v end
-    local out = {}
-    for k, x in pairs(v) do out[k] = copy(x) end
-    return out
-end
-
 function W.attempted_list(mc)
-    if type(mc.attempted_specs) ~= "table" then mc.attempted_specs = { copy(W.ANY_WAYSTONE) } end
     return mc.attempted_specs
 end
 
@@ -469,6 +461,20 @@ end
 
 W.TABLET_CLASS = "TowerAugmentation"
 W.TABLET_MAX_RARE_MODS = 4
+
+function W.tablet_slot(t)
+    if t.take == "unique" then
+        local names = t.unique or ""
+        return {
+            enabled = t.enabled == true and #W.words(names) > 0, contains = names, type = "Any", blacklist = "",
+            optional = t.optional ~= false, roll = false, regal = "off",
+        }
+    end
+    return {
+        enabled = t.enabled == true, contains = t.contains or "", type = t.type or "Any", blacklist = t.blacklist or "",
+        optional = t.optional ~= false, roll = t.roll ~= false, regal = t.regal or "off",
+    }
+end
 
 local function tablet_text(row)
     local parts = { tostring(row.name or ""), tostring(row.unique_name or ""), tostring(Items.base_name(row) or "") }
@@ -641,8 +647,8 @@ function W.tablet_choices(slots, usable, tower_rows, main_rows, stash_list, exal
             if used >= slot_count then
                 closed[index] = true
             else
-                used += 1
                 local choice = W.tablet_choose(slot, { tower, main, stash }, reserved, exalt_mode)
+                if choice or not slot.yields then used += 1 end
                 if choice then
                     reserved[choice.candidate] = true
                     choices[index] = choice

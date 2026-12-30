@@ -1,5 +1,6 @@
 local Items = require("bot.items")
 local Store = require("bot.store")
+local King = require("bot.king")
 local Stash = require("bot.modules.stash")
 local W = require("bot.waystones")
 local Lock = require("bot.baglock")
@@ -36,7 +37,11 @@ function M.on_area()
 end
 
 local function device_cfg()
-    return Store.module("device")
+    return King.mcfg("device")
+end
+
+local function spec_keeping(dm, row)
+    return (W.first_match(W.all_specs(dm), W.facts(row), W.words(dm.global_blacklist)))
 end
 
 local function waystone_tier(row)
@@ -50,8 +55,9 @@ local function waystone_candidate(row)
     if not waystone_tier(row) then return false, "Not T1-T" .. MAX_REFORGE_TIER end
     if row.corrupted == true then return false, "Corrupted" end
     if row.rarity == "unique" then return false, "Unique" end
-    local dm = device_cfg()
-    local index = W.first_match(W.all_specs(dm), W.facts(row), W.words(dm.global_blacklist))
+    local dm, own = device_cfg(), Store.module("device")
+    local index = spec_keeping(dm, row)
+    if index == nil and dm ~= own then index = spec_keeping(own, row) end
     if index ~= nil then return false, "Kept by spec #" .. index end
     return true, "Reforge"
 end
@@ -66,14 +72,13 @@ end
 
 local function tablet_kept_by(row)
     local mc = device_cfg()
+    if King.active() and W.tablet_matches({ contains = "", type = "Ritual", blacklist = "" }, row) then return "Ritual" end
     if mc.strategy == "Breach Farmer" and mc.breach_tablets ~= false and W.tablet_matches({ contains = "", type = "Breach", blacklist = "" }, row) then return "Breach" end
     if mc.strategy == "Abyss Farmer" and mc.abyss_tablets ~= false and W.tablet_matches({ contains = "", type = "Abyss", blacklist = "" }, row) then return "Abyss" end
     for _, list in ipairs({ mc.tablets or {}, mc.exp_way_own == true and mc.exp_way_tablets or {}, mc.exp_grand_own == true and mc.exp_grand_tablets or {} }) do
         for index, t in ipairs(list) do
-            if t.enabled == true then
-                local slot = { enabled = true, contains = t.contains or "", type = t.type or "Any", blacklist = t.blacklist or "" }
-                if W.tablet_matches(slot, row) then return index end
-            end
+            local slot = W.tablet_slot(t)
+            if slot.enabled and W.tablet_matches(slot, row) then return index end
         end
     end
     return nil
@@ -505,9 +510,11 @@ function M.run(ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "waystones", "Reforge waystones", "T1-T" .. MAX_REFORGE_TIER .. ", not corrupted, not unique, matched by none of your waystone specs")
-    W.toggle(mc, "tablets", "Reforge tablets", "Magic or rare, identified, not corrupted, matched by none of your tablet slots")
-    W.number(mc, "keep_at_least", "Keep at least", { min = 0, max = 500, detail = "Of each type in the stash tabs of the Map Device" })
+    W.toggle(mc, "waystones", "Waystones", "Up to tier " .. MAX_REFORGE_TIER .. ", only those you never run")
+    W.toggle(mc, "tablets", "Tablets", "Only those that fit none of your rules")
+    W.number(mc, "keep_at_least", "Keep at least", { min = 0, max = 500, detail = "Of each kind in your stash" })
+    require("kit").space(8)
+    require("bot.parts").link("Where they are taken from", "Your tabs for waystones and tablets", "stash")
 end
 
 return M

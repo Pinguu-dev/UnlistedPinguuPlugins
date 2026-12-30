@@ -122,7 +122,13 @@ end
 
 local rung = {}
 
-local function bells_done()
+local function bells_done(S)
+    if (S.quest(MAIN) or 99) <= 4 then return true end
+    local told = 0
+    for _, bell in ipairs({ "Chance", "Alchemy", "Regal" }) do
+        if S.flag("Act5NobleTerraces" .. bell .. "BellUsed") then told += 1 end
+    end
+    if told == 3 then return true end
     for _, e in ipairs(core.object_manager.get_entities({ path_contains = "5_15/Objects/Bell", max_distance = 150 }) or {}) do
         local bell = tostring(e:get_path()):match("/Bell(%u%l+)$")
         local states = bell and e:get_state_machine()
@@ -164,6 +170,26 @@ end
 local function den_known(S)
     return S.flag("Visited-G5_4") or S.flag("ReadEstatesBedroomBook") or S.flag("DenOfPleasureSecretEntranceOpened")
 end
+
+local COVER_CELLS, COVER_MS = 9, 12000
+local cover = { id = nil, till = 0 }
+
+A.moves = {
+    G5_13 = function(lib)
+        local shield = lib.objects(MON .. "EssiePaulius/Objects/NukeOfTheGodsShield")[1]
+        local boss = shield and lib.model(MON .. "EssiePaulius/KnightPaulius.ao")[1]
+        if not boss or boss:is_targetable() == true then return nil end
+        local now, s, b = core.get_update_time(), lib.position(shield), lib.position(boss)
+        if cover.id ~= shield:get_id() then cover.id, cover.till = shield:get_id(), now + COVER_MS end
+        local far = s and b and lib.dist(s, b) or 0
+        if far < 1 or now >= cover.till then return nil end
+        local k = COVER_CELLS / far
+        local cell = { x = math.floor(s.x + (s.x - b.x) * k + 0.5), y = math.floor(s.y + (s.y - b.y) * k + 0.5) }
+        return lib.reachable(cell) and cell or s, "hiding behind the shield of Paulius"
+    end,
+}
+
+local GENERALS = MON .. "TwilightOrder/"
 
 A.steps = {
     stage("Speak to the Hooded One in the harbour", "G5_1", 72, { { "talk", NPC .. "HoodedMentorHarbour", "Corruption" }, room("5_1", "WharfArrivalAudioEvent") }),
@@ -220,7 +246,7 @@ A.steps = {
     patient({
         name = "Find the Den of Pleasure", area = "G5_10", when = book_open, option = "den",
         does = { { "click", OBJ .. "5_10/Objects/Landmark_BedroomBook" }, room("5_10", "Landmark_BedroomBook"), room("5_10", "DenOfPleasureTransition"), { "click", OBJ .. "5_10/Objects/DenOfPleasureTransition" } },
-    }, 420000),
+    }, 1200000),
     {
         name = "Defeat Armando", area = "G5_4", quest = DEN, min = 1, when = den_known, option = "den", use = QUEST .. "DwarvenPipeBossSkillBook",
         does = { { "loot", QUEST .. "DwarvenPipeBossSkillBook" }, boss("DwarvenPipeCaster/DwarvenPipeCaster.ao", "5_4", "G5_4_BossActive") },
@@ -237,7 +263,7 @@ A.steps = {
     patient({
         name = "Read the Twilight Doctrine", area = "G5_13", flag = "Act5CradleLibraryScrollUsed", option = "doctrine", when = function(S) return (S.quest(MAIN) or 0) >= 24 end, use = QUEST .. "CradleScroll",
         does = { { "loot", QUEST .. "CradleScroll" }, { "click", OBJ .. "5_13/Objects/LibraryScrollChest" }, { "icon", "G5_13_LibraryActive" }, room("5_13", "LibraryScrollChest") },
-    }, 240000),
+    }, 600000),
     stage("Find the Choosing Ceremony", "G5_13", 22, { { "near", SARCOPHAGUS, near = 5 }, { "icon", "G5_13_BossActive" }, room("5_13", "CradleSarcophagus"), room("5_13", "BossRoomMinimapIcon"), { "stairs" } }),
     stage("Speak to Essie", "G5_13", 21, { { "click", MON .. "EssiePaulius/EssiePaulius_Essie", true }, { "near", SARCOPHAGUS, near = 5 }, room("5_13", "CradleSarcophagus") }),
     stage("Defeat Paulius", "G5_13", 20, { boss("EssiePaulius/KnightPaulius.ao", "5_13", "G5_13_BossActive") }),
@@ -255,7 +281,7 @@ A.steps = {
     }, 420000),
     stage("Open the Sea Gate", "G5_15", 6, { { "click", OBJ .. "5_15/Objects/SeaGateLever" }, room("5_15", "SeaGateLever") }),
     stage("Speak to the Hooded One in the square", "G5_16", 4, { { "talk", NPC .. "HoodedMentorSquare", "Facing the Beast" }, { "click", ELWYN .. "ElwynianSquare" }, room("5_16", "HoodedOne") }),
-    stage("Defeat Lumerius", "G5_16", 2, { boss("Domerius/Domerius.ao", "5_16", "G5_16_BossActive") }),
+    stage("Defeat Lumerius", "G5_16", 2, { { "fight", GENERALS .. "TwilightOrderSoldiers/TwilightOrderGuardSquareMiniboss.ao" }, { "fight", GENERALS .. "TwilightOrderExcavationOverlord/TwilightOrderOverlordSquareMiniboss.ao" }, { "doorstep", "5_16/Objects/ArenaMiddle", "5_16/Objects/LumeriusBossFightTavakaiDefenceLocation", 54 }, boss("Domerius/Domerius.ao", "5_16", "G5_16_BossActive") }),
     patient({
         name = "Take Lumerius' loot", area = "G5_16", flag = "LumeriusLootSeen", when = function(S) return S.flag("Act5BossDefeated") end, reward = true,
         does = { { "talk", NPC .. "LumeriusLootCache", "Lumerius's Loot" }, { "near", OBJ .. "5_16/Objects/ArenaMiddle" } },

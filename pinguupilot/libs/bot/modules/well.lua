@@ -82,10 +82,10 @@ function M.run(ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "flasks", "Refill flasks")
-    W.toggle(mc, "life", "Refill life")
-    W.toggle(mc, "mana", "Refill mana")
-    W.toggle(mc, "es", "Refill energy shield")
+    W.toggle(mc, "flasks", "Flasks")
+    W.toggle(mc, "life", "Life")
+    W.toggle(mc, "mana", "Mana")
+    W.toggle(mc, "es", "Energy shield")
 end
 
 return M

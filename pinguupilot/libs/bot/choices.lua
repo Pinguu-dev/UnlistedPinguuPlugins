@@ -27,7 +27,7 @@ local GIVES = {
 local ONLY_ON = { "Breach", "Expedition", "Delirium", "Ritual", "MapBoss", "Abyss", "Incursion" }
 local TABLET_NAMES = { MapBoss = "Overseer", Incursion = "Temple" }
 
-local lists, typed = {}, {}
+local lists = {}
 
 local function plain(line)
     local text = tostring(line):gsub("%[[^%]|]*|([^%]]*)%]", "%1"):gsub("[%[%]]", "")
@@ -146,20 +146,31 @@ local function save(t, key, words)
     Store.touch()
 end
 
-function C.add_name(t, key, label, hint)
-    core.imgui.push_id("name_" .. key)
+function C.named(t, key, label, values, names, detail)
     kit.field(label, function()
-        local _, text, entered = kit.input("text", typed[key] or "", { hint = hint })
-        typed[key] = text
-        local word = Ways.words(text)[1]
-        if entered and word then
-            local words = Ways.words(t[key])
-            if not table.find(words, word) then words[#words + 1] = word end
-            save(t, key, words)
-            typed[key] = ""
+        local ch, i = kit.dropdown(label .. "##" .. key, names, table.find(values, t[key]) or 1)
+        if ch then
+            t[key] = values[i]
+            Store.touch()
         end
-    end, { wide = true })
-    core.imgui.pop_id()
+    end, { detail = detail })
+end
+
+function C.named_set(t, key, label, values, names, opts)
+    kit.field(label, function()
+        local chosen, selected = t[key] or {}, {}
+        for i, v in ipairs(values) do
+            if chosen[v] then selected[i] = true end
+        end
+        local ch, now = kit.multiselect(label .. "##" .. key, names, selected, { search = #names > 10, placeholder = opts.placeholder })
+        if not ch then return end
+        local out = {}
+        for i, v in ipairs(values) do
+            if now[i] then out[v] = true end
+        end
+        t[key] = out
+        Store.touch()
+    end, { detail = opts.detail })
 end
 
 function C.pick(t, key, label, kind, opts)

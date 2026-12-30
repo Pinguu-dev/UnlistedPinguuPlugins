@@ -2,6 +2,8 @@ local P = require("bot.progression")
 local Store = require("bot.store")
 local Hideouts = require("bot.hideouts")
 local Marks = require("bot.marks")
+local King = require("bot.king")
+local Rite = require("bot.rite")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then
     core.log_warning("Bot: Expedition Farmer unavailable: " .. tostring(EF))
@@ -12,10 +14,11 @@ local A = {}
 
 A.STRATEGIES = {
     "Default", "Biome Farmer", "Citadel Rusher", "Cleansed Farmer", "Corrupted Nexus Rusher", "Deliriousness Farmer", "Atlas Points",
-    "Atlas Progression", "Jade Isles Rusher", "Expedition Farmer", "Ritual Farmer", "Breach Farmer", "Abyss Farmer", "Hideout Hunter", "Manual Map Clearer",
+    "Atlas Progression", "Jade Isles Rusher", "Expedition Farmer", "Ritual Farmer", King.NAME, "Breach Farmer", "Abyss Farmer", "Hideout Hunter", "Manual Map Clearer",
 }
 
 A.RITUAL_FARMER = "Ritual Farmer"
+A.HEAD_OF_KING = King.NAME
 A.BREACH_FARMER = "Breach Farmer"
 A.ABYSS_FARMER = "Abyss Farmer"
 A.HIDEOUT_HUNTER = "Hideout Hunter"
@@ -32,6 +35,7 @@ A.TEXT = {
     ["Jade Isles Rusher"] = "Heads for The Jade Isles and runs them, exploring the Atlas until they are in reach.",
     ["Expedition Farmer"] = "Progresses the Expedition quest line, then farms Expedition Logbook (or boss subarea) nodes, expands the ocean with logbooks from the stash and runs Ocean/Island maps to reveal more.",
     ["Ritual Farmer"] = "Walks the Atlas to maps with Ritual altars and runs them. When none is close, it runs normal maps with a Ritual tablet.",
+    [King.NAME] = "Runs the maps you picked with the Head of the King, the best bonus first. Without such a path it runs maps with Ritual altars or a Ritual tablet.",
     ["Breach Farmer"] = "Runs maps with a Breach and turns every other map into one with Breach tablets. Stays until every Breach is closed.",
     ["Abyss Farmer"] = "Walks the Atlas to maps with Abysses, the ones overrun by them first, and closes every pit before the boss. Maps on the way get Abyss tablets.",
     ["Hideout Hunter"] = "Walks to Player Hideouts with a reward, uses their beacon, runs every modified map and opens the reward chest. Without a hideout it uncovers new parts of the Atlas until one shows up.",
@@ -689,10 +693,7 @@ function A.is_ritual(n)
     return false
 end
 
-local function ritual_farmer(mc, nodes, tier, blacklist, now)
-    if Store.module("ritual").enabled == false then
-        return nil, "Ritual Farmer needs the Ritual module, switch it on", "stop"
-    end
+local function ritual_maps(mc, nodes, tier, blacklist, now, name, label)
     local skip_attempted = mc.skip_attempted ~= false
     local function dest(n)
         local s = n.state or {}
@@ -702,20 +703,158 @@ local function ritual_farmer(mc, nodes, tier, blacklist, now)
     local dist, origin, by_id = search(nodes, mc, tier, blacklist, dest)
     local near = best_target(nodes, dist, dest, mc.cost_limit or 5)
     if near then
-        local start, why = path_to(near, dist, origin, by_id, "Ritual")
+        local start, why = path_to(near, dist, origin, by_id, label)
         if start then return start, why, start.id == near.id and "ritual" or "transit" end
     end
     if sweep(nodes, now) then return nil, "loading the rest of the Atlas, no Ritual map close by", "wait" end
     local far = best_target(nodes, dist, dest)
     if far then
-        local start, why = path_to(far, dist, origin, by_id, "Ritual")
+        local start, why = path_to(far, dist, origin, by_id, label)
         if start then return start, why, start.id == far.id and "ritual" or "tablet" end
     end
     local ex = expansion(nodes, mc, tier, blacklist, function(n)
         return n.tablet_slots == 0 or (n.state and n.state.attempted) == true
     end) or expansion(nodes, mc, tier, blacklist)
-    if ex then return ex, "Ritual Farmer: no Ritual map in reach, running a normal map", "tablet" end
-    return nil, "Ritual Farmer: no node fits"
+    if ex then return ex, name .. ": no Ritual map in reach, running a normal map", "tablet" end
+    return nil, name .. ": no node fits"
+end
+
+local function ritual_farmer(mc, nodes, tier, blacklist, now)
+    if Store.module("ritual").enabled == false then
+        return nil, "Ritual Farmer needs the Ritual module, switch it on", "stop"
+    end
+    return ritual_maps(mc, nodes, tier, blacklist, now, A.RITUAL_FARMER, "Ritual")
+end
+
+local KING_DONE = "The path of the Head of the King is done, attach a new one"
+local KING_HUNT_KEEP_MS = 45000
+
+local function king_bonus(entry)
+    local best, weight = nil, -1
+    for _, m in ipairs(entry.mods or {}) do
+        local w = King.WEIGHTS[m.id] or 0
+        if m.id and w > weight then best, weight = m, w end
+    end
+    local lines = best and core.data.mod_text(best.id, best.values)
+    if not lines or #lines == 0 then return "" end
+    return ", " .. Rite.plain(table.concat(lines, ", "))
+end
+
+local function king_load(nodes, missing, lost, now)
+    local count = #nodes
+    local hunt = tiles.king
+    if #missing > 0 and now - hunt.start < limits.load_ms then
+        if load_pending(count, now) then return true end
+        local asked = false
+        for _, e in ipairs(missing) do
+            local key = e.x .. "," .. e.y
+            local tries = hunt.tries[key] or 0
+            if tries < TILE_MAX_ATTEMPTS then
+                hunt.tries[key] = tries + 1
+                asked = request_tile(e.x, e.y, count, now) or asked
+            end
+        end
+        if asked then return true end
+    end
+    return (lost or #missing > 0) and sweep(nodes, now)
+end
+
+local function king_blocked(line, here, tier, blacklist)
+    local open = nil
+    for i in ipairs(line) do
+        local n = here[i]
+        local s = n and n.state or {}
+        if not s.completed and not s.failed then
+            local name = n and (n.area_name or n.area) or ("map " .. i)
+            if s.in_progress then
+                open = name .. " is open right now"
+            elseif n and (n.required_tier or 0) > tier then
+                open = name .. " needs a tier " .. n.required_tier .. " waystone"
+            elseif n and blacklist[n.id] then
+                open = name .. " is on the skip list"
+            else
+                open = "no way to " .. name
+            end
+            break
+        end
+    end
+    return open and ("The path of the Head of the King cannot go on: " .. open) or KING_DONE
+end
+
+local function king_line(mc, nodes, tier, blacklist, now)
+    if not tiles.king or now - tiles.king.seen > KING_HUNT_KEEP_MS then
+        tiles.king = { start = now, tries = {} }
+        tiles.sweeping = nil
+    end
+    tiles.king.seen = now
+    local line, ready = King.line(now)
+    if #line == 0 and not ready then return nil, "reading the path of the Head of the King", "wait" end
+    if #line == 0 then return nil, KING_DONE end
+    local place, here, at = {}, {}, {}
+    for i, e in ipairs(line) do
+        place[e.x] = place[e.x] or {}
+        place[e.x][e.y] = i
+    end
+    for _, n in ipairs(nodes) do
+        local i = place[n.x] and place[n.x][n.y]
+        if i then here[i], at[n.id] = n, i end
+    end
+    local function dest(n)
+        local s = n.state or {}
+        return at[n.id] ~= nil and not s.completed and not s.failed and not s.in_progress and not blacklist[n.id] and (n.required_tier or 0) <= tier
+    end
+    local dist, origin, by_id = search(nodes, setmetatable({ dest_start = true }, { __index = mc }), tier, blacklist, dest)
+    local function best_of(attempted)
+        local best, weight, steps = nil, -1, math.huge
+        for i, e in ipairs(line) do
+            local n = here[i]
+            local d = n and dest(n) and dist[n.id]
+            if d then
+                local tried = n.state.attempted == true or tostring(n.state.pin_state or ""):lower() == "failed"
+                local w = King.weight(e)
+                if tried == attempted and (w > weight or (w == weight and d < steps)) then best, weight, steps = i, w, d end
+            end
+        end
+        return best, weight
+    end
+    local best, weight = best_of(false)
+    local missing, lost = {}, false
+    for i, e in ipairs(line) do
+        if King.weight(e) > weight then
+            local n = here[i]
+            if not n then
+                missing[#missing + 1] = e
+            elseif dest(n) and not dist[n.id] then
+                lost = true
+            end
+        end
+    end
+    if king_load(nodes, missing, lost, now) then return nil, "loading the Atlas to find the maps of the Head of the King", "wait" end
+    best = best or best_of(true)
+    if not best then return nil, king_blocked(line, here, tier, blacklist) end
+    local function title(i)
+        local n = here[i]
+        return string.format("%s (map %d of %d)", tostring(n.area_name or n.area or n.id), i, #line)
+    end
+    local target = here[best]
+    local start = by_id[origin[target.id]]
+    local step = at[start.id]
+    local later = 0
+    for i in ipairs(line) do
+        if i ~= step and (here[i] == nil or dest(here[i])) then later += 1 end
+    end
+    King.note_map(start, later)
+    if step == best then return start, King.NAME .. ": " .. title(best) .. king_bonus(line[best]), "rite" end
+    local way = string.format("on the way to %s, %.1f steps", title(best), dist[target.id])
+    if step then return start, King.NAME .. ": " .. title(step) .. king_bonus(line[step]) .. ", " .. way, "rite" end
+    return start, King.NAME .. ": " .. way, "transit"
+end
+
+local function king(mc, nodes, tier, blacklist, now)
+    local node, why, mode = king_line(mc, nodes, tier, blacklist, now)
+    if node or mode then return node, why, mode end
+    if King.settings().only_path == true then return nil, why, "stop" end
+    return ritual_maps(mc, nodes, tier, blacklist, now, King.NAME, King.NAME .. ", Ritual map")
 end
 
 A.MONASTERY = "ChayulaLeague"
@@ -1026,6 +1165,7 @@ function A.choose(mc, nodes, tier, blacklist)
     if strategy == "Atlas Progression" then return progression(mc, nodes, tier, blacklist, now) end
     if strategy == "Jade Isles Rusher" then return jade_isles(mc, nodes, tier, blacklist, now) end
     if strategy == A.RITUAL_FARMER then return ritual_farmer(mc, nodes, tier, blacklist, now) end
+    if strategy == A.HEAD_OF_KING then return king(mc, nodes, tier, blacklist, now) end
     if strategy == A.BREACH_FARMER then return breach_farmer(mc, nodes, tier, blacklist, now) end
     if strategy == A.ABYSS_FARMER then return abyss_farmer(mc, nodes, tier, blacklist, now) end
     if strategy == A.HIDEOUT_HUNTER then return hideout_hunter(mc, nodes, tier, blacklist, now) end

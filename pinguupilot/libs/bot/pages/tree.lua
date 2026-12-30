@@ -1,12 +1,14 @@
 local Tree = require("bot.passivetree")
 local Leveling = require("bot.leveling")
+local Store = require("bot.store")
+local Parts = require("bot.parts")
 local D = require("draw")
 local W = require("bot.widgets")
 
 local P = {}
 
 local kit = require("kit")
-local HEIGHT = 600
+local HEIGHT = 700
 local PICK = 13
 local CLICK_SLIP = 6
 local FAR, NEAR = 0.02, 0.45
@@ -14,6 +16,7 @@ local NAMES_AT, NUMBERS_AT, ART_AT = 0.075, 0.13, 0.06
 local OWNED_MS = 1000
 local MOST = 600
 local START_SCALE = 0.17
+local LEGEND_ROW = 24
 
 local view = { x = nil, y = nil, scale = nil, moved = 0 }
 local stage = nil
@@ -239,7 +242,7 @@ local function paint(p, theme, guide, plan, class)
     if screen.thinned then p:text(12, h - 24, "Zoom in to see the small passives", { size = 12, color = theme.muted }) end
 end
 
-local function bar(guide, plan, class)
+local function bar()
     if kit.button("Whole plan", { kind = "ghost", icon = W.icon("maximize-2") }) then view.fit = "plan" end
     kit.same_line()
     if kit.button("My start", { kind = "ghost", icon = W.icon("crosshair") }) then view.fit = "start" end
@@ -247,14 +250,69 @@ local function bar(guide, plan, class)
     if kit.button("Zoom in", { kind = "ghost", icon = W.icon("plus") }) and view.scale then view.scale = math.min(NEAR, view.scale * 1.4) end
     kit.same_line()
     if kit.button("Zoom out", { kind = "ghost", icon = W.icon("minus") }) and view.scale then view.scale = math.max(FAR, view.scale / 1.4) end
-    if Tree.can_undo(guide, class) then
-        kit.same_line()
-        if kit.button("Undo", { kind = "ghost", icon = W.icon("refresh-cw") }) then Tree.undo(guide, class) end
-    end
-    if Tree.changed(guide, class) then
-        kit.same_line()
-        if kit.button("Back to the guide", { kind = "ghost", icon = W.icon("trash-2") }) then Tree.reset(guide, class) end
-    end
+end
+
+local function follow_note(theme)
+    local mc = Store.module("story")
+    if mc.guide == true and mc.guide_passives ~= false then return end
+    Parts.link("Not in use yet", "Turn on the leveling guide", "story", nil, { icon = "alert-triangle", color = theme.warning })
+end
+
+local function plan_card(theme, guide, plan, class)
+    kit.card("Your plan", function()
+        follow_note(theme)
+        if #guide.stages > 1 then
+            local names = {}
+            for i, s in ipairs(guide.stages) do names[i] = "Level " .. s.from .. " to " .. s.to end
+            local ch, k = kit.dropdown("tree_stage", names, stage, { width = kit.width() })
+            if ch then
+                stage = k
+                plan = Tree.plan(guide, stage, class) or plan
+            end
+        end
+        local have, all = 0, #plan.order
+        for _, id in ipairs(plan.order) do
+            if owned.set[id] then have += 1 end
+        end
+        kit.kv("Points you have", have .. " of " .. all)
+        kit.meter(all > 0 and have / all or 0)
+        if #plan.loose > 0 then
+            kit.callout("warning", #plan.loose .. " points are not connected. The bot skips them.")
+            if kit.button("Connect them", { kind = "primary", icon = W.icon("plus") }) then Tree.connect(guide, stage, class, first) end
+        end
+        if plan.cut > 0 or plan.extra > 0 then
+            kit.text("Start changed for your " .. tostring(class) .. ": " .. plan.extra .. " points added, " .. plan.cut .. " left out.", { muted = true })
+        end
+    end)
+    return plan
+end
+
+local function change_card(guide, class)
+    kit.card("Change it", function()
+        kit.text("Click a passive to add it, click it again to remove it.", { muted = true })
+        kit.text("When should new points be taken?")
+        local ch, i = kit.segmented("tree_first", { "First", "Last" }, first and 1 or 2)
+        if ch then first = i == 1 end
+        if Tree.can_undo(guide, class) and kit.button("Undo", { kind = "secondary", icon = W.icon("undo-2") }) then Tree.undo(guide, class) end
+        if Tree.changed(guide, class) and kit.button("Back to the guide", { kind = "ghost", icon = W.icon("trash-2") }) then Tree.reset(guide, class) end
+    end)
+end
+
+local function find_card(theme)
+    kit.card("Find a passive", function()
+        local ch, v = kit.input("tree_find", query, { hint = "e.g. Attack Speed" })
+        if ch then query = v end
+        kit.space(4)
+        local legend = { { theme.success, "You have it" }, { theme.accent, "In your plan" }, { theme.error, "Not connected" }, { theme.warning, "Found by your search" } }
+        kit.canvas(nil, #legend * LEGEND_ROW, function(p)
+            local w = p:size()
+            for i, row in ipairs(legend) do
+                local y = (i - 1) * LEGEND_ROW
+                p:circle(8, y + 11, 5, i == #legend and { color = { 0, 0, 0, 0 }, border = row[1], border_width = 2 } or { color = row[1] })
+                p:text(24, y + 3, D.fit(p, row[2], w - 24, { size = 12 }), { size = 12, color = theme.text2 })
+            end
+        end)
+    end)
 end
 
 function P.draw(theme)
@@ -266,42 +324,27 @@ function P.draw(theme)
         local _, k = Leveling.stage(guide, level)
         stage, view.guide, view.fit = k, guide, "start"
     end
-    kit.card("Passive tree of " .. guide.name, function()
-        local plan = Tree.plan(guide, stage, class)
-        if not plan then
-            kit.empty("map", "No tree yet", "Log in with a character, then it shows up here.")
+    local plan = Tree.plan(guide, stage, class)
+    if not plan then
+        kit.card(guide.name, function()
+            kit.space(60)
+            kit.empty("network", "No tree yet", "Log in with a character, then it shows up here.")
+            kit.space(60)
+        end)
+        return
+    end
+    read_owned(plan.graph, class, core.get_update_time())
+    kit.columns({ 1, 3 }, function(col)
+        if col == 1 then
+            plan = plan_card(theme, guide, plan, class)
+            change_card(guide, class)
+            find_card(theme)
             return
         end
-        read_owned(plan.graph, class, core.get_update_time())
-        if #guide.stages > 1 then
-            local names = {}
-            for i, s in ipairs(guide.stages) do names[i] = "Level " .. s.from .. " - " .. s.to end
-            local ch, k = kit.segmented("tree_stage", names, stage)
-            if ch then stage = k end
-            plan = Tree.plan(guide, stage, class) or plan
-        end
-        local have = 0
-        for _, id in ipairs(plan.order) do
-            if owned.set[id] then have += 1 end
-        end
-        kit.text(#plan.order .. " points in this plan, you have " .. have .. " of them. Your changes count for every part of the guide.", { color = theme.text2 })
-        if plan.cut > 0 or plan.extra > 0 then
-            kit.text("The guide starts at the " .. tostring(guide.class or "other class") .. ". For your " .. tostring(class) .. " the start is already changed: " .. plan.extra .. " points added, " .. plan.cut .. " left out.", { muted = true })
-        end
-        if #plan.loose > 0 then
-            kit.callout("warning", #plan.loose .. " points of your plan are not connected. The bot skips them until they are.")
-            if kit.button("Connect them", { kind = "primary", icon = W.icon("plus") }) then Tree.connect(guide, stage, class, first) end
-        end
-        bar(guide, plan, class)
-        kit.canvas(nil, HEIGHT, function(p) paint(p, theme, guide, Tree.plan(guide, stage, class) or plan, class) end)
-        kit.text("Click a passive to add it with the way to it, click again to remove it. Drag to move, scroll to zoom. Green = you have it, bright = planned, red = not connected.", { muted = true })
-        kit.field("New points come", function()
-            local ch, i = kit.segmented("tree_first", { "First", "Last" }, first and 1 or 2)
-            if ch then first = i == 1 end
-        end, { detail = "First = the bot takes them as soon as it can reach them" })
-        kit.field("Find a passive", function()
-            local ch, v = kit.input("tree_find", query, { hint = "Name, e.g. Attack Speed" })
-            if ch then query = v end
+        kit.card(guide.name, function()
+            bar()
+            kit.canvas(nil, HEIGHT, function(p) paint(p, theme, guide, Tree.plan(guide, stage, class) or plan, class) end, { fill = true })
+            kit.text("Drag to move, scroll to zoom.", { muted = true })
         end)
     end)
 end

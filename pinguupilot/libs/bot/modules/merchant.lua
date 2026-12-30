@@ -822,46 +822,68 @@ function M.run(ctx)
     return "done"
 end
 
-local function code_options()
-    local out = {}
-    for _, code in ipairs(ENABLED_CODES) do out[#out + 1] = code end
-    return out
+local CODE_LABELS = { divine = "Divine Orb", exalted = "Exalted Orb", chaos = "Chaos Orb", annul = "Orb of Annulment" }
+
+local function code_switches(set)
+    local list = {}
+    for i, code in ipairs(ENABLED_CODES) do list[i] = { t = set, key = code, label = CODE_LABELS[code] } end
+    require("bot.parts").switches(list, { min = 160 })
 end
 
 function M.settings(mc, W)
-    local kit = require("kit")
     configs(mc)
-    W.toggle(mc, "list_items", "List items", "Takes items that match a listing rule out of their stash tabs and lists them")
-    if mc.list_items then W.toggle(mc, "skip_listing_others", "Skip listing when other players are in the hideout") end
-    W.toggle(mc, "withdraw_earnings", "Withdraw earnings", "Collects what your sales earned and stashes it")
-    W.toggle(mc, "reprice", "Repricing", "Lowers the prices of listed items over time")
-    if not mc.reprice then return end
-    W.toggle(mc, "skip_reprice_others", "Skip repricing when other players are in the hideout")
-    for i, c in ipairs(mc.repricing) do
-        core.imgui.push_id("reprice_" .. i)
-        kit.section(tostring(c.name) .. (c.enabled and "" or " (disabled)"))
-        W.toggle(c, "enabled", "Enabled")
+    W.toggle(mc, "list_items", "Put items up for sale", "Takes them out of your stash")
+    W.toggle(mc, "withdraw_earnings", "Collect what I earned")
+    W.toggle(mc, "reprice", "Lower prices over time", "When something does not sell")
+    require("bot.parts").more("merchant", "Fine tuning", function()
+        W.toggle(mc, "skip_listing_others", "Put up items only when alone", "Waits while other players are here")
+        W.toggle(mc, "skip_reprice_others", "Lower prices only when alone", "Waits while other players are here")
+    end)
+end
+
+local function price_plan(c, i, W)
+    local kit = require("kit")
+    W.number(c, "lowering_pct", "Lower the price by", { min = 0, max = 90, unit = "%" })
+    W.number(c, "min_interval", "Wait at least", { min = 1, max = 10080, unit = "min" })
+    W.toggle(c, "all_tabs", "In every Merchant's Tab")
+    kit.reveal("plan_tabs" .. i, c.all_tabs ~= true, function() W.text(c, "tabs", "Only in these", "Names with commas between them") end)
+    W.toggle(c, "floor", "Stop at a lowest price")
+    kit.reveal("plan_floor" .. i, c.floor == true, function()
+        W.number(c, "floor_amount", "Lowest price", { min = 1, max = 9999 })
+        W.segmented(c, "floor_code", "Currency", ENABLED_CODES)
+        W.toggle(c, "delete_at_floor", "Destroy it at that price", "Gone for good, cannot be undone")
+    end)
+    kit.section("Only prices in")
+    code_switches(c.codes)
+    local any = false
+    for _, code in ipairs(ENABLED_CODES) do any = any or c.codes[code] == true end
+    if c.all_tabs ~= true and (c.tabs or "") == "" then
+        kit.callout("warning", "Choose a Merchant's Tab above, or no price is lowered.")
+    elseif not any then
+        kit.callout("warning", "Switch on a currency, or no price is lowered.")
+    end
+    require("bot.parts").more("price_plan" .. i, "Fine tuning", function()
+        W.toggle(c, "enabled", "Use these prices")
         W.text(c, "name", "Name")
-        W.number(c, "lowering_pct", "Lower prices by", { min = 0, max = 90, unit = "%" })
-        W.number(c, "min_interval", "After at least", { min = 1, max = 10080, unit = "min" })
-        W.toggle(c, "all_tabs", "All merchant tabs")
-        if not c.all_tabs then W.text(c, "tabs", "Only merchant tabs", "Comma separated tab names") end
-        W.set(c, "codes", "Currencies to reprice", code_options(), "Items priced in other currencies are left alone")
-        W.toggle(c, "switch", "Switch currencies", "Moves to the next currency when the price drops below its minimum")
-        if c.switch then
-            W.set(c, "switch_codes", "Switch to and from", code_options())
+        W.toggle(c, "switch", "Use a cheaper currency", "When the number gets too small")
+        kit.reveal("plan_switch" .. i, c.switch == true, function()
+            kit.section("Prices that may change currency")
+            code_switches(c.switch_codes)
             for _, code in ipairs(ENABLED_CODES) do
-                if c.switch_codes[code] then
-                    W.number(c.min_values, code, "Switch " .. code_name(code) .. " when price >=", { min = 1, max = 9999 })
-                end
+                kit.reveal("plan_min" .. i .. code, c.switch_codes[code] == true, function()
+                    W.number(c.min_values, code, "Smallest price in " .. CODE_LABELS[code], { min = 1, max = 9999 })
+                end)
             end
-        end
-        W.toggle(c, "floor", "Price floor", "Stop lowering prices once an item reaches this value")
-        if c.floor then
-            W.number(c, "floor_amount", "Never price below", { min = 1, max = 9999 })
-            W.choice(c, "floor_code", "Floor currency", code_options())
-            W.toggle(c, "delete_at_floor", "Destroy items at the floor", "Items that reach the floor are destroyed in game. This cannot be undone.")
-        end
+        end)
+    end)
+end
+
+function M.price_settings(mc, W)
+    local list = configs(mc)
+    for i, c in ipairs(list) do
+        core.imgui.push_id("reprice_" .. i)
+        if #list > 1 then require("kit").section(tostring(c.name) .. (c.enabled and "" or " (off)")) end
+        price_plan(c, i, W)
         core.imgui.pop_id()
     end
 end

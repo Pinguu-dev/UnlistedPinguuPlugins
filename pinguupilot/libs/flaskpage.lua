@@ -1,4 +1,5 @@
 local W = require("bot.widgets")
+local Parts = require("bot.parts")
 
 local F = {}
 
@@ -6,8 +7,8 @@ local kit = require("kit")
 
 local READ_MS = 125
 local PICTURE_H = 104
-local MODES = { "Hold", "Toggle", "Always on", "Off" }
-local SPAM_WHEN = { "Always", "Any enemy nearby", "Magic or better nearby", "Rare or better nearby", "Unique or boss nearby" }
+local SPAM_WHEN = { "Always", "Any enemy is near", "Magic or better is near", "Rare or better is near", "Unique or boss is near" }
+local MODE_TOGGLE, MODE_ALWAYS, MODE_OFF = 1, 2, 3
 local LAYER_BACK, LAYER_LIQUID, LAYER_GLASS = 1, 2, 0
 local RARITY = {
     normal = { 210, 212, 220, 255 }, magic = { 140, 150, 255, 255 }, rare = { 255, 240, 120, 255 }, unique = { 225, 130, 70, 255 },
@@ -16,7 +17,7 @@ local KINDS = {
     life = { title = "Life flask", on = "life_on", pct = "life_pct", spam = "life_spam", color = { 226, 74, 80, 255 }, column = 0 },
     mana = { title = "Mana flask", on = "mana_on", pct = "mana_pct", spam = "mana_spam", color = { 82, 138, 246, 255 }, column = 1 },
 }
-local RESET = { "flask_key", "flask_mode", "grace", "life_on", "life_pct", "use_es", "mana_on", "mana_pct", "life_spam", "mana_spam", "spam_when", "spam_range", "spam_ms", "check_buff" }
+local RESET = { "grace", "life_on", "life_pct", "use_es", "mana_on", "mana_pct", "life_spam", "mana_spam", "spam_when", "spam_range", "spam_ms", "check_buff" }
 
 local art = {}
 local data = { at = -math.huge, flasks = {}, charms = {}, worn = {}, charms_next = false }
@@ -149,29 +150,27 @@ local function flask_card(theme, kind, s)
     end)
 end
 
-local function timing_card(s)
-    kit.card("When", function()
-        local mode = s.flask_mode:get()
-        kit.field("Flasks are", function()
-            local ch, i = kit.dropdown("flask_mode", MODES, mode + 1)
-            if ch then s.flask_mode:set(i - 1) end
-        end)
-        kit.reveal("flask_hotkey", mode < 2, function()
-            W.key_field("flask_key", mode == 0 and "Hold key" or "On/off key", s.flask_key:get(), function(vk) s.flask_key:set(vk) end)
-        end)
-        toggle(s.check_buff, "Let the effect run out", "Does not drink again while the last sip still works")
-        toggle(s.grace, "Wait after loading", "Not while you are still protected in a new area")
+local function active_text(s)
+    local mode, key = s.flask_mode:get(), s.flask_key:get()
+    if mode == MODE_ALWAYS then return "Always active" end
+    if mode == MODE_OFF then return "Switched off" end
+    if key == 0 then return "Not active, no key yet" end
+    return (mode == MODE_TOGGLE and "Turned on and off with " or "Active while you hold ") .. W.key_name(key)
+end
+
+local function rules_card(theme, s, on)
+    kit.card("For both flasks", function()
+        Parts.link(active_text(s), "Change it on Keys and screen", "controls", nil, { icon = "keyboard", color = on and theme.success or nil })
+        kit.space(4)
+        toggle(s.check_buff, "Let the effect run out", "No new sip while the last one works")
+        toggle(s.grace, "Wait after loading", "While a new area still protects you")
     end)
 end
 
 local function spam_card(s)
     kit.card("Keep drinking in fights", function()
-        if not s.life_spam:get() and not s.mana_spam:get() then
-            kit.text("Off for both flasks.", { muted = true })
-            return
-        end
         local when = s.spam_when:get()
-        kit.field("Only with", function()
+        kit.field("When", function()
             local ch, i = kit.dropdown("spam_when", SPAM_WHEN, when + 1)
             if ch then s.spam_when:set(i - 1) end
         end)
@@ -184,7 +183,7 @@ local function spam_card(s)
         kit.field("One sip every", function()
             local ch, v = kit.number("spam_ms", s.spam_ms:get(), { min = 0, max = 10000, step = 50, unit = "ms" })
             if ch then s.spam_ms:set(v) end
-        end)
+        end, { detail = "1000 ms = one second" })
     end)
 end
 
@@ -209,18 +208,23 @@ local function charm_card(theme)
             end)
         end, { min = 260 })
         kit.space(4)
-        kit.text("The game triggers charms by itself.", { muted = true })
+        kit.text("The game uses charms by itself.", { muted = true })
     end)
 end
 
-function F.draw(s)
+function F.draw(theme, ctx)
+    local s = ctx.s
     read()
-    local theme = core.ui.theme()
-    kit.columns({ 1, 1 }, function(col) flask_card(theme, col == 1 and "life" or "mana", s) end)
     kit.columns({ 1, 1 }, function(col)
-        if col == 1 then timing_card(s) else spam_card(s) end
+        if col == 1 then
+            flask_card(theme, "life", s)
+            rules_card(theme, s, ctx.flasks_on == true)
+        else
+            flask_card(theme, "mana", s)
+            kit.reveal("spam", s.life_spam:get() or s.mana_spam:get(), function() spam_card(s) end)
+            charm_card(theme)
+        end
     end)
-    charm_card(theme)
     if kit.button("Reset flask settings", { kind = "ghost", icon = W.icon("refresh-cw") }) then
         for _, key in ipairs(RESET) do s[key]:set(s[key]:default()) end
     end

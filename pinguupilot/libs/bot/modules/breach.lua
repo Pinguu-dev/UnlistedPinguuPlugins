@@ -465,12 +465,14 @@ function M.run(task, ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "clear_breaches", "Open and clear breaches")
-    W.choice(mc, "prioritize_clearing", "Loot while it is open", { "Disabled", "Loot At Feet", "Loot After" },
-        "Disabled = as always, At Feet = only what is right there, After = when the breach is over")
-    W.toggle(mc, "centric", "Middle first", "Kills near the middle before the edge")
-    W.toggle(mc, "clear_hives", "Do Hive Fortresses", "With their chests and the Breach Stabiliser")
-    W.toggle(mc, "open_chests", "Open breach chests")
+    require("bot.parts").switches({
+        { t = mc, key = "clear_breaches", label = "Clear breaches", icon = "swords" },
+        { t = mc, key = "centric", label = "Middle first", icon = "crosshair", detail = "Kills near the middle before the edge" },
+        { t = mc, key = "open_chests", label = "Open the chests", icon = "package" },
+        { t = mc, key = "clear_hives", label = "Hive Fortresses", icon = "shield", detail = "With their chests and the Breach Stabiliser" },
+    })
+    require("bot.choices").named(mc, "prioritize_clearing", "Loot while it is open", { "Disabled", "Loot At Feet", "Loot After" },
+        { "As always", "Only what is close", "When it is over" })
 end
 
 return M
