@@ -1736,6 +1736,7 @@ function M.run(ctx)
     if pr then return pr, pn end
     if st.recover_why then return recover_exchange(ctx,st.recover_why) end
     if st.map_request_at and ctx.now-st.map_request_at>90000 then
+        st.map_request_at=nil
         ctx.event("Currency Exchange: waystone restock timed out, retrying crafting")
         return finish(ctx)
     end
