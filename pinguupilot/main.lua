@@ -795,7 +795,7 @@ local function orbwalk(now, focused)
     return true
 end
 
-local function pick_target(from, range, keep, boss_only, marked_id, sand_startup)
+local function pick_target(from, range, keep, boss_only, marked_id, sand_startup, sand_primed)
     local rows = require("snapshot").threats{ range = range, limit = 30 }
     if not rows then return nil end
     local score = scorer()
@@ -851,6 +851,7 @@ local function pick_target(from, range, keep, boss_only, marked_id, sand_startup
                     if (row.distance or 999)<=22 and row.id==marked_id then value+=100000 end
                     if row.boss and boss_ready(row) then value+=20000 end
                 elseif marked_id and row.id==marked_id then value=value+250000 end
+                if sand_primed and not sand_startup and (row.rarity=="magic" or row.rarity=="rare" or row.rarity=="unique" or row.boss==true) then value=value+10000 end
                 if not sand_startup and Bot.running and Bot.phase=="map" and row.id==Bot.interaction_guard_id then value=value+100000 end
                 candidates[#candidates + 1] = { row = row, value = value }
             end
@@ -1797,12 +1798,22 @@ function runner.update_aim(h, target, location)
         if receipt or why ~= "pending" then a.ticket = nil end
     end
     if a.ticket then return false end
-    if a.p and (a.p.x - p.x) ^ 2 + (a.p.y - p.y) ^ 2 <= 400 then return true end
+    local cyclone=h.item.id=="cyclone"
+    local now=core.get_update_time()
+    if cyclone then
+        -- Cyclone keeps moving while held. Reassert the live enemy centre even
+        -- when it hasn't moved; a cached destination alone allows drift.
+        if a.at and now-a.at<120 then return true end
+        local target_id=is_actor(target) and target.e:get_id() or nil
+        if a.p and a.target_id==target_id and now-(a.at or 0)<350 and (a.p.x-p.x)^2+(a.p.y-p.y)^2<=25 then return true end
+        a.target_id=target_id
+    elseif a.p and (a.p.x - p.x) ^ 2 + (a.p.y - p.y) ^ 2 <= 400 then return true end
     local ctx = core.combat.get_context({ unattended = true })
     if not ctx then return false end
     local r = core.combat.update_action(h.item.id=="cyclone" and (h.channel_key or h.skillId) or h.skillId, { x = p.x, y = p.y, z = p.z }, ctx)
     if not r then return false end
     a.p = p
+    a.at = now
     a.ticket = r.ticket
     return true
 end
@@ -2615,6 +2626,7 @@ function tick.sand_state(eff,target,now)
         if tick.sand_setup.blast_due and (not remaining or remaining<5) then q.pending.sandblast=true end
         tick.sand=q
     end
+    q.magic=Bot.running and Bot.phase=="map" and target~=nil and target.rarity=="magic"
     if target then
         q.target=target.id; q.last=now
         local s=tick.sand_setup
@@ -3053,7 +3065,7 @@ function tick.sand_tick(q,me,tw,now)
             if q.pending[id] and send(tick.sand_item(id,tw,now,q),nil) then return end
         end
     end
-    if (Bot.running and Bot.pilot.sand_unbuffed()) or q.boss or ((setup.blast_due or setup.scour_due or q.step==2) and (q.mark_target==tw.e:get_id() or tw:hasBuff("snipers_mark"))) then
+    if (Bot.running and Bot.pilot.sand_unbuffed()) or q.boss or (q.magic and setup.primed) or ((setup.blast_due or setup.scour_due or q.step==2) and (q.mark_target==tw.e:get_id() or tw:hasBuff("snipers_mark"))) then
         local h,why=tick.sand_item("cyclone",tw,now,q)
         if send(h,nil) then return end
         if why=="target out of range" then state.out_at=now end
@@ -3126,7 +3138,7 @@ local function do_skills(me, now)
         local locked=setup and now<(setup.mark_until or 0) and setup.mark_id or nil
         local startup=Bot.running and Bot.phase=="map" and Bot.pilot.sand_active and Bot.pilot.sand_active()
             and Bot.pilot.sand_unbuffed()
-        target = pick_target(from, range, keep, inside, locked, startup)
+        target = pick_target(from, range, keep, inside, locked, startup, Bot.running and Bot.phase=="map" and Bot.pilot.sand_primed())
         if startup and locked and target and target.id~=locked and (target.distance or 999)<=18 then
             setup.mark_id,setup.mark_until,setup.mark_confirmed=nil,nil,nil
             tick.sand.step=1; tick.sand.mark_target=nil; tick.sand.pending={}
@@ -3325,7 +3337,11 @@ local function do_skills(me, now)
         tick.shroud_reserved_until = nil
     end
     if combat_key.on then
-        each_instance(items, function(inst) safe(inst, "updateTarget", tw) end)
+        each_instance(items, function(inst)
+            -- The Sand channel branch below retargets only after checking
+            -- priority casts and danger releases, including receipt fallback.
+            if not (sand and inst.item.id=="cyclone") then safe(inst, "updateTarget", tw) end
+        end)
     end
     if result == "waiting" then return end
 
@@ -3356,7 +3372,7 @@ local function do_skills(me, now)
         -- Keep spinning through normal packs during Glory generation. Only
         -- release for actual setup availability, a confirmed danger, or no mobs.
         if not release and tw and elapsed>=1000 then
-            if not opening and not sand.boss and not tick.sand_setup.scour_due then release=true end
+            if not opening and not sand.boss and not (sand.magic and tick.sand_setup.primed) and not tick.sand_setup.scour_due then release=true end
             if opening and (not tick.sand_setup.mark_confirmed or now>=(tick.sand_setup.mark_until or 0)) and sand.step==1 and
                 now-(tick.sand_setup.mark_probe or -math.huge)>2500 and tick.sand_item("snipers_mark",tw,now,sand) then
                 tick.sand_setup.mark_probe=now; release=true
@@ -3367,6 +3383,7 @@ local function do_skills(me, now)
             core.log("Co-Pilot: releasing Cyclone immediately for "..priority)
         end
         if release then tick.release_channel(ch_inst,now); state.status="Releasing Cyclone for next step"; return end
+        if tw then runner.update_aim(ch_inst,tw,nil) end
     end
     if ch_item then
         trace("blocked by channel " .. tostring(ch_item.id) .. " (action " .. tostring(action_name) .. ")")
@@ -3478,8 +3495,8 @@ Bot.pilot.casting = function()
     if core.get_update_time() < math.max(tick.shroud_reserved_until or 0,tick.sand_swap_until or 0,tick.sand_scour_until or 0,tick.sand_cast_hold or 0) then return true end
     if cast.waiting and core.get_update_time() - (cast.waiting.at or 0) < (cast.waiting.sand_observation and 850 or 350) then return true end
     if readied:holding() then return true end
-    local _, inst = channeling(active_items())
-    if inst and safe(inst, "shouldPreventMovement", nil) then return true end
+    local item, inst = channeling(active_items())
+    if inst and (item.id=="cyclone" or safe(inst, "shouldPreventMovement", nil)) then return true end
     return false
 end
 -- Rending Dash is path mobility only; never a combat filler.
@@ -3487,7 +3504,7 @@ Bot.pilot.travel_dash = function(ctx,p)
     if not Bot.running or Bot.phase~="map" or not combat_key.on or state.area_block or cast.waiting
         or Bot.essence_focus or not tick.sand_dash_ready() or ctx.now<(tick.sand_dash_at or 0) then return false end
     if Bot.pilot.sand_defensive_ready and not Bot.pilot.sand_defensive_ready() then return false end
-    if tick.target_row and (tick.target_row.boss or tick.target_row.rarity=="rare" or tick.target_row.rarity=="unique") then return false end
+    if tick.target_row and (tick.target_row.boss or tick.target_row.rarity=="magic" or tick.target_row.rarity=="rare" or tick.target_row.rarity=="unique") then return false end
     if active_set()~=1 or Bot.pilot.casting() then return false end
     local r=find_rotation(config.mapbot_rotation)
     for _,item in ipairs(r and r.skills or {}) do
@@ -3565,11 +3582,21 @@ Bot.pilot.sand_primed = function()
     local left=me and tick.sand_buff(me)
     return tick.sand_setup.primed==true and left~=nil and left>=5
 end
+Bot.pilot.sand_low_shield = function(v)
+    if not Bot.running or Bot.phase~="map" or not Bot.pilot.sand_active() then tick.sand_low_es=nil; return false end
+    local me=core.object_manager.get_local_player()
+    v=v or (me and require("bot.vitals").read(me))
+    if not v or v.es_max<=0 then tick.sand_low_es=nil; return false end
+    local fraction=v.es/v.es_max
+    -- Hysteresis: don't oscillate between tanking and evading while ES recharges.
+    tick.sand_low_es=fraction<(tick.sand_low_es and 0.50 or 0.25)
+    return tick.sand_low_es
+end
 Bot.pilot.sand_defensive_ready = function()
     if not Bot.pilot.sand_active() then return false end
     local me=core.object_manager.get_local_player()
     local v=me and require("bot.vitals").read(me)
-    return v~=nil and v.body>=0.65 and v.share>=0.38 and not me:has_buff("bleeding") and not me:has_buff("poison")
+    return v~=nil and not Bot.pilot.sand_low_shield(v) and v.body>=0.65 and v.share>=0.38 and not me:has_buff("bleeding") and not me:has_buff("poison")
 end
 Bot.pilot.out_of_reach = function() return state.out_at ~= nil and core.get_update_time() - state.out_at < 300 end
 Bot.pilot.reach = function()
