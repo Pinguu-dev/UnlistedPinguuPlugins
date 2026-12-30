@@ -9,6 +9,22 @@ K.DEFAULTS = {
     min_pack_size = 0,
     faith = true,
     tablet_must = false,
+    tablet_own = false,
+    tablet_slots = {
+        { enabled = true, take = "unique", unique = "Freedom of Faith", contains = "", type = "Ritual", blacklist = "", optional = true, roll = false, regal = "off" },
+        {
+            enabled = true, contains = "", type = "Ritual", blacklist = "", optional = true, roll = false, regal = "off",
+            wish = "towerritualrerollcostincrease, towerritualdefercostincrease, towerritualomenchance, towerritualtributeincrease, towerritualadditionalreroll",
+        },
+        {
+            enabled = true, contains = "", type = "Ritual", blacklist = "", optional = true, roll = false, regal = "off",
+            wish = "towerritualdefercostincrease, towerritualomenchance, towerritualtributeincrease, towerritualadditionalreroll, towerritualrerollcostincrease",
+        },
+        {
+            enabled = true, contains = "", type = "Ritual", blacklist = "", optional = true, roll = false, regal = "off",
+            wish = "towerritualtributeincrease, towerritualadditionalreroll, towerritualomenchance, towerritualdefercostincrease, towerritualrerollcostincrease",
+        },
+    },
     boss_first = true,
     boss_minutes = 10,
     minutes = 25,

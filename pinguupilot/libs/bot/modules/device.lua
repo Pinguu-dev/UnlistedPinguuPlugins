@@ -10,6 +10,14 @@ local King = require("bot.king")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then EF = nil end
 
+local function own_slots(kind, filled, wish)
+    local out = {}
+    for i = 1, 4 do
+        out[i] = { enabled = i <= filled, contains = "", type = kind, blacklist = "", wish = wish, optional = true, roll = false, regal = "off" }
+    end
+    return out
+end
+
 local M = {
     id = "device",
     name = "Map Device",
@@ -36,12 +44,16 @@ local M = {
         ritual_tablets = true,
         ritual_tablet_natural = false,
         ritual_tablet_roll = false,
+        ritual_tablet_own = false,
+        ritual_tablet_slots = own_slots("Ritual", 1, ""),
         breach_tablets = true,
         breach_tablet_count = 3,
         breach_tablet_for = "Hiveblood",
         breach_tablet_must = false,
         breach_no_water = true,
         breach_tablet_roll = false,
+        breach_tablet_own = false,
+        breach_tablet_slots = own_slots("Breach", 3, "towerbreachhivebloodquantity, towerbreachwombgiftquantity"),
         breach_tablet_hive = false,
         breach_hives = false,
         breach_minutes = 15,
@@ -50,6 +62,8 @@ local M = {
         abyss_tablet_for = "More Abysses",
         abyss_tablet_must = false,
         abyss_tablet_roll = false,
+        abyss_tablet_own = false,
+        abyss_tablet_slots = own_slots("Abyss", 3, "towerabyss4additionalchance, towerabyssadditionalchance, towerabyssincreasedrewards"),
         abyss_no_water = true,
         abyss_minutes = 15,
         hideout_min_ex = 0,
@@ -1177,11 +1191,48 @@ local function usable_slots(node, wrow)
     return usable
 end
 
-local function ritual_slots(mc, slots, role)
+local function is_for(slot, kind)
+    return (slot.type .. " " .. slot.contains):lower():find(kind:lower(), 1, true) ~= nil
+end
+
+local function with_kind(slots, kind, prefer, optional)
+    local at = 1
+    for i, s in ipairs(slots) do
+        if s.enabled and is_for(s, kind) then
+            if not optional then s.optional, s.yields = false, nil end
+            return slots
+        end
+        if s.unique and at == i then at = i + 1 end
+    end
+    table.insert(slots, at, {
+        enabled = true, contains = "", type = kind, blacklist = "", optional = optional, roll = false, regal = "off", number = kind, prefer = prefer,
+    })
+    return slots
+end
+
+function M.slots(list, own)
+    local out = {}
+    for i, t in ipairs(list or {}) do
+        local slot = W.tablet_slot(t)
+        slot.number, slot.from = i, t
+        slot.yields = own == true and slot.optional or nil
+        out[i] = slot
+    end
+    return out
+end
+
+function M.own_slots(mc, key)
+    return mc[key .. "_own"] == true and M.slots(mc[key .. "_slots"], true) or nil
+end
+
+function M.ritual_slots(mc, slots, role)
     local wanted = role == "tablet" or (role == "ritual" and mc.ritual_tablet_natural == true)
+    local own = mc.ritual_tablet_own == true
     local covered = false
     for _, s in ipairs(slots) do
-        if (s.type .. " " .. s.contains):lower():find("ritual", 1, true) then
+        if s.unique then
+            covered = covered or own and s.enabled
+        elseif is_for(s, "Ritual") then
             s.enabled = s.enabled and wanted
             covered = covered or s.enabled
         else
@@ -1213,7 +1264,7 @@ local ABYSS_PREFER = {
 local function goal_slots(slots, kind, count, must, roll, prefer)
     local own, rest = {}, {}
     for _, s in ipairs(slots) do
-        local fits = (s.type .. " " .. s.contains):lower():find(kind:lower(), 1, true) ~= nil
+        local fits = is_for(s, kind)
         if fits and s.enabled then own[#own + 1] = s else rest[#rest + 1] = s end
     end
     for i = #own + 1, math.max(1, math.min(4, tonumber(count) or 3)) do
@@ -1229,15 +1280,17 @@ end
 function M.breach_slots(mc, slots, role)
     if role == "hive" and mc.breach_tablet_hive ~= true then
         for _, s in ipairs(slots) do
-            if (s.type .. " " .. s.contains):lower():find("breach", 1, true) then s.enabled = false end
-            s.skip_type = "Breach"
+            if is_for(s, "Breach") then s.enabled = false end
+            if not s.unique then s.skip_type = "Breach" end
         end
         return slots
     end
+    if mc.breach_tablet_own == true then return with_kind(slots, "Breach", nil, true) end
     return goal_slots(slots, "Breach", mc.breach_tablet_count, mc.breach_tablet_must, mc.breach_tablet_roll, BREACH_PREFER[mc.breach_tablet_for] or BREACH_PREFER["Hiveblood"])
 end
 
 function M.abyss_slots(mc, slots)
+    if mc.abyss_tablet_own == true then return with_kind(slots, "Abyss", nil, true) end
     return goal_slots(slots, "Abyss", mc.abyss_tablet_count, mc.abyss_tablet_must, mc.abyss_tablet_roll, ABYSS_PREFER[mc.abyss_tablet_for] or ABYSS_PREFER["More Abysses"])
 end
 
@@ -1251,6 +1304,7 @@ function M.king_slots(mode)
     local out = {}
     if mode == "transit" then return out end
     local s = King.settings()
+    if s.tablet_own == true then return with_kind(M.slots(s.tablet_slots, true), "Ritual", KING_PREFER[1], mode ~= "tablet") end
     local function add(contains, prefer, optional, yields)
         out[#out + 1] = {
             enabled = true, contains = contains, type = "Ritual", blacklist = "", optional = optional, roll = false, regal = "off",
@@ -1281,17 +1335,13 @@ function M.tablet_list(mc, role)
 end
 
 local function tablet_slots_cfg(mc)
-    if st.node and st.node.king then return M.king_slots(st.node.king) end
-    local out = {}
-    for _, t in ipairs(M.tablet_list(mc, st.node and st.node.expedition)) do
-        local slot = W.tablet_slot(t)
-        slot.number = #out + 1
-        out[#out + 1] = slot
-    end
-    if st.node and st.node.ritual and mc.ritual_tablets ~= false then return ritual_slots(mc, out, st.node.ritual) end
-    if st.node and st.node.breach and mc.breach_tablets ~= false then return M.breach_slots(mc, out, st.node.breach) end
-    if st.node and st.node.abyss and mc.abyss_tablets ~= false then return M.abyss_slots(mc, out) end
-    return out
+    local node = st.node or {}
+    if node.king then return M.king_slots(node.king) end
+    local shared = M.slots(M.tablet_list(mc, node.expedition))
+    if node.ritual and mc.ritual_tablets ~= false then return M.ritual_slots(mc, M.own_slots(mc, "ritual_tablet") or shared, node.ritual) end
+    if node.breach and mc.breach_tablets ~= false then return M.breach_slots(mc, M.own_slots(mc, "breach_tablet") or shared, node.breach) end
+    if node.abyss and mc.abyss_tablets ~= false then return M.abyss_slots(mc, M.own_slots(mc, "abyss_tablet") or shared) end
+    return shared
 end
 
 local function any_tablet_slot(slots)

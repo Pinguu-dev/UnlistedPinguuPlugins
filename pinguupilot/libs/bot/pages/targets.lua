@@ -60,7 +60,10 @@ end
 
 local function distance_card(cl)
     kit.card("How far away does the bot stand?", function()
-        W.number(cl, "fight_distance", "Fight from", { min = 0, max = 80, unit = "cells", detail = "0 = as far as your skills reach" })
+        W.number(cl, "fight_distance", "Fight from", { min = 0, max = 80, unit = "cells", detail = "0 = fits your skills" })
+        kit.reveal("fight_auto", (tonumber(cl.fight_distance) or 0) == 0, function()
+            W.number(cl, "fight_max", "But not farther than", { min = 10, max = 90, unit = "cells", detail = "Goes closer by itself when nothing gets hurt" })
+        end)
         W.toggle(cl, "circle", "Keep moving around the target", "Needs a distance of 16 or more")
         if Bot.story_on() then
             kit.space(8)

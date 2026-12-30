@@ -143,6 +143,7 @@ local function run(e, task, ctx, st)
         st.used[id] = true
         return "fail", kwhy
     end
+    if not ctx.bot.may_act(ctx.act.skill_ms(key)) then return "running", "waiting, a hit is coming" end
     local c, cwhy = Move.context()
     if not c then
         s.misses += 1

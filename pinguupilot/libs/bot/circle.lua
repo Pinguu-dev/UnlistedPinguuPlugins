@@ -72,10 +72,7 @@ local function pick(ctx, target, near)
     local sees = open(pos, target, "sight")
     for i = 1, math.min(MAX_CHECKS, #found) do
         local c = found[i]
-        if not sees or open(c, target, "sight") then
-            local danger = core.nav.get_danger(c)
-            if not danger or not danger.in_danger then return c end
-        end
+        if (not sees or open(c, target, "sight")) and require("bot.evade.engine").clear_way(c) then return c end
     end
     return nil
 end

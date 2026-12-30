@@ -63,9 +63,10 @@ local function picture_of(t)
 end
 
 local function mods_text(t)
-    local with, without = Choices.describe("tablet", t.contains), Choices.describe("tablet", t.blacklist)
+    local with, without, wish = Choices.describe("tablet", t.contains), Choices.describe("tablet", t.blacklist), Choices.describe("tablet", t.wish)
     local parts = {}
     if with then parts[1] = "with " .. with end
+    if wish then parts[#parts + 1] = "best with " .. wish end
     if without then parts[#parts + 1] = "without " .. without end
     return #parts > 0 and table.concat(parts, ", ") or nil
 end
@@ -99,24 +100,11 @@ local function filled_text(list)
 end
 
 local function base_slots(dm, role)
-    local out = {}
-    for i, t in ipairs(Bot.by_id.device.tablet_list(dm, role)) do
-        out[i] = Ways.tablet_slot(t)
-        out[i].from = t
-    end
-    return out
+    return Bot.by_id.device.slots(Bot.by_id.device.tablet_list(dm, role))
 end
 
-local function ritual_slots(dm, slots, wanted)
-    local covered = false
-    for _, s in ipairs(slots) do
-        if (s.type .. " " .. s.contains):lower():find("ritual", 1, true) then
-            s.enabled = s.enabled and wanted
-            covered = covered or s.enabled
-        end
-    end
-    if wanted and not covered then table.insert(slots, 1, { enabled = true, type = "Ritual", contains = "", optional = true }) end
-    return slots
+local function goal_base(dm, key)
+    return Bot.by_id.device.own_slots(dm, key) or base_slots(dm)
 end
 
 local function cells(slots, wish)
@@ -125,7 +113,7 @@ local function cells(slots, wish)
         if s.enabled and #out < MAX_SLOTS then
             local cell
             if s.from then
-                cell = { title = kind_text(s.from), text = s.from.take ~= "unique" and mods_text(s.from) or nil, picture = picture_of(s.from) }
+                cell = { title = kind_text(s.from), text = s.unique and "when you have one" or mods_text(s.from), picture = picture_of(s.from) }
             elseif s.contains == FAITH then
                 cell = { title = FAITH, text = "when you have one", picture = "tablet_ritual" }
             else
@@ -150,28 +138,31 @@ end
 
 BUILD[RITUAL] = function(dm)
     if dm.ritual_tablets == false then return "Your goal is Ritual, but its own tablets are off. So the rule \"All maps\" counts.", { { "Every map", cells(base_slots(dm)) } } end
-    return "Your goal is Ritual. A map without a Ritual gets a Ritual tablet, \"All maps\" fills the slots that are left.", {
-        { "Normal maps", cells(ritual_slots(dm, base_slots(dm), true)) },
-        { "Ritual maps", cells(ritual_slots(dm, base_slots(dm), dm.ritual_tablet_natural == true)) },
+    local why = dm.ritual_tablet_own == true and "Your goal is Ritual and you chose its tablets yourself."
+        or "Your goal is Ritual. A map without a Ritual gets a Ritual tablet, \"All maps\" fills the slots that are left."
+    return why, {
+        { "Normal maps", cells(Bot.by_id.device.ritual_slots(dm, goal_base(dm, "ritual_tablet"), "tablet")) },
+        { "Ritual maps", cells(Bot.by_id.device.ritual_slots(dm, goal_base(dm, "ritual_tablet"), "ritual")) },
     }
 end
 
 BUILD[BREACH] = function(dm)
     if dm.breach_tablets == false then return "Your goal is Breach, but its own tablets are off. So the rule \"All maps\" counts.", { { "Every map", cells(base_slots(dm)) } } end
     local device, wish = Bot.by_id.device, "best for " .. tostring(dm.breach_tablet_for)
-    local rows = { { dm.breach_hives == true and "Normal maps" or "Every map", cells(device.breach_slots(dm, base_slots(dm), "breach"), wish) } }
-    if dm.breach_hives == true then rows[2] = { "Hives", cells(device.breach_slots(dm, base_slots(dm), "hive"), wish) } end
-    return "Your goal is Breach. Its tablets go in first, \"All maps\" fills the slots that are left.", rows
+    local rows = { { dm.breach_hives == true and "Normal maps" or "Every map", cells(device.breach_slots(dm, goal_base(dm, "breach_tablet"), "breach"), wish) } }
+    if dm.breach_hives == true then rows[2] = { "Hives", cells(device.breach_slots(dm, goal_base(dm, "breach_tablet"), "hive"), wish) } end
+    return dm.breach_tablet_own == true and "Your goal is Breach and you chose its tablets yourself." or "Your goal is Breach. Its tablets go in first, \"All maps\" fills the slots that are left.", rows
 end
 
 BUILD[ABYSS] = function(dm)
     if dm.abyss_tablets == false then return "Your goal is Abyss, but its own tablets are off. So the rule \"All maps\" counts.", { { "Every map", cells(base_slots(dm)) } } end
-    local slots = Bot.by_id.device.abyss_slots(dm, base_slots(dm))
-    return "Your goal is Abyss. Its tablets go in first, \"All maps\" fills the slots that are left.", { { "Every map", cells(slots, "best for " .. tostring(dm.abyss_tablet_for)) } }
+    local slots = Bot.by_id.device.abyss_slots(dm, goal_base(dm, "abyss_tablet"))
+    return dm.abyss_tablet_own == true and "Your goal is Abyss and you chose its tablets yourself." or "Your goal is Abyss. Its tablets go in first, \"All maps\" fills the slots that are left.", { { "Every map", cells(slots, "best for " .. tostring(dm.abyss_tablet_for)) } }
 end
 
 BUILD[KING] = function()
-    return "Your goal is " .. King.NAME .. ". It only uses its own tablets, \"All maps\" rests. Maps on the way to a Ritual get none.", {
+    local how = King.settings().tablet_own == true and "You chose its tablets yourself" or "It only uses its own tablets"
+    return "Your goal is " .. King.NAME .. ". " .. how .. ", \"All maps\" rests. Maps on the way to a Ritual get none.", {
         { "Path and Ritual maps", cells(Bot.by_id.device.king_slots("rite"), "best Ritual mods") },
     }
 end
@@ -234,17 +225,22 @@ local function now_card(dm, theme, active)
     end)
 end
 
-local function goal_text(on, count, kind)
+local function goal_text(on, own, count, kind)
     if not on then return "Off, uses All maps" end
+    if own then return "Your own choice, " .. filled(own) .. " of " .. MAX_SLOTS .. " slots" end
     return "Up to " .. count .. " " .. kind .. (count == 1 and " tablet" or " tablets")
 end
 
 local RULES = {
     { id = ALL, title = "All maps", picture = "tablet", text = function(dm) return filled_text(dm.tablets) end },
-    { id = RITUAL, title = "Ritual", picture = "tablet_ritual", text = function(dm) return goal_text(dm.ritual_tablets ~= false, 1, "Ritual") end },
-    { id = BREACH, title = "Breach", picture = "tablet_breach", text = function(dm) return goal_text(dm.breach_tablets ~= false, dm.breach_tablet_count or 3, "Breach") end },
-    { id = ABYSS, title = "Abyss", picture = "tablet_abyss", text = function(dm) return goal_text(dm.abyss_tablets ~= false, dm.abyss_tablet_count or 3, "Abyss") end },
-    { id = KING, title = King.NAME, picture = "ritual", text = function() return King.settings().faith == true and "Freedom of Faith and Ritual tablets" or "Ritual tablets" end },
+    { id = RITUAL, title = "Ritual", picture = "tablet_ritual", text = function(dm) return goal_text(dm.ritual_tablets ~= false, dm.ritual_tablet_own and dm.ritual_tablet_slots, 1, "Ritual") end },
+    { id = BREACH, title = "Breach", picture = "tablet_breach", text = function(dm) return goal_text(dm.breach_tablets ~= false, dm.breach_tablet_own and dm.breach_tablet_slots, dm.breach_tablet_count or 3, "Breach") end },
+    { id = ABYSS, title = "Abyss", picture = "tablet_abyss", text = function(dm) return goal_text(dm.abyss_tablets ~= false, dm.abyss_tablet_own and dm.abyss_tablet_slots, dm.abyss_tablet_count or 3, "Abyss") end },
+    { id = KING, title = King.NAME, picture = "ritual", text = function()
+        local s = King.settings()
+        if s.tablet_own == true then return "Your own choice, " .. filled(s.tablet_slots) .. " of " .. MAX_SLOTS .. " slots" end
+        return s.faith == true and "Freedom of Faith and Ritual tablets" or "Ritual tablets"
+    end },
 }
 if EF then
     RULES[#RULES + 1] = { id = EXPEDITION, title = "Expedition", picture = "tablet_expedition", text = function(dm)
@@ -254,6 +250,7 @@ if EF then
 end
 
 local OWN_SWITCH = { [RITUAL] = "ritual_tablets", [BREACH] = "breach_tablets", [ABYSS] = "abyss_tablets" }
+local OWN_CHOICE = { [RITUAL] = "ritual_tablet_own", [BREACH] = "breach_tablet_own", [ABYSS] = "abyss_tablet_own" }
 
 local function use_text(dm, active, id)
     if dm.strategy == MANUAL or Bot.story_on() then return nil end
@@ -261,6 +258,7 @@ local function use_text(dm, active, id)
     local own = active == KING or switch and dm[switch] ~= false or active == EXPEDITION and (dm.exp_way_own == true or dm.exp_grand_own == true)
     if id == active then return (own or id == ALL) and "In use now: " or "Your goal: " end
     if id ~= ALL or active == KING or active == EXPEDITION and dm.exp_way_own == true and dm.exp_grand_own == true then return nil end
+    if own and OWN_CHOICE[active] and dm[OWN_CHOICE[active]] == true then return nil end
     return own and "Also in use: " or "In use now: "
 end
 
@@ -357,7 +355,19 @@ local function type_field(t)
     W.choice(t, "type", "Kind", known)
 end
 
-local function slot_body(dm, t)
+local COPIED = { "type", "contains", "wish", "blacklist", "optional", "roll", "regal" }
+
+local function copy_button(list, t)
+    if #list < 2 or not kit.button("Use this for every normal slot", { kind = "ghost", icon = W.icon("copy") }) then return end
+    for _, other in ipairs(list) do
+        if other ~= t and other.take ~= "unique" then
+            for _, key in ipairs(COPIED) do other[key] = t[key] end
+        end
+    end
+    Store.touch()
+end
+
+local function slot_body(dm, list, t)
     local theme = core.ui.theme()
     kit.field("Take", function()
         local ch, i = kit.segmented("take", { "Normal tablets", "Unique tablet" }, t.take == "unique" and 2 or 1)
@@ -371,8 +381,10 @@ local function slot_body(dm, t)
         pick_unique(dm, t)
     else
         type_field(t)
-        Choices.pick(t, "contains", "Must have", "tablet", { placeholder = "Anything", color = theme.success })
-        Choices.pick(t, "blacklist", "Must not have", "tablet", { placeholder = "None", color = theme.error })
+        local only = t.type and t.type ~= "" and t.type ~= "Any" and t.type or nil
+        Choices.pick(t, "wish", "Nice to have", "tablet", { placeholder = "Nothing special", only = only, detail = "These go first, the first mod counts most" })
+        Choices.pick(t, "contains", "Must have", "tablet", { placeholder = "Anything", color = theme.success, only = only, detail = "Without all of these it stays in the stash" })
+        Choices.pick(t, "blacklist", "Must not have", "tablet", { placeholder = "None", color = theme.error, only = only })
     end
     W.toggle(t, "optional", "Run the map without it", "When there is none left")
     must_note(t.optional == false)
@@ -381,10 +393,11 @@ local function slot_body(dm, t)
     kit.reveal("tablet_regal", t.roll ~= false, function()
         pick(t, "regal", "Use Regal Orbs", { "off", "match", "complete" }, { "Never", "When it already fits", "When one mod is missing" })
     end)
+    copy_button(list, t)
 end
 
-local function slot_list(dm, key)
-    local list = dm[key]
+local function slot_list(dm, key, owner)
+    local list = (owner or dm)[key]
     kit.text("Switch a slot on, then click it to choose the tablet.", { muted = true })
     local rows = {}
     for i, t in ipairs(list) do
@@ -393,7 +406,7 @@ local function slot_list(dm, key)
             picture = picture_of(t), icon = "layers", fixed = true,
         }
     end
-    local event = RowList.draw(key, rows, { open = open_slot, body = function(i) slot_body(dm, list[i]) end })
+    local event = RowList.draw(key, rows, { open = open_slot, body = function(i) slot_body(dm, list, list[i]) end })
     if event then
         local changed
         open_slot, changed = RowList.apply(event, list, open_slot)
@@ -407,40 +420,66 @@ local function shared_link(dm, title)
     Parts.link(title, filled_text(dm.tablets) .. ", click to change", "tablets", ALL, { icon = "layers" })
 end
 
+local function who_picks(dm, owner, key, use, automatic, note)
+    local flag, slots = key .. "_own", key .. "_slots"
+    local names = { "Automatic", "I choose" }
+    if use then table.insert(names, 1, "Use All maps") end
+    local first = #names - 1
+    local mode = use and dm[use] == false and 1 or owner[flag] == true and first + 1 or first
+    kit.field("Who picks the tablets?", function()
+        local ch, i = kit.segmented(flag, names, mode)
+        if not ch then return end
+        mode, open_slot = i, nil
+        if use then dm[use] = i > 1 end
+        if i >= first then owner[flag] = i > first end
+        Store.touch()
+    end, { wide = true })
+    kit.space(4)
+    local all = kit.running()
+    if all or mode == first then automatic() end
+    if all or mode > first then
+        slot_list(dm, slots, owner)
+        if note then kit.text(note, { muted = true }) end
+    end
+    return mode - first
+end
+
 local function all_editor(dm)
     kit.card("Tablets for all maps", function() slot_list(dm, "tablets") end)
 end
 
+local function rest_from_all(dm, mode)
+    if mode < 0 then shared_link(dm, "All slots come from All maps") elseif mode == 0 then shared_link(dm, "The other slots come from All maps") end
+end
+
 local function ritual_editor(dm)
     kit.card("Tablets for Ritual", function()
-        W.toggle(dm, "ritual_tablets", "Use a Ritual tablet", "On maps without a Ritual")
-        kit.reveal("ritual_tablets", dm.ritual_tablets == true, function()
-            W.toggle(dm, "ritual_tablet_natural", "Also on Ritual maps")
+        local mode = who_picks(dm, dm, "ritual_tablet", "ritual_tablets", function()
+            kit.text("Puts one Ritual tablet into maps that have no Ritual.", { muted = true })
             W.toggle(dm, "ritual_tablet_roll", "Improve it with currency")
         end)
-        shared_link(dm, dm.ritual_tablets == true and "The other slots come from All maps" or "All slots come from All maps")
+        kit.reveal("ritual_natural", mode >= 0, function() W.toggle(dm, "ritual_tablet_natural", "Ritual tablets on Ritual maps too", "Off = saves them for the other maps") end)
+        rest_from_all(dm, mode)
     end)
 end
 
 local function counted_editor(dm, key, kind, gains, extra)
-    local on = dm[key .. "s"] == true
     kit.card("Tablets for " .. kind, function()
-        W.toggle(dm, key .. "s", "Use " .. kind .. " tablets", "Each one adds " .. (kind == "Abyss" and "an " or "a ") .. kind)
-        kit.reveal(key .. "s", on, function()
+        local mode = who_picks(dm, dm, key, key .. "s", function()
             W.number(dm, key .. "_count", "At most", { min = 1, max = MAX_SLOTS, unit = "tablets" })
             W.choice(dm, key .. "_for", "Best for", gains, "Tablets with these mods go first")
             W.toggle(dm, key .. "_must", "Never without a tablet", "Off = also runs maps when they are used up")
             must_note(dm[key .. "_must"] == true)
             W.toggle(dm, key .. "_roll", "Improve them with currency")
-            if extra then extra() end
         end)
-        shared_link(dm, on and "The other slots come from All maps" or "All slots come from All maps")
+        if extra then extra(mode >= 0) end
+        rest_from_all(dm, mode)
     end)
 end
 
 local function breach_editor(dm)
-    counted_editor(dm, "breach_tablet", "Breach", Bot.by_id.device.BREACH_GAINS, function()
-        kit.reveal("breach_hives", dm.breach_hives == true, function() W.toggle(dm, "breach_tablet_hive", "Also in Hives") end)
+    counted_editor(dm, "breach_tablet", "Breach", Bot.by_id.device.BREACH_GAINS, function(on)
+        kit.reveal("breach_hives", on and dm.breach_hives == true, function() W.toggle(dm, "breach_tablet_hive", "Also in Hives") end)
     end)
 end
 
@@ -448,14 +487,16 @@ local function abyss_editor(dm)
     counted_editor(dm, "abyss_tablet", "Abyss", Bot.by_id.device.ABYSS_GAINS)
 end
 
-local function king_editor()
+local function king_editor(dm)
     local s = King.settings()
     kit.card("Tablets for " .. King.NAME, function()
-        W.toggle(s, "faith", "Use Freedom of Faith", "A unique tablet with unlimited rerolls")
-        W.toggle(s, "tablet_must", "Never without a Ritual tablet", "Off = also runs the path when they are used up")
-        must_note(s.tablet_must == true)
-        kit.space(4)
-        kit.text("The other slots take your Ritual tablets with the best mods. A map without its own Ritual always needs one.", { muted = true })
+        who_picks(dm, s, "tablet", nil, function()
+            W.toggle(s, "faith", "Use Freedom of Faith", "A unique tablet with unlimited rerolls")
+            W.toggle(s, "tablet_must", "Never without a Ritual tablet", "Off = also runs the path when they are used up")
+            must_note(s.tablet_must == true)
+            kit.space(4)
+            kit.text("The other slots take your Ritual tablets with the best mods. A map without its own Ritual always needs one.", { muted = true })
+        end, "A map without its own Ritual always needs a Ritual tablet, whatever you choose.")
     end)
 end
 
@@ -497,7 +538,7 @@ end
 local function help_card(theme, active)
     kit.card("Which rule counts?", function()
         note(theme, "map", "Any goal without its own rule", "Uses All maps.", active == ALL)
-        note(theme, "layers", "Ritual, Breach and Abyss", "Their own tablets first, then All maps.", active == RITUAL or active == BREACH or active == ABYSS)
+        note(theme, "layers", "Ritual, Breach and Abyss", "Their own first. Automatic fills up from All maps.", active == RITUAL or active == BREACH or active == ABYSS)
         note(theme, "crown", King.NAME, "Only its own tablets. All maps rests.", active == KING)
         note(theme, "compass", "Expedition", "All maps, until you give it its own.", active == EXPEDITION)
         kit.text("More mods on the waystone open more slots.", { muted = true })
@@ -506,7 +547,7 @@ end
 
 local function craft_card(dm)
     kit.card("When a tablet is improved", function()
-        pick(dm, "tablet_exalt", "Use Exalted Orbs", { "off", "matching", "potential" }, { "Never", "When it already fits", "When it could still fit" }, "Not for " .. King.NAME)
+        pick(dm, "tablet_exalt", "Use Exalted Orbs", { "off", "matching", "potential" }, { "Never", "When it already fits", "When it could still fit" }, "Only for slots you let it improve")
     end)
 end
 

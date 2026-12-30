@@ -27,9 +27,9 @@ local GOAL_MODULE = {
     [Atlas.HIDEOUT_HUNTER] = "playerhideout",
 }
 local GOAL_TABLETS = {
-    [Atlas.RITUAL_FARMER] = { on = "ritual_tablets", name = "Ritual" },
-    [Atlas.BREACH_FARMER] = { on = "breach_tablets", name = "Breach", count = "breach_tablet_count" },
-    [Atlas.ABYSS_FARMER] = { on = "abyss_tablets", name = "Abyss", count = "abyss_tablet_count" },
+    [Atlas.RITUAL_FARMER] = { on = "ritual_tablets", own = "ritual_tablet_own", name = "Ritual" },
+    [Atlas.BREACH_FARMER] = { on = "breach_tablets", own = "breach_tablet_own", name = "Breach", count = "breach_tablet_count" },
+    [Atlas.ABYSS_FARMER] = { on = "abyss_tablets", own = "abyss_tablet_own", name = "Abyss", count = "abyss_tablet_count" },
 }
 local TAB_CHOICES = {
     { "device", "waystone_tabs", "waystones" }, { "device", "tablet_tabs", "tablets" },
@@ -120,8 +120,9 @@ end
 
 local function tablet_need(dm)
     if dm.strategy == MANUAL then return nil end
-    if King.active() then return "Ritual" end
+    if King.active() then return King.settings().tablet_own == true and "your choice for " .. King.NAME or "Ritual" end
     local own = GOAL_TABLETS[dm.strategy]
+    if own and dm[own.on] ~= false and dm[own.own] == true then return "your choice for " .. own.name end
     if own and dm[own.on] ~= false then return own.count and "up to " .. (dm[own.count] or 1) .. " " .. own.name or own.name end
     if dm.strategy == EXPEDITION and (dm.exp_way_own == true or dm.exp_grand_own == true) then return "own rules for Expedition" end
     local n = filled(dm.tablets)
@@ -172,7 +173,7 @@ end
 local function setup_story(rows)
     local mc = Store.module("story")
     local reach = tonumber(mc.fight_distance) or 0
-    rows[#rows + 1] = { title = "Playing: the story", text = "Fights from " .. (reach == 0 and "as far as your skills reach" or plural(reach, "cell")) .. ", stops after " .. plural(mc.deaths or 0, "death"), page = "story" }
+    rows[#rows + 1] = { title = "Playing: the story", text = "Fights from " .. (reach == 0 and "a distance that fits your skills" or plural(reach, "cell")) .. ", stops after " .. plural(mc.deaths or 0, "death"), page = "story" }
     rows[#rows + 1] = {
         title = mc.guide and "Leveling guide: " .. tostring(Leveling.guide().name) or "Leveling guide: none", page = "story",
         text = mc.guide and "Takes care of passives, gear and gems" or "Passives, gear and gems are up to you",

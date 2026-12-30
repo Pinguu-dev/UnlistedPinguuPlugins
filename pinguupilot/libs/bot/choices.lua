@@ -76,7 +76,10 @@ local function mod_options(domain)
                 g.hint = gives(row.Stats or "")
             else
                 for _, kind in ipairs(ONLY_ON) do
-                    if stem:find("^Tower" .. kind) then g.hint = "only " .. (TABLET_NAMES[kind] or kind) .. " tablets" end
+                    if stem:find("^Tower" .. kind) then
+                        g.only = TABLET_NAMES[kind] or kind
+                        g.hint = "only " .. g.only .. " tablets"
+                    end
                 end
             end
             groups[stem] = g
@@ -115,7 +118,27 @@ local BUILD = {
     end,
 }
 
-local function list_of(kind)
+local list_of
+
+local function fitting(kind, only)
+    local all = list_of(kind)
+    if not all.options or not only then return all end
+    all.fitting = all.fitting or {}
+    local list = all.fitting[only]
+    if list then return list end
+    list = { options = {}, index = {}, labels = {}, parent = all }
+    for _, o in ipairs(all.options) do
+        if not o.only or o.only == only then
+            list.options[#list.options + 1] = o
+            list.index[o.value] = #list.options
+            list.labels[#list.options] = o.label
+        end
+    end
+    all.fitting[only] = list
+    return list
+end
+
+function list_of(kind)
     local list = lists[kind]
     if list and (list.options or core.get_update_time() - list.at < RETRY_MS) then return list end
     list = { at = core.get_update_time(), options = BUILD[kind](), index = {}, labels = {} }
@@ -127,8 +150,11 @@ local function list_of(kind)
     return list
 end
 
-local function label_of(list, word)
+local label_of
+
+function label_of(list, word)
     local i = list.index[word]
+    if not i and list.parent then return label_of(list.parent, word) end
     return i and list.options[i].label or '"' .. word .. '"'
 end
 
@@ -176,7 +202,7 @@ end
 function C.pick(t, key, label, kind, opts)
     if kit.skim(label) then return end
     opts = opts or {}
-    local list = list_of(kind)
+    local list = fitting(kind, opts.only)
     if not list.options then
         W.text(t, key, label, "The list shows up once the game data is loaded")
         return

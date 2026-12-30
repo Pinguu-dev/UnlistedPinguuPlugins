@@ -141,13 +141,13 @@ CustomPatterns_Bosses:add("Metadata/Monsters/Quadrilla/QuadrillaW.ao", function(
 	end
 
 	if animation.name == "sweep_slam_pillar_left_01" then
-		local direction = Vector3(293.4079895019531, -374.4309997558594, 0):getRotatedZ(boss:getRotation())
+		local direction = (Vector3(293.4079895019531, -374.4309997558594, 0) / 10.869565217391305):getRotatedZ(boss:getRotation())
 
-		query.addPolygon(animation.position >= 2.0656689643859862, boss:getActorId(), 100, PolygonsXY.Rectangle(boss:getLocation(), boss:getLocation() + direction * 100, 25))
+		query.addPolygon(animation.position >= 2.0656689643859862, boss:getActorId(), 100, PolygonsXY.Rectangle(boss:getLocation(), boss:getLocation() + direction, 25))
 	elseif animation.name == "sweep_slam_pillar_right_01" then
-		local direction = Vector3(-391.1650085449219, -305.31298828125, 0):getRotatedZ(boss:getRotation())
+		local direction = (Vector3(-391.1650085449219, -305.31298828125, 0) / 10.869565217391305):getRotatedZ(boss:getRotation())
 
-		query.addPolygon(animation.position >= 1.841101312637329, boss:getActorId(), 100, PolygonsXY.Rectangle(boss:getLocation(), boss:getLocation() + direction * 100, 25))
+		query.addPolygon(animation.position >= 1.841101312637329, boss:getActorId(), 100, PolygonsXY.Rectangle(boss:getLocation(), boss:getLocation() + direction, 25))
 	elseif animation.name == "heavy_slam_pillar_01" then
 		query.addPolygon(animation.position >= 0.8426788091659546, boss:getActorId(), 100, PolygonsXY.Rectangle(boss:getLocation(), boss:getLocation() + Vector3(0, -100, 0):getRotatedZ(boss:getRotation()), 25))
 	elseif animation.name == "spin_slam_pillar_01" then
@@ -225,6 +225,10 @@ CustomPatterns_Bosses:add(JAMANRA_BEACON, function(beacon, query)
 	local destination = beacon:getDestination()
 	local state = beacon:getStateValueMap()
 
+	if beacon.stateless then
+		return
+	end
+
 	if state.tracking == 2 then
 		query.addBox(true, id, 300, location, destination + location:getDirectionVector(destination) * 10, 20)
 	elseif state.tracking == 1 then
@@ -245,6 +249,20 @@ CustomPatterns_Bosses:add(JAMANRA_BEACON, function(beacon, query)
 		query.addBox(true, id, 300, location - direction * 10, destination + direction * 10, 20)
 	else
 		query.addCircle(true, id, 300, destination, 55)
+	end
+end)
+CustomPatterns_Bosses:add("Metadata/Effects/Spells/monsters_effects/Act2_FOUR/PerennialKing/ao/sand_storm_arena.ao", function(storm, query)
+	for _, asala in ipairs(Infinity.PoE2.getActorsByAnimatedMetaPath("Metadata/NPC/Four_Act2/MarakethMatriarch.ao")) do
+		local rotation = asala:getRotation()
+		local origin = asala:getLocation() - Vector3(0, 10, 0):getRotatedZ(rotation)
+
+		local function at(x, y)
+			return origin + Vector3(x, y, 0):getRotatedZ(rotation)
+		end
+
+		query.addPolygon(true, storm:getActorId(), 300, { at(-20, 0), at(-20, 300), at(-320, 300), at(-320, -100), at(320, -100), at(320, 300), at(20, 300), at(20, 0) })
+
+		return
 	end
 end)
 CustomPatterns_Bosses:add(JAMANRA_FENCE, function(fence, query)
@@ -465,14 +483,20 @@ CustomPatterns_Bosses:add("Metadata/Monsters/VaalForgeMaster/VaalForgeMaster.ao"
 		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Pill(boss:getLocation(), boss:getLocation() + Vector3(0, -30, 0):getRotatedZ(boss:getRotation()), 20, 10))
 	end
 
+	local action = boss:getCurrentAction()
+
+	if action == nil then
+		return
+	end
+
 	if animation.name == "volcanic_fissure_01" then
 		local location = boss:getLocation()
 
-		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Rectangle(location, location + location:getDirectionVector(boss:getCurrentAction():getDestinationLocation()) * 200, 30))
+		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Rectangle(location, location + location:getDirectionVector(action:getDestinationLocation()) * 200, 30))
 	end
 
 	if animation.name == "hammer_attack_01" and animation.position >= 1 then
-		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Circle(boss:getCurrentAction():getDestinationLocation(), 20, 10))
+		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Circle(action:getDestinationLocation(), 20, 10))
 	end
 end)
 CustomPatterns_Bosses:add("Metadata/Monsters/VaalForgeMaster/Lava/lava_edge.ao", function(lava, query)
@@ -532,14 +556,14 @@ CustomPatterns_Bosses:add("Metadata/Monsters/VaalMonsters/ViperNapuatzi/ViperNap
 		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Rectangle(boss:getLocation(), boss:getLocation() + Vector3(0, -200, 0):getRotatedZ(boss:getRotation()), 10))
 	end
 
-	if animation.name == "spear_attack_jump_move_01" and boss:getCurrentDamagePattern() ~= nil then
+	if animation.name == "spear_attack_jump_move_01" then
 		local location = boss:getLocation()
 		local destination = boss:getDestination()
 
 		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Pill(location, destination + location:getDirectionVector(destination) * 20, 15, 12))
 	end
 
-	if animation.name == "spear_dash_fwd_02" and boss:getCurrentDamagePattern() ~= nil then
+	if animation.name == "spear_dash_fwd_02" then
 		local location = boss:getLocation()
 		local destination = boss:getDestination()
 
@@ -721,7 +745,7 @@ local function falling_mech(mech, animation, query)
 	local now = core.get_update_time()
 	if last_stand.id ~= mech:getActorId() then last_stand = { id = mech:getActorId(), at = now, name = nil } end
 	local name = animation and animation.name or "none"
-	if last_stand.name ~= name then
+	if last_stand.name ~= name and not Shim.asking then
 		last_stand.name = name
 		core.log(string.format("Bot: the machine is beaten and about to explode: %s after %.1f s", name, (now - last_stand.at) / 1000))
 	end
@@ -924,8 +948,10 @@ CustomPatterns_Bosses:add("Metadata/Monsters/FallenYamaTheWhite/FallenYamaTheWhi
 		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Circle(boss:getLocation(), 30, 20))
 	end
 
-	if (animation.name == "totems_end_ground_01" or animation.name == "totems_end_ground_02") and animation.position >= 1.45 then
-		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Circle(boss:getCurrentAction():getDestinationLocation(), 30, 20))
+	local action = boss:getCurrentAction()
+
+	if action ~= nil and (animation.name == "totems_end_ground_01" or animation.name == "totems_end_ground_02") and animation.position >= 1.45 then
+		query.addPolygon(true, boss:getActorId(), 100, PolygonsXY.Circle(action:getDestinationLocation(), 30, 20))
 	end
 end)
 CustomPatterns_Bosses:add("Metadata/Monsters/PrisonerMonsterBoss/PrisonerMonsterBoss.ao", function(boss, query)
@@ -1022,6 +1048,8 @@ end)
 CustomPatterns_Bosses:add("Metadata/Effects/Spells/monsters_effects/Act4_FOUR/CaptainRoth/Sand/sand_tornado.ao", function(actor, query)
 	query.addCircle(true, actor:getActorId(), 100, actor:getLocation(), 25)
 end)
+local BLACK_PRINCE_DASHES = { dash_01 = 0.798, dash_02 = 0.783, chrono_dash_01 = 0.812, chrono_dash_02 = 0.826 }
+
 CustomPatterns_Bosses:add("Metadata/Monsters/FaridunOlroth/FaridunBlackPrince.ao", function(actor, query)
 	local animation = actor:getCurrentAnimation()
 
@@ -1029,20 +1057,11 @@ CustomPatterns_Bosses:add("Metadata/Monsters/FaridunOlroth/FaridunBlackPrince.ao
 		return
 	end
 
-	if animation.name == "dash_01" and animation.position >= 0.798 then
-		query.addPolygon(true, actor:getActorId(), 100, PolygonsXY.Pill(actor:getLocation(), actor:getCurrentAction():getDestinationLocation(), 20, 20))
-	end
+	local dash = BLACK_PRINCE_DASHES[animation.name]
+	local action = dash ~= nil and animation.position >= dash and actor:getCurrentAction() or nil
 
-	if animation.name == "dash_02" then
-		if animation.position >= 0.783 then
-			query.addPolygon(true, actor:getActorId(), 100, PolygonsXY.Pill(actor:getLocation(), actor:getCurrentAction():getDestinationLocation(), 20, 20))
-		end
-	elseif animation.name == "chrono_dash_01" then
-		if animation.position >= 0.812 then
-			query.addPolygon(true, actor:getActorId(), 100, PolygonsXY.Pill(actor:getLocation(), actor:getCurrentAction():getDestinationLocation(), 20, 20))
-		end
-	elseif animation.name == "chrono_dash_02" and animation.position >= 0.826 then
-		query.addPolygon(true, actor:getActorId(), 100, PolygonsXY.Pill(actor:getLocation(), actor:getCurrentAction():getDestinationLocation(), 20, 20))
+	if action ~= nil then
+		query.addPolygon(true, actor:getActorId(), 100, PolygonsXY.Pill(actor:getLocation(), action:getDestinationLocation(), 20, 20))
 	end
 
 	if animation.name == "slam_rupture_01" and animation.position >= 1.059 then
@@ -1110,8 +1129,10 @@ CustomPatterns_Bosses:add("Metadata/Monsters/ChaosGodOwlBoss/IceOwl/IceOwlBoss.a
 		return
 	end
 
-	if animation.name == "dash_up_01" then
-		query.addPolygon(true, actor:getActorId(), 100, PolygonsXY.Circle(actor:getCurrentAction():getDestinationLocation(), 30, 20))
+	local action = actor:getCurrentAction()
+
+	if animation.name == "dash_up_01" and action ~= nil then
+		query.addPolygon(true, actor:getActorId(), 100, PolygonsXY.Circle(action:getDestinationLocation(), 30, 20))
 	end
 
 	if animation.name == "dash_kick_combo_01" then
@@ -1130,8 +1151,10 @@ CustomPatterns_Bosses:add("Metadata/Monsters/VaalMonsters/Living/BloodPriests/Bl
 		return
 	end
 
-	if animation.name == "claw_whirling_blades_01" and animation.position >= 0.3 then
-		query.addPolygon(true, actor:getActorId(), 100, PolygonsXY.Pill(actor:getLocation(), actor:getCurrentAction():getDestinationLocation(), 20, 20))
+	local action = actor:getCurrentAction()
+
+	if animation.name == "claw_whirling_blades_01" and animation.position >= 0.3 and action ~= nil then
+		query.addPolygon(true, actor:getActorId(), 100, PolygonsXY.Pill(actor:getLocation(), action:getDestinationLocation(), 20, 20))
 	end
 
 	if animation.name == "claw_flurry_move_02" and animation.position >= 5 then

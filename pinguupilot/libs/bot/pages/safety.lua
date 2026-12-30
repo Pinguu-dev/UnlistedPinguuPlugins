@@ -25,6 +25,7 @@ local function dodge_switches(e)
     kit.section("Ground and explosions")
     Parts.switches({
         { t = e, key = "ground", label = "Ground effects", icon = "flame" },
+        { t = e, key = "siphon", label = "Mana draining rings", icon = "droplet", detail = "Around some rare monsters" },
         { t = e, key = "delayed", label = "Delayed blasts", icon = "clock" },
         { t = e, key = "on_death", label = "Death explosions", icon = "skull" },
         { t = e, key = "effect_patterns", label = "Exploding orbs", icon = "circle-dot" },
@@ -46,6 +47,7 @@ local function dodge_card(e)
             if Bot.running and not Bot.dangers.live then kit.text("Slams and beams are not seen right now: " .. Bot.dangers.why, { muted = true }) end
             Parts.more("evade", "Fine tuning", function()
                 W.number(e, "react", "Step away before the hit", { min = 0.3, max = 2.5, decimals = 1, step = 0.1, unit = "s", detail = "Earlier for big areas" })
+                W.toggle(e, "hard_hits", "Always dodge what hits hard", "Even if it is switched off above")
                 W.toggle(e, "predict", "Guess where monsters walk")
                 kit.reveal("void_fog", e.void_fog == true, function()
                     kit.section("Amanamu's fog")
@@ -73,7 +75,7 @@ end
 
 local function attack_card(e)
     kit.card("Keep attacking", function()
-        W.toggle(e, "strike", "Attack between dodges", "Stops for one attack when it only dodges")
+        W.toggle(e, "strike", "Attack between dodges", "Accepts a small hit when it could not attack for that long")
         kit.reveal("strike", e.strike ~= false, function()
             W.number(e, "strike_every", "At the latest after", { min = 0.5, max = 8, decimals = 1, step = 0.5, unit = "s" })
         end)

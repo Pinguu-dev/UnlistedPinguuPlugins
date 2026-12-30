@@ -1,4 +1,5 @@
 local Move = require("bot.move")
+local Poe = require("poe")
 
 local Act = {}
 
@@ -9,6 +10,8 @@ local DIRECT_RANGE = 25
 local NO_PROGRESS_MS = 5000
 local SETTLE_MS = 1000
 local CLOSE_AFTER_SENDS = 2
+local INTERACT_MS = 250
+local CAST_MS = 700
 
 local last = {}
 local approach = {}
@@ -46,6 +49,34 @@ end
 
 Act.holding = nil
 
+local function may_act(ms)
+    return require("bot.init").may_act(ms)
+end
+
+local lengths = { at = -math.huge, ms = {} }
+
+local function base_ms(key)
+    if not key or key == 0 then return nil end
+    local now = core.get_update_time()
+    if now - lengths.at >= 1000 then lengths = { at = now, ms = {} } end
+    local ms = lengths.ms[key]
+    if ms then return ms end
+    local stats = core.skill_book.get_skill_stats(key)
+    local function stat(name) return tonumber(Poe.read_stat(stats, name)) or 0 end
+    ms = math.max(stat("attack_duration_ms"), stat("spell_cast_duration_ms"))
+    if stat("skill_is_instant") ~= 0 then ms = 0 elseif ms <= 0 then ms = -1 end
+    lengths.ms[key] = ms
+    return ms
+end
+
+function Act.skill_ms(key)
+    local ms = base_ms(key)
+    if not ms or ms < 0 then return CAST_MS end
+    if ms == 0 then return 0 end
+    local me = core.object_manager.get_local_player()
+    return ms / (1 + (me and Poe.entity_stat(me, "virtual_action_speed_+%") or 0) / 100)
+end
+
 function Act.release_due(now)
     local h = Act.holding
     if h and now >= h.until_at then
@@ -63,6 +94,7 @@ function Act.send_interact(entity)
         local okI, it = pcall(entity.get_interaction, entity)
         local channelled = okI and type(it) == "table" and it.channelled == true
         local hold_s = channelled and math.max(1.5, (tonumber(it.duration_s) or 0) + 0.5) or 0
+        if not may_act(channelled and hold_s * 1000 or INTERACT_MS) then return false, "no time before the next hit" end
         core.log("Bot: sending interact with " .. tostring(entity:get_path()) .. (channelled and (" (hold " .. hold_s .. " s)") or ""))
         local r, w = core.combat.interact(entity, ctx, { queued = true })
         if r then
@@ -218,7 +250,7 @@ function Act.open_service(ctx, npc, category, key, pick)
         if not ok then return "waiting", tostring(w) end
         return "sent"
     end
-    if ctx.pilot.casting() then return "waiting" end
+    if ctx.pilot.casting() or not may_act(INTERACT_MS) then return "waiting" end
     if not Act.every("service:" .. key, 1500, ctx.now) then return "waiting" end
     local mods = Act.talk_mods(npc, category)
     if mods then
@@ -248,7 +280,7 @@ function Act.interact(ctx, entity, key, opts)
     end
     local ast, awhy = Act.approach(ctx, entity, key, opts)
     if ast ~= "arrived" then return ast, awhy end
-    if ctx.pilot.casting() and not opts.force then return "waiting" end
+    if ctx.pilot.casting() and not opts.force or not may_act(INTERACT_MS) then return "waiting" end
     if Act.every("interact:" .. key, opts.retry_ms or RETRY_MS, ctx.now) then
         local ok, why = Act.send_interact(entity)
         if not ok then return "waiting", tostring(why) end
@@ -272,7 +304,7 @@ function Act.pickup(ctx, entity, key)
         if st ~= "arrived" then return "moving" end
         if d > PICK_FROM_EDGE then return "fail", string.format("no_way, the way ends %.0f cells before it", d) end
     end
-    if Act.every("pickup:" .. key, 450, ctx.now) then
+    if may_act(INTERACT_MS) and Act.every("pickup:" .. key, 450, ctx.now) then
         local ok = Act.send_interact(entity)
         if not ok and Move.mouse_fallback then core.input.pick_up(entity) end
         return "sent"
@@ -338,7 +370,7 @@ function Act.own_portal(me, range)
 end
 
 function Act.open_portal(now, fallback_key)
-    if not Act.every("portal_scroll", 3500, now) then return false, "wait" end
+    if not may_act(CAST_MS) or not Act.every("portal_scroll", 3500, now) then return false, "wait" end
     local ctx = core.combat.get_context({ unattended = true })
     if ctx and core.travel and core.travel.open_portal then
         local r, why = core.travel.open_portal(ctx)

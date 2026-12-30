@@ -2607,13 +2607,13 @@ function M.overlay(theme)
         end
         for i, w in ipairs(v.wplan) do
             if near(w) and not v.wput[i] then
-                wp:ring(w.x, w.y, radius, { width = 4, glow = 8, color = plan_color })
+                wp:ring(w.x, w.y, radius, { material = "light", width = 4, glow = 8, color = plan_color })
                 wp:text(w.x, w.y, "Plan " .. i, { size = 15, font = "semibold", color = plan_color })
             end
         end
         for i, w in ipairs(v.wput) do
             if near(w) then
-                wp:ring(w.x, w.y, radius, { width = 5, glow = 10, color = put_color })
+                wp:ring(w.x, w.y, radius, { material = "light", width = 5, glow = 10, color = put_color })
                 wp:text(w.x, w.y, "Placed " .. i, { size = 15, font = "semibold", color = put_color })
             end
         end

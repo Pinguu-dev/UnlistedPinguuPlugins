@@ -12,7 +12,7 @@ local AREAS_SHOWN, ROWS_SHOWN = 10, 8
 local REFRESH_MS = 3000
 local SEP = "  >  "
 local ALSO = {
-    { "dodge", "evade", "roll", "blink", "ausweichen", "rolle" }, { "loot", "pickup", "pick up", "beute", "aufheben" },
+    { "dodge", "evade", "roll", "blink", "ausweichen", "rolle" }, { "hits", "damage", "slam", "treffer", "schaden" }, { "loot", "pickup", "pick up", "beute", "aufheben" },
     { "stash", "tab", "truhe", "lager" }, { "town", "stadt", "hideout" }, { "sell", "vendor", "verkaufen" }, { "price", "worth", "value", "preis", "wert" },
     { "key", "hotkey", "taste" }, { "flask", "potion", "flasche" }, { "deaths", "dying", "die", "tod", "sterben" }, { "break", "rest", "pause" },
     { "distance", "range", "within", "abstand", "reichweite", "entfernung" }, { "time", "minutes", "zeit" }, { "login", "log in", "disconnect", "relog", "einloggen" },

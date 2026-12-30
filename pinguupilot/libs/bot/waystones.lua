@@ -467,12 +467,13 @@ function W.tablet_slot(t)
         local names = t.unique or ""
         return {
             enabled = t.enabled == true and #W.words(names) > 0, contains = names, type = "Any", blacklist = "",
-            optional = t.optional ~= false, roll = false, regal = "off",
+            optional = t.optional ~= false, roll = false, regal = "off", unique = true,
         }
     end
+    local wish = W.words(t.wish)
     return {
         enabled = t.enabled == true, contains = t.contains or "", type = t.type or "Any", blacklist = t.blacklist or "",
-        optional = t.optional ~= false, roll = t.roll ~= false, regal = t.regal or "off",
+        optional = t.optional ~= false, roll = t.roll ~= false, regal = t.regal or "off", prefer = #wish > 0 and wish or nil,
     }
 end
 

@@ -1215,32 +1215,22 @@ local function run_fight(task, ctx)
         if not dormant and fighting then task.state.wander = nil end
         return "running", "walking around the " .. tostring(e:get_name() or "boss") .. " area to wake it"
     end
-    local okH, hp = pcall(e.get_health, e)
-    hp = okH and tonumber(hp) or nil
-    if hp and (task.state.hp == nil or hp < task.state.hp) then
-        task.state.hp = hp
-        task.state.hp_at = ctx.now
-    end
     Trace.log("clear raycast")
     local okS, body = pcall(e.get_object_size, e)
     local size = okS and type(body) == "table" and (body.footprint or body.size) or 0
     local ex, ey = Poe.edge(ctx.pos.x, ctx.pos.y, p.x, p.y, size)
     local okR, ray = pcall(core.nav.raycast, ctx.pos, { x = ex, y = ey }, { layer = "sight" })
     local hidden = okR and type(ray) == "table" and ray.blocked == true
-    local no_damage = fighting and task.state.hp_at and ctx.now - task.state.hp_at > 2500
-    if d > 10 + (size >= 8 and size or 0) and (hidden or no_damage) then
+    if d > 10 + (size >= 8 and size or 0) and hidden then
         local res, why = Move.to(ctx, dest, task.key .. ":los", { near = 8, urgent = true })
         if res == "fail" then return "fail", why end
-        if res == "arrived" then task.state.hp_at = ctx.now end
-        return "running", hidden and "moving into line of sight" or "moving closer, no damage dealt"
+        return "running", "moving into line of sight"
     end
-    local fd = ctx.bot.fight_distance()
-    if fd > 0 then reach = math.min(reach, fd / 0.8) end
     if fighting and ctx.pilot.out_of_reach() then reach = math.min(reach, d * 0.9) end
     if (d > reach * 0.8 or (not fighting and d > reach * 0.4)) and (ds.direct or Move.dist(ctx.pos, dest) > 6) then
         local res, why = Move.to(ctx, dest, task.key, { near = ds.direct and math.max(4, reach * 0.4) or 4 })
         if res == "fail" then return "fail", why end
-        return "running", "closing in"
+        return "running", require("bot.distance").closer() and "moving closer, no damage dealt" or "closing in"
     end
     if fighting then
         Move.circle(ctx, p, reach * 0.7)

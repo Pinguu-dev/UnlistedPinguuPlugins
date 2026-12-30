@@ -1,4 +1,6 @@
-local Shim = {}
+local Shim = { dry = false, loose = false, asking = false, broken = false, turn = nil }
+
+local NONE = 0 / 0
 
 local V = {}
 V.__index = V
@@ -91,8 +93,8 @@ function PolygonsXY.Cone(center, destination, angle, segments)
 		center
 	}
 
-	for r = -angle / 2, angle / 2, angle / segments do
-		table.insert(points, center + direction:getRotatedZ(math.rad(r)))
+	for i = 0, segments do
+		table.insert(points, center + direction:getRotatedZ(math.rad(-angle / 2 + angle * i / segments)))
 	end
 
 	return points
@@ -120,8 +122,8 @@ function PolygonsXY.ConeMinWidth(center, destination, angle, segments, minWidth)
 		right + direction:getRotatedZ(math.rad(-angle / 2))
 	}
 
-	for r = -angle / 2, angle / 2, angle / segments do
-		table.insert(points, center + direction:getRotatedZ(math.rad(r)))
+	for i = 0, segments do
+		table.insert(points, center + direction:getRotatedZ(math.rad(-angle / 2 + angle * i / segments)))
 	end
 
 	return points
@@ -199,6 +201,27 @@ function PolygonsXY.Donut(center, innerRadius, outerRadius, segments)
 	return points
 end
 
+local function xy(v) return { x = v.X, y = v.Y } end
+
+local PRIMS = {
+    Circle = function(c, r) return { kind = "circle", x = c.X, y = c.Y, radius = r } end,
+    Cone = function(c, d, a)
+        local dx, dy = d.X - c.X, d.Y - c.Y
+        return { kind = "sector", x = c.X, y = c.Y, inner = 0, outer = math.sqrt(dx * dx + dy * dy), mid = math.atan2(dy, dx), half = math.rad(a) / 2 }
+    end,
+    Rectangle = function(a, b, w) return { kind = "box", from = xy(a), to = xy(b), width = w } end,
+    Pill = function(a, b, r) return { kind = "pill", from = xy(a), to = xy(b), radius = r } end,
+    Donut = function(c, i, o) return { kind = "ring", x = c.X, y = c.Y, inner = i, outer = o } end,
+}
+
+for name, prim in pairs(PRIMS) do
+    local build = PolygonsXY[name]
+    PolygonsXY[name] = function(a, b, c, d)
+        local points = build(a, b, c, d)
+        if #points >= 3 and not points.prim then points.prim = prim(a, b, c) end
+        return points
+    end
+end
 
 Shim.PolygonsXY = PolygonsXY
 
@@ -214,7 +237,12 @@ Shim.wrap = wrap
 function A:getLocation()
     if not self.loc then
         local ok, q = pcall(self.e.get_position, self.e)
-        self.loc = ok and q and Vector3(q.x, q.y, 0) or Vector3(0, 0, 0)
+        if ok and q then
+            self.loc = Vector3(q.x, q.y, 0)
+        else
+            self.loc = Vector3(NONE, NONE, 0)
+            Shim.broken = true
+        end
     end
     return self.loc
 end
@@ -227,18 +255,20 @@ end
 function A:getRotation()
     if self.rot == nil then
         local ok, f = pcall(self.e.get_facing, self.e)
-        self.rot = ok and type(f) == "table" and f.radians or 0
+        self.rot = ok and type(f) == "table" and f.radians or NONE
+        if self.rot ~= self.rot then Shim.broken = true end
     end
     return self.rot
 end
 
 function A:getCurrentAnimation()
     if self.anim == nil then
-        local ok, an = pcall(self.e.get_animation, self.e)
+        local ok, an, why = pcall(self.e.get_animation, self.e)
         if ok and type(an) == "table" then
-            self.anim = { name = an.name or "", position = an.position_s or 0 }
+            self.anim = { name = an.name or "", position = an.position_s or 0, length = an.clip_duration_s, rate = (an.speed or 1) * (an.global_speed or 1), active = an.active == true }
         else
             self.anim = false
+            if tostring(why):find("read_failed", 1, true) then Shim.broken = true end
         end
     end
     return self.anim or nil
@@ -251,22 +281,27 @@ end
 
 function A:actionState()
     if self.act == nil then
-        local ok, st = pcall(self.e.get_action_state, self.e)
+        local ok, st, why = pcall(self.e.get_action_state, self.e)
         self.act = ok and type(st) == "table" and st or false
+        if not self.act and tostring(why):find("read_failed", 1, true) then Shim.broken = true end
     end
     return self.act or nil
 end
 
 function A:getCurrentAction()
     local st = self:actionState()
-    if not st or not st.busy then return nil end
+    if not st or not st.busy then
+        if not Shim.dry then return nil end
+        st = {}
+    end
     local actor = self
     local skill = st.skill
     return {
         getDestinationLocation = function()
             local t = st.target_pos or st.alt_target_pos
             if t then return Vector3(t.x, t.y, 0) end
-            return actor:getLocation()
+            if Shim.dry then return actor:getLocation() + Vector3(0, -30, 0) end
+            return Vector3(NONE, NONE, 0)
         end,
         getSkill = function()
             if not skill then return nil end
@@ -283,21 +318,38 @@ function A:getCurrentAction()
     }
 end
 
+function A:goal()
+    if self.dest == nil then
+        local ok, d = pcall(self.e.get_destination, self.e)
+        self.dest = ok and type(d) == "table" and d.x and Vector3(d.x, d.y, 0) or false
+    end
+    return self.dest or nil
+end
+
 function A:getDestination()
-    local ok, d = pcall(self.e.get_destination, self.e)
-    if ok and type(d) == "table" and d.x then return Vector3(d.x, d.y, 0) end
-    return self:getLocation()
+    local d = self:goal()
+    if d then return d end
+    if Shim.loose then return self:getLocation() end
+    if Shim.dry then return self:getLocation() + Vector3(0, -30, 0) end
+    local st = self:actionState()
+    local t = st and st.busy and (st.target_pos or st.alt_target_pos)
+    return t and Vector3(t.x, t.y, 0) or Vector3(NONE, NONE, 0)
 end
 
 function A:isCurrentlyLiveObject()
-    local ok, v = pcall(self.e.is_valid, self.e)
-    return ok and v ~= false
+    if self.live == nil then
+        local ok, v = pcall(self.e.is_valid, self.e)
+        self.live = ok and v ~= false
+    end
+    return self.live
 end
 
 function A:getStateValueMap()
     if self.sm == nil then
-        local ok, sm = pcall(self.e.get_state_machine, self.e)
+        local ok, sm, why = pcall(self.e.get_state_machine, self.e)
         self.sm = ok and type(sm) == "table" and sm or {}
+        self.stateless = not ok or type(sm) ~= "table"
+        if self.stateless and (not ok or tostring(why):find("read_failed", 1, true)) then Shim.broken = true end
     end
     return self.sm
 end
@@ -307,14 +359,24 @@ function A:getStateValue(key)
 end
 
 function A:getParent()
-    local ok, p = pcall(self.e.get_parent, self.e)
-    if ok and p then return wrap(p) end
-    return nil
+    if self.parent == nil then
+        local ok, p = pcall(self.e.get_parent, self.e)
+        self.parent = ok and p and wrap(p) or false
+    end
+    return self.parent or nil
 end
 
 function A:getStatValue(id)
-    local ok, v = pcall(self.e.get_stat, self.e, id)
-    return ok and v or 0
+    local stats = self.stats
+    if not stats then
+        stats = {}
+        self.stats = stats
+    end
+    if stats[id] == nil then
+        local ok, v = pcall(self.e.get_stat, self.e, id)
+        stats[id] = ok and v or 0
+    end
+    return stats[id]
 end
 
 function A:isMoving()
@@ -328,18 +390,27 @@ function A:isAttacking()
 end
 
 function A:isAttackable()
-    local ok, v = pcall(self.e.is_targetable, self.e)
-    return ok and v == true
+    if self.attackable == nil then
+        local ok, v = pcall(self.e.is_targetable, self.e)
+        self.attackable = ok and v == true
+    end
+    return self.attackable
 end
 
 function A:isAlive()
-    local ok, v = pcall(self.e.is_alive, self.e)
-    return ok and v == true
+    if self.alive == nil then
+        local ok, v = pcall(self.e.is_alive, self.e)
+        self.alive = ok and v == true
+    end
+    return self.alive
 end
 
 function A:getHealthPercent()
-    local ok, v = pcall(self.e.get_health_percent, self.e)
-    return ok and tonumber(v) or 100
+    if self.health == nil then
+        local ok, v = pcall(self.e.get_health_percent, self.e)
+        self.health = ok and tonumber(v) or 100
+    end
+    return self.health
 end
 
 function A:isHostile()
@@ -358,14 +429,22 @@ function A:getAnimatedMetaPath()
     return ok and p or nil
 end
 
+local listed, listed_turn = {}, nil
+
 local function by_ao(ao)
-    local out = {}
+    if Shim.dry then return {} end
+    if Shim.turn ~= listed_turn then listed, listed_turn = {}, Shim.turn end
+    local out = Shim.turn and listed[ao]
+    if out then return out end
+    out = {}
     for _, e in ipairs(core.object_manager.get_entities({ ao_path = ao, max_distance = 250 }) or {}) do out[#out + 1] = wrap(e, ao) end
+    listed[ao] = out
     return out
 end
 
 local function by_path(path)
     local out = {}
+    if Shim.dry then return out end
     for _, e in ipairs(core.object_manager.get_entities({ path_prefix = path, max_distance = 250 }) or {}) do
         local p = tostring(e:get_path() or "")
         if p == path or p:sub(1, #path + 1) == path .. "@" then out[#out + 1] = wrap(e) end
@@ -402,25 +481,54 @@ end
 
 Shim.CustomPatterns = CustomPatterns
 
+local function known(p)
+    return p.x == p.x and p.y == p.y
+end
+
+local function whole(s)
+    if s.points then
+        for _, p in ipairs(s.points) do
+            if not known(p) then return false end
+        end
+        return true
+    end
+    if s.from then return known(s.from) and known(s.to) end
+    return known(s) and (s.mid == nil or s.mid == s.mid)
+end
+
 function Shim.query(out)
     local q = {}
-    local function hi(v) return v == true end
-    q.addPolygon = function(high, _, _, points)
+    local function put(high, id, s)
+        if not whole(s) then return end
+        s.high, s.owner = high == true, id
+        out[#out + 1] = s
+    end
+    q.addPolygon = function(high, id, _, points)
+        if not points then return end
+        if points.prim then
+            put(high, id, points.prim)
+            return
+        end
         local list = {}
-        for _, p in ipairs(points or {}) do list[#list + 1] = { x = p.X, y = p.Y } end
+        for _, p in ipairs(points) do list[#list + 1] = { x = p.X, y = p.Y } end
         if #list >= 3 then
-            out[#out + 1] = { kind = "polygon", points = list, high = hi(high) }
+            put(high, id, { kind = "polygon", points = list })
         elseif #list == 2 then
-            out[#out + 1] = { kind = "box", from = list[1], to = list[2], width = 4, high = hi(high) }
+            put(high, id, { kind = "box", from = list[1], to = list[2], width = 4 })
         elseif #list == 1 then
-            out[#out + 1] = { kind = "circle", x = list[1].x, y = list[1].y, radius = 4, high = hi(high) }
+            put(high, id, { kind = "circle", x = list[1].x, y = list[1].y, radius = 4 })
         end
     end
-    q.addCircle = function(high, _, _, loc, radius)
-        if loc and radius and radius > 0 then out[#out + 1] = { kind = "circle", x = loc.X, y = loc.Y, radius = radius, high = hi(high) } end
+    q.addCircle = function(high, id, _, loc, radius)
+        if loc and radius and radius > 0 then put(high, id, { kind = "circle", x = loc.X, y = loc.Y, radius = radius }) end
     end
-    q.addBox = function(high, _, _, from, to, width)
-        if from and to then out[#out + 1] = { kind = "box", from = { x = from.X, y = from.Y }, to = { x = to.X, y = to.Y }, width = width or 4, high = hi(high) } end
+    q.addBox = function(high, id, _, from, to, width)
+        if not from or not to then return end
+        if from == to then
+            q.addCircle(high, id, nil, from, (width or 4) / 2)
+            return
+        end
+        put(high, id, { kind = "box", from = { x = from.X, y = from.Y }, to = { x = to.X, y = to.Y }, width = width or 4 })
     end
     return q
 end

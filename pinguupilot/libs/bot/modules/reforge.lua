@@ -75,7 +75,13 @@ local function tablet_kept_by(row)
     if King.active() and W.tablet_matches({ contains = "", type = "Ritual", blacklist = "" }, row) then return "Ritual" end
     if mc.strategy == "Breach Farmer" and mc.breach_tablets ~= false and W.tablet_matches({ contains = "", type = "Breach", blacklist = "" }, row) then return "Breach" end
     if mc.strategy == "Abyss Farmer" and mc.abyss_tablets ~= false and W.tablet_matches({ contains = "", type = "Abyss", blacklist = "" }, row) then return "Abyss" end
-    for _, list in ipairs({ mc.tablets or {}, mc.exp_way_own == true and mc.exp_way_tablets or {}, mc.exp_grand_own == true and mc.exp_grand_tablets or {} }) do
+    local king = King.settings()
+    local lists = {
+        mc.tablets or {}, mc.exp_way_own == true and mc.exp_way_tablets or {}, mc.exp_grand_own == true and mc.exp_grand_tablets or {},
+        mc.ritual_tablet_own == true and mc.ritual_tablet_slots or {}, mc.breach_tablet_own == true and mc.breach_tablet_slots or {},
+        mc.abyss_tablet_own == true and mc.abyss_tablet_slots or {}, king.tablet_own == true and king.tablet_slots or {},
+    }
+    for _, list in ipairs(lists) do
         for index, t in ipairs(list) do
             local slot = W.tablet_slot(t)
             if slot.enabled and W.tablet_matches(slot, row) then return index end

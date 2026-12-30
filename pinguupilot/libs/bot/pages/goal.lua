@@ -446,14 +446,17 @@ local function filled(list)
     return n
 end
 
-local function counted(on, count, kind)
+local function counted(on, own, count, kind)
     if on == false then return "No " .. kind .. " tablets", false end
+    if own == true then return "Your own choice for " .. kind, true end
     return "Up to " .. count .. " " .. kind .. " tablets in each map", true
 end
 
 local function tablets_state(dm, goal)
-    if goal == Atlas.BREACH_FARMER then return counted(dm.breach_tablets, dm.breach_tablet_count, "Breach") end
-    if goal == Atlas.ABYSS_FARMER then return counted(dm.abyss_tablets, dm.abyss_tablet_count, "Abyss") end
+    if goal == Atlas.BREACH_FARMER then return counted(dm.breach_tablets, dm.breach_tablet_own, dm.breach_tablet_count, "Breach") end
+    if goal == Atlas.ABYSS_FARMER then return counted(dm.abyss_tablets, dm.abyss_tablet_own, dm.abyss_tablet_count, "Abyss") end
+    if goal == King.NAME and King.settings().tablet_own == true then return "Your own choice for " .. King.NAME, true end
+    if goal == Atlas.RITUAL_FARMER and dm.ritual_tablets ~= false and dm.ritual_tablet_own == true then return "Your own choice for Ritual", true end
     if goal == King.NAME then return King.settings().tablet_must and "Ritual tablets, never a map without one" or "Ritual tablets as long as you have some", true end
     if goal == Atlas.RITUAL_FARMER and dm.ritual_tablets ~= false then return "Ritual tablets when no Ritual map is close", true end
     if goal == EXPEDITION and (dm.exp_way_own or dm.exp_grand_own) then return "Own tablets for Expedition", true end

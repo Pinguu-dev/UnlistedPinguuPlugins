@@ -1,11 +1,11 @@
 id = "healthbars"
 name = "Health Bars"
-version = "1.5.0"
+version = "1.6.0"
 author = "Pinguu"
 description = "Health bars over monsters with energy shield, Runic Ward, rarity, danger tags, buff timers, stun build-up, hit timing, damage numbers and a boss bar."
 icon = "heart-pulse"
 entry = "main.lua"
-sdk = "8"
+sdk = "37"
 default_enabled = true
 screens = ["in_game"]
 tick_ms = 33

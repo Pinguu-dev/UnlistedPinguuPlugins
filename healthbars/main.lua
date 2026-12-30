@@ -28,6 +28,9 @@ local cfg = {
     show_cast = true,
     glass = true,
     glow = true,
+    body_glow = true,
+    body_edge = true,
+    body_glow_size = 24,
     fade_far = true,
     scale_by_rarity = true,
     detail_budget = 24,
@@ -1244,9 +1247,85 @@ local function scene_sync(list, now)
     core.log_warning("Health Bars: the slim bars are drawn the old way, " .. tostring(why))
 end
 
+local BODY_COLOR = { rare = { 255, 205, 80, 255 }, unique = { 255, 120, 40, 255 } }
+local BODY_READ_MS = 1000
+local body = { layer = nil, looks = nil, broken = false, seen = {}, count = 0 }
+
+local function body_clear()
+    if body.count > 0 then body.layer:clear() end
+    body.seen, body.count = {}, 0
+end
+
+local function body_looks()
+    local wanted = cfg.body_glow_size .. "," .. tostring(cfg.body_edge)
+    if body.looks == wanted then return nil end
+    for rarity, color in pairs(BODY_COLOR) do
+        local size = math.min(80, cfg.body_glow_size * (rarity == "unique" and 1.33 or 1))
+        local parts = { { "glow", unit = "world", size = size, color = color } }
+        if cfg.body_edge then parts[2] = { "outline", width = 2.5, color = color } end
+        local ok, why = core.scene.look("body_" .. rarity, parts)
+        if not ok then return why end
+    end
+    body.looks = wanted
+    return nil
+end
+
+local function body_item(row, now)
+    local known = body.seen[row.id]
+    if not known or now >= known.at then
+        local rarity = row.entity:get_rarity()
+        if not known or known.rarity ~= rarity then
+            known = { rarity = rarity }
+            if BODY_COLOR[rarity] then known.item = { at = { entity = row.entity }, look = "body_" .. rarity, when = { alive = true } } end
+        end
+        known.at = now + BODY_READ_MS
+    end
+    return known
+end
+
+local function body_fill(list, now)
+    local why = body_looks()
+    if why then return why end
+    if not body.layer then
+        body.layer, why = core.scene.layer("body_glow", { depth = "world" })
+        if not body.layer then return why end
+    end
+    local seen, items, count = {}, {}, 0
+    for _, row in ipairs(list) do
+        local known = body_item(row, now)
+        seen[row.id] = known
+        if known.item then
+            items[row.id] = known.item
+            count = count + 1
+        end
+    end
+    body.seen = seen
+    if count == 0 and body.count == 0 then return nil end
+    local did
+    did, why = body.layer:sync(items)
+    if not did then return why end
+    for _, id in ipairs(did.stale) do seen[id] = nil end
+    body.count = count
+    return nil
+end
+
+local function body_sync(list, now)
+    if body.broken then return end
+    if not cfg.body_glow then
+        body_clear()
+        return
+    end
+    local ok, why = pcall(body_fill, list, now)
+    if ok and not why then return end
+    body.broken = true
+    body_clear()
+    core.log_warning("Health Bars: monsters do not glow, " .. tostring(why))
+end
+
 function on_tick(stage)
     if stage ~= core.stage.IN_GAME or not cfg.enabled then
         scene_clear()
+        body_clear()
         tracked = {}
         bosses = {}
         return
@@ -1256,6 +1335,7 @@ function on_tick(stage)
     local me = core.object_manager.get_local_player()
     if not me or not me:is_valid() then
         scene_clear()
+        body_clear()
         tracked = {}
         return
     end
@@ -1267,6 +1347,7 @@ function on_tick(stage)
     })
     if type(monsters) ~= "table" then
         scene_clear()
+        body_clear()
         tracked = {}
         return
     end
@@ -1300,6 +1381,7 @@ function on_tick(stage)
         if not alive[id] then hits[id] = nil end
     end
     scene_sync(list, core.get_update_time() or 0)
+    body_sync(list, core.get_update_time() or 0)
 end
 
 function on_render()
@@ -1360,6 +1442,7 @@ end
 
 function on_area_change()
     scene_clear()
+    body_clear()
     info_cache = {}
     immune_cache = {}
     buff_cache = {}
@@ -1562,9 +1645,23 @@ function on_workspace()
                         if ch then cfg.glass = v; save() end
                     end, { detail = "Blurs the game behind each bar" })
                 end)
-                kit.field("Glow on rare and unique", function()
+                kit.field("Glowing bars", function()
                     local ch, v = kit.toggle("glow", cfg.glow)
                     if ch then cfg.glow = v; save() end
+                end, { detail = "On rare and unique monsters" })
+                kit.field("Glowing monsters", function()
+                    local ch, v = kit.toggle("body_glow", cfg.body_glow)
+                    if ch then cfg.body_glow = v; save() end
+                end, { detail = "Rares shine gold, uniques orange" })
+                kit.reveal("body_glow_more", cfg.body_glow, function()
+                    kit.field("Sharp edge", function()
+                        local ch, v = kit.toggle("body_edge", cfg.body_edge)
+                        if ch then cfg.body_edge = v; save() end
+                    end, { detail = "A line around the monster" })
+                    kit.field("Glow size", function()
+                        local ch, v = kit.number("body_glow_size", cfg.body_glow_size, { min = 4, max = 60 })
+                        if ch then cfg.body_glow_size = v; save() end
+                    end)
                 end)
                 kit.field("Detail reads per frame", function()
                     local ch, v = kit.number("detail", cfg.detail_budget, { min = 0, max = 80 })

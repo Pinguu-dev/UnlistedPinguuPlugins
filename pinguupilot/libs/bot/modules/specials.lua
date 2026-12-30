@@ -18,6 +18,7 @@ local SEND_LIMIT = 6
 local LEVER_SAFETY_RADIUS = 150
 local LEVER_CLOSE_RADIUS = 50
 local LEVER_COMMIT_MS = 4000
+local LEVER_STALLS = 2
 local STALL_MS = 10000
 local STALL_SKIP_MS = 30000
 local STALL_GAP_MS = 3000
@@ -453,6 +454,7 @@ local function stalled(ctx, x)
     st.engaged[x.mob] = nil
     st.skip = st.skip or {}
     st.skip[x.mob] = ctx.now + STALL_SKIP_MS
+    st.stalls = (st.stalls or 0) + 1
     st.at = -math.huge
     core.log(string.format("Bot: %s: monster %s at %.0f,%.0f cannot be hit, going on without it", tostring(x.label), tostring(x.mob), x.x, x.y))
     return true
@@ -476,9 +478,18 @@ local function hold(ctx, out, key, label, extra)
     live(out, key, { x = ctx.pos.x, y = ctx.pos.y }, label, 1000000, extra)
 end
 
+local function hittable(r)
+    local e = r.entity
+    if not e then return true end
+    local ok, can = pcall(function()
+        return e:is_alive() ~= false and e:is_hostile() ~= false and e:is_targetable() ~= false and e:cannot_be_damaged() ~= true
+    end)
+    return (not ok or can) and not require("bot.immune").skip(r)
+end
+
 local function threat_ok(ctx, r)
     if st.skip and (st.skip[r.id] or 0) > ctx.now then return false end
-    return (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id)
+    return (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) and hittable(r)
 end
 
 local function nearest_threat(ctx, range, check)
@@ -521,7 +532,7 @@ local function safe_lever(ctx, out, lever, label, extra)
     st.pulling = st.pulling or {}
     local committed = st.pulling[id] and ctx.now - st.pulling[id] < LEVER_COMMIT_MS
     local radius = committed and LEVER_CLOSE_RADIUS or LEVER_SAFETY_RADIUS
-    local mob = nearest_threat(ctx, 300, function(r)
+    local mob = (st.stalls or 0) < LEVER_STALLS and nearest_threat(ctx, 300, function(r)
         local dx, dy = r.x - lp.x, r.y - lp.y
         return dx * dx + dy * dy < radius * radius and reachable(r, 3)
     end)

@@ -52,7 +52,49 @@ function Move.track(ticket, label)
     if ticket then tracked[#tracked + 1] = { ticket = ticket, label = label } end
 end
 
+local LET_GO_MS = 2000
+local ENDED = { failed = true, cancelled = true, arrived = true, releasing = true }
+local keyups, orphans = {}, {}
+
+local function send_keyup(key)
+    local u = keyups[key]
+    local r = core.combat.release_skill(key, { queued = true })
+    if r and not r.ticket then
+        keyups[key] = nil
+    else
+        u.ticket = r and r.ticket or nil
+    end
+end
+
+local function key_up(key)
+    keyups[key] = { till = core.get_update_time() + LET_GO_MS }
+    send_keyup(key)
+end
+
+local function let_go(handle)
+    if core.movement.release_request(handle) then return true end
+    local r = core.movement.get_request(handle)
+    return not r or ENDED[r.state] == true
+end
+
+local function retry_releases()
+    local now = core.get_update_time()
+    for key, u in pairs(keyups) do
+        local done, why = nil, nil
+        if u.ticket then done, why = core.combat.poll_action(u.ticket) end
+        if done or now > u.till then
+            keyups[key] = nil
+        elseif why ~= "pending" then
+            send_keyup(key)
+        end
+    end
+    for handle, till in pairs(orphans) do
+        if let_go(handle) or now > till then orphans[handle] = nil end
+    end
+end
+
 function Move.poll_tracked()
+    retry_releases()
     local keep = {}
     for _, t in ipairs(tracked) do
         local r, why = core.combat.poll_action(t.ticket)
@@ -106,7 +148,47 @@ local function move_skill_key()
     return nil
 end
 
+local MODE_MS = 1000
+local request = nil
+local input_mode = { at = -math.huge, value = nil }
+
+local function mode_now()
+    local now = core.get_update_time()
+    if now - input_mode.at >= MODE_MS then
+        local ok, m = pcall(core.movement.get_input_mode)
+        input_mode.at, input_mode.value = now, ok and type(m) == "table" and m.mode or nil
+    end
+    return input_mode.value
+end
+
+local function release_request()
+    local handle = request
+    request = nil
+    if not handle or let_go(handle) then return true end
+    orphans[handle] = core.get_update_time() + LET_GO_MS
+    return false
+end
+
+local function steer(w, c)
+    if not request then return false end
+    local r = core.movement.update_request(request, w, c)
+    if not r then
+        release_request()
+        return false
+    end
+    if not ENDED[r.state] then return true end
+    request = nil
+    return false
+end
+
+local function refused_row(r, why)
+    if r and (r.state == "failed" or r.state == "cancelled") then return nil, r.reason or r.state end
+    return r, why
+end
+
 function Move.stop_moving()
+    Move.ordered = nil
+    release_request()
     local keep = {}
     for _, t in ipairs(tracked) do
         if t.label ~= "move" then keep[#keep + 1] = t end
@@ -120,12 +202,14 @@ end
 function Move.release_all()
     if Move.sprint_stop then Move.sprint_stop("stopped") end
     pcall(core.combat.cancel_actions)
+    release_request()
     tracked = {}
     local key = move_skill_key()
     if key then core.combat.release_skill(key, { queued = true }) end
 end
 
 function Move.reset(keep_job)
+    Move.ordered = nil
     Move.move_logged = false
     if job and not keep_job then pcall(job.cancel, job) end
     goal, path, job, waypoint, ticket = nil, nil, nil, nil, nil
@@ -140,8 +224,12 @@ local function world(cell)
     return core.nav.grid_to_world(cell.x, cell.y)
 end
 
+local function world_of(cell)
+    return core.nav.grid_to_world(math.floor(cell.x), math.floor(cell.y))
+end
+
 local FENCE_LIFE_MS = 400
-local ROLL_LENGTH = 20
+local ROLL_LENGTH = 46
 local fence = nil
 
 function Move.set_fence(f)
@@ -169,7 +257,20 @@ local function roll_leaves_fence(pos, cell)
     return (land.x - fence.x) ^ 2 + (land.y - fence.y) ^ 2 >= (pos.x - fence.x) ^ 2 + (pos.y - fence.y) ^ 2
 end
 
+Move.guard = nil
+Move.dodging = false
+
+local function guarded(cell)
+    if Move.dodging or not Move.guard or Move.guard(cell) then
+        Move.ordered = { x = cell.x, y = cell.y }
+        return false
+    end
+    if anchor then anchor.at = core.get_update_time() end
+    return true
+end
+
 function Move.issue(cell)
+    if guarded(cell) then return false, "waiting for a hit" end
     cell = inside_fence(cell)
     local w = world(cell)
     if not w then return false, "no_world_point" end
@@ -182,9 +283,10 @@ function Move.issue(cell)
             Move.move_logged = true
             core.log(string.format("Bot: sending move_to (%.0f, %.0f, %.0f)", w.x, w.y, w.z or 0))
         end
-        local r, why = core.combat.move_to(w, ctx)
+        local r, why = refused_row(core.combat.move_to(w, ctx))
         if r then
             ticket = r.ticket
+            request = r.handle
             Move.native_why = nil
             Move.track(r.ticket, "move")
             return true
@@ -798,25 +900,6 @@ function Move.travelling(now, pos)
     return dist(pos, path[#path]) > 6
 end
 
-function Move.safe_ahead(pos, limit)
-    if not path then return nil end
-    local first = nearest_index(pos, path)
-    local walked, prev, checked = 0, pos, 0
-    for i = first, #path do
-        local c = path[i]
-        if c.via then return nil end
-        local step = dist(prev, c)
-        walked, checked, prev = walked + step, checked + step, c
-        if walked > limit then return nil end
-        if checked >= 3 or i == #path then
-            checked = 0
-            local g = core.nav.get_danger({ x = math.floor(c.x), y = math.floor(c.y) })
-            if g and not g.in_danger then return { x = c.x, y = c.y, safe = true } end
-        end
-    end
-    return nil
-end
-
 local function segment_nearest(pos)
     local first = math.min(Move.progress or 1, #path)
     local last = #path
@@ -833,6 +916,28 @@ local function segment_nearest(pos)
     end
     Move.progress = best
     return best, bd
+end
+
+local AHEAD_STEP = 4
+
+function Move.ahead(pos, limit)
+    if not path or #path == 0 then return nil end
+    local out = {}
+    local first = segment_nearest(pos)
+    if path[first].via then return out end
+    local walked, since, prev = 0, 0, pos
+    for i = math.min(first + 1, #path), #path do
+        local c = path[i]
+        if c.via then break end
+        local step = dist(prev, c)
+        walked, since, prev = walked + step, since + step, c
+        if walked > limit then break end
+        if since >= AHEAD_STEP or i == #path then
+            since = 0
+            out[#out + 1] = { x = c.x, y = c.y }
+        end
+    end
+    return out
 end
 
 local function lookahead(pos, range)
@@ -1035,6 +1140,13 @@ local function landing(pos, toward, hop)
     return land
 end
 
+local function follow_roll(land, c)
+    waypoint = nil
+    Move.ordered = { x = land.x, y = land.y }
+    local w = request and world_of(land)
+    if w then steer(w, c) end
+end
+
 local function send_blink(ctx, hop, land)
     local w, c = world(land), Move.context()
     if not w or not c then return false end
@@ -1044,9 +1156,9 @@ local function send_blink(ctx, hop, land)
         return false
     end
     Move.track(r.ticket, "blink")
-    core.combat.release_skill(r.instance_id or hop.key, { queued = true })
+    key_up(r.instance_id or hop.key)
     Move.roll_at, Move.roll_skill = ctx.now, r.instance_id or hop.key
-    waypoint = nil
+    follow_roll(land, c)
     if not Move.blinked then
         Move.blinked = true
         core.log("Bot: Blink replaces the dodge roll, using it (range " .. tostring(hop.range) .. ")")
@@ -1527,60 +1639,86 @@ function Move.to(ctx, cell, key, opts)
 end
 
 function Move.step(ctx, cell)
-    local ok = Move.issue(cell)
+    local ok, why = Move.issue(cell)
     issued_at = ctx.now
-    return ok
+    return ok, why
 end
 
+local DODGE_KEEP_MS, DODGE_RETRY_MS = 30000, 1000
+local REFUSED_GAP_MS, REFUSED_LOG_MS = 80, 2000
 local dodge = nil
+local refused_logged = -math.huge
 
-local function dodge_skill(now)
-    if dodge and now - dodge.at < 30000 then return dodge.skill end
+local function dodge_key(now)
+    if dodge and now - dodge.at < (dodge.key and DODGE_KEEP_MS or DODGE_RETRY_MS) then return dodge.key end
     dodge = { at = now }
     for _, sk in ipairs(require("snapshot").skills() or {}) do
-        local id = tostring(sk.id or "") .. " " .. tostring(sk.name or "")
-        if id:find("Dodge", 1, true) or id:find("dodge", 1, true) then
-            dodge.skill = sk
-            break
+        if sk.id == "dodge_roll" and (sk.skill_key or sk.instance_id) then
+            dodge.key = sk.skill_key or sk.instance_id
+            return dodge.key
         end
     end
-    return dodge.skill
+    local ok, g = pcall(core.movement.get_sprint_guard)
+    if ok and type(g) == "table" then dodge.key = g.roll_key or g.instance_id end
+    return dodge.key
+end
+
+local function roll_refused(now, why)
+    Move.roll_refused_at = now
+    if now - refused_logged >= REFUSED_LOG_MS then
+        refused_logged = now
+        core.log("Bot: dodge roll refused: " .. tostring(why))
+    end
+    return false, why
+end
+
+local function roll_end(pos, cell)
+    local d = dist(pos, cell)
+    if Move.dodging or d < 0.5 then return cell end
+    return { x = pos.x + (cell.x - pos.x) / d * ROLL_LENGTH, y = pos.y + (cell.y - pos.y) / d * ROLL_LENGTH }
 end
 
 function Move.roll(ctx, cell, gap, quiet, keep)
     local now = ctx.now
-    if now - (Move.roll_at or -math.huge) < (gap or ROLL_GAP_MS) then return false end
+    if now - (Move.roll_at or -math.huge) < (gap or ROLL_GAP_MS) then return false, "rolled just now" end
+    if now - (Move.roll_refused_at or -math.huge) < REFUSED_GAP_MS then return false, "refused just now" end
+    if guarded(cell) then return false, "waiting for a hit" end
     local hop = not keep and Blink.ready()
     local land = hop and landing(ctx.pos, cell, hop)
     if land and (dist(ctx.pos, cell) >= hop.range - BLINK_OVERSHOOT or dist(land, cell) <= BLINK_MISS) and send_blink(ctx, hop, land) then return true end
-    if roll_leaves_fence(ctx.pos, cell) then return false end
-    Move.roll_at = now
-    local w = world(cell)
-    local c = Move.context()
-    local sk = dodge_skill(now)
-    if w and c and sk and (sk.skill_key or sk.instance_id) then
-        local r, why = core.combat.use_skill(sk.skill_key or sk.instance_id, w, c, { flags = 0x0400 })
-        if r then
-            Move.track(r.ticket, "roll")
-            local rid = r.instance_id or sk.instance_id or sk.skill_key
-            if rid and keep then
-                sprint.key = rid
-            elseif rid then
-                core.combat.release_skill(rid, { queued = true })
-            end
-            Move.roll_skill = rid
-            if not quiet then core.log("Bot: dodge roll through a blockage") end
-            return true
-        end
-        core.log("Bot: dodge roll refused: " .. tostring(why))
-    end
-    local r = core.movement.set_dodge_roll_state(true, { queued = true })
-    if r then
+    if roll_leaves_fence(ctx.pos, cell) then return false, "leaves the fence" end
+    local key = dodge_key(now)
+    if not key then
+        if quiet then return roll_refused(now, "no_dodge_skill") end
+        local r, why = core.movement.set_dodge_roll_state(true, { queued = true })
+        if not r then return roll_refused(now, why) end
         core.movement.set_dodge_roll_state(false, { queued = true })
+        Move.roll_at = now
         core.log("Bot: dodge roll (key) through a blockage")
         return true
     end
-    return false
+    local w = world_of(cell)
+    if not w then return roll_refused(now, "no_world_point") end
+    local c, cwhy = Move.context()
+    if not c then return roll_refused(now, "no context: " .. tostring(cwhy)) end
+    local r, why = core.combat.use_skill(key, w, c, { flags = 0x0400 })
+    if not r then
+        if tostring(why):find("unknown_skill", 1, true) then dodge = nil end
+        return roll_refused(now, why)
+    end
+    Move.roll_at = now
+    Move.track(r.ticket, "roll")
+    local rid = r.instance_id or key
+    if keep then
+        keyups[rid] = nil
+        sprint.key = rid
+    else
+        key_up(rid)
+        follow_roll(roll_end(ctx.pos, cell), c)
+    end
+    Move.roll_skill = rid
+    if not quiet then core.log("Bot: dodge roll through a blockage") end
+    return true
 end
 
 local doors = { at = -math.huge, links = {}, area = nil }
@@ -1722,26 +1860,46 @@ function Move.stop_roll()
     pcall(core.movement.set_dodge_roll_state, false)
 end
 
+local URGENT_DEFER_MS = 300
+
 function Move.urgent(ctx, cell)
+    if guarded(cell) then return false, "waiting for a hit" end
     cell = inside_fence(cell)
-    local w = world(cell)
-    if not w then return false end
+    local w = world_of(cell)
+    if not w then return false, "no_world_point" end
     local keep = {}
     for _, t in ipairs(tracked) do
         if t.label ~= "move" then keep[#keep + 1] = t end
     end
     tracked = keep
-    local c = Move.context()
-    if c then
-        local r = core.combat.move_to(w, c, { flags = 0x400 })
-        if r then
-            Move.track(r.ticket, "move")
-            issued_at = ctx.now
-            waypoint = nil
-            return true
-        end
+    local c, why = Move.context()
+    if not c then
+        why = "no context: " .. tostring(why)
+        note_refusal(why)
+        return false, why
     end
-    return Move.issue(cell)
+    if not steer(w, c) then
+        local r
+        r, why = refused_row(core.combat.move_to(w, c, { flags = 0x400, defer_ms = mode_now() == "click" and URGENT_DEFER_MS or nil }))
+        if not r then
+            note_refusal(why)
+            return false, why
+        end
+        request = r.handle
+        Move.track(r.ticket, "move")
+    end
+    Move.native_why = nil
+    issued_at = ctx.now
+    waypoint = nil
+    return true
+end
+
+function Move.halt(ctx)
+    waypoint = nil
+    if request or mode_now() == "wasd" then
+        return release_request()
+    end
+    return Move.urgent(ctx, ctx.pos)
 end
 
 return Move

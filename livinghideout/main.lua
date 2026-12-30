@@ -130,7 +130,7 @@ function on_workspace()
             cfg.on = on
             save()
         end
-        local ch2, lane = kit.toggle("Path of light to the next task", cfg.lane)
+        local ch2, lane = kit.toggle("Path to the next task", cfg.lane)
         if ch2 then
             cfg.lane = lane
             save()

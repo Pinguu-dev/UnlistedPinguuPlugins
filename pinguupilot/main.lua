@@ -1041,7 +1041,7 @@ local function press_key_on(vk, target, self_cast)
     return core.input.press_key(vk)
 end
 
-local cast = { waiting = nil, blocked = nil }
+local cast = { waiting = nil, blocked = nil, freed = {} }
 orb.casting = function(now) return cast.waiting ~= nil and now - (cast.waiting.at or 0) < 350 end
 local direct_disabled = nil
 
@@ -1079,6 +1079,7 @@ local held = {}
 local function release_key(key)
     if not key or key == true then return end
     held[key] = nil
+    cast.freed[key] = core.get_update_time()
     pcall(core.combat.release_skill, key, { queued = true })
 end
 
@@ -1184,7 +1185,7 @@ local function swap_pending()
 end
 
 local function swap_to(want, uid)
-    if swap_pending() then return false end
+    if swap_pending() or not Bot.may_act(100) then return false end
     if swap_failed[want] and core.get_update_time() - swap_failed[want] < 3000 then return false end
     swap_failed[want] = nil
     if tick.busy == true then
@@ -1236,7 +1237,27 @@ function runner.is_current(h)
     return tick.busy ~= false and action_is(tick.action_name, h.item.id, h.item.name)
 end
 
+function runner.may(h, opts)
+    if opts and opts.instant or h.shortName == "Aura" or h.shortName == "Elemental Invocation" or h:getStat("skill_is_instant") ~= 0 then return Bot.may_act(0) end
+    local ok, ms = pcall(h.calculateAnimationDuration, h)
+    ms = ok and tonumber(ms) or 0
+    return Bot.may_act(ms > 0 and ms or 700)
+end
+
+function runner.pause(me, now)
+    Poe.begin_tick(me, now)
+    tick.seq, tick.action_name, tick.busy = current_action(me)
+    runner.unpin()
+    local target = state.target_id and core.object_manager.get_entity(state.target_id)
+    if not target or target:is_alive() == false then reset_target() end
+    state.status = "Dodging"
+end
+
 function runner.cast(h, target, location, opts)
+    if not runner.may(h, opts) then
+        state.cast_note = "no time before the next hit"
+        return false
+    end
     local item = h.item
     local key = h.skillId
     if item.set and active_set() ~= nil and active_set() ~= item.set then
@@ -1266,9 +1287,11 @@ function runner.cast(h, target, location, opts)
             if s.debug_log:get() then trace("cast " .. tostring(item.id) .. " [" .. tostring(h.shortName) .. "] key " .. tostring(key) .. " flags " .. string.format("0x%04X", o.flags or 0) .. " -> queued, mode " .. tostring(r.mode)) end
             cast.blocked = nil
             state.cast_note = "direct"
+            local used_before = last_used[item.id]
             mark_used(item.id)
             local okc, chan = pcall(h.isChannelingSkill, h)
             if not (okc and chan) then held[key] = true end
+            cast.freed[key] = nil
             if location then
                 h.lastCastLoc = location
             elseif is_actor(target) then
@@ -1278,7 +1301,7 @@ function runner.cast(h, target, location, opts)
                 h.lastCastLoc = me and me:getLocation() or nil
             end
             aims[item.uid] = nil
-            cast.waiting = { key = key, set = active_set(), id = item.id, name = item.name, item = item, ticket = r.ticket, seq = tick.seq, grace = false, lockstep = r.mode == "lockstep", at = core.get_update_time(), on_entity = type(tgt) ~= "table" and tgt ~= "self" and tgt ~= nil, auto_aim = (item.target or 1) == 1 }
+            cast.waiting = { key = key, set = active_set(), id = item.id, name = item.name, item = item, ticket = r.ticket, seq = tick.seq, grace = false, lockstep = r.mode == "lockstep", at = core.get_update_time(), on_entity = type(tgt) ~= "table" and tgt ~= "self" and tgt ~= nil, auto_aim = (item.target or 1) == 1, used_before = used_before }
             state.last_skill = (item.name or item.id) .. " [" .. tostring(h.shortName) .. "]"
             state.last_uid, state.last_at = item.uid, core.get_update_time()
             return true
@@ -1314,8 +1337,9 @@ function runner.cast(h, target, location, opts)
 end
 
 function runner.cast_key(key, target, location)
+    if not key or not Bot.may_act(require("bot.act").skill_ms(key)) then return false end
     local ctx = core.combat.get_context({ unattended = true })
-    if not ctx or not key then return false end
+    if not ctx then return false end
     local tgt = nil
     if target == "self" then
         tgt = "self"
@@ -1370,7 +1394,7 @@ function runner.note(h, text)
 end
 
 function runner.interact(h, actor)
-    if not is_actor(actor) then return false end
+    if not is_actor(actor) or not runner.may(h) then return false end
     local ctx = core.combat.get_context({ unattended = true })
     if not ctx then return false end
     local r = core.combat.interact(actor.e, ctx)
@@ -1411,6 +1435,17 @@ local function default_handler(id)
 end
 
 local instances = {}
+
+function runner.unpin()
+    release_all_held()
+    local now = core.get_update_time()
+    for _, slot in pairs(instances) do
+        local inst = slot.inst
+        if inst.thisActionInitiatedByThis and now - (cast.freed[inst.skillId] or -math.huge) >= 150 and inst:isCurrentAction() and inst:isChannelingSkill() then
+            release_key(inst.skillId)
+        end
+    end
+end
 
 local function handler_name(item)
     if item.handlerName and Registry.ByName(item.handlerName) then return item.handlerName end
@@ -1487,6 +1522,7 @@ local readied = require("readied").new({
         local inst = instance_for(item)
         if not inst or rejected[item.id] then return false end
         local ok, why = safe(inst, "canUse", target)
+        if ok and not runner.may(inst) then ok, why = false, "no time before the next hit" end
         inst.lastReason = ok and "ready" or tostring(why)
         if not ok then return false end
         safe(inst, "use", target, nil)
@@ -1624,6 +1660,7 @@ local function try_start_combo(tw, target)
             local inst = instance_for(first)
             local ok, why = false, nil
             if inst then ok, why = safe(inst, "canUse", tw) end
+            if ok and not runner.may(inst) then ok, why = false, "no time before the next hit" end
             if inst then inst.lastReason = ok and "ready" or tostring(why) end
             if not ok then
                 local me = core.object_manager.get_local_player()
@@ -1674,6 +1711,10 @@ local function combo_tick(tw, busy)
         return true
     end
     run.idle_ticks = 0
+    if not runner.may(inst) then
+        state.status = label .. " waiting (no time before the next hit)"
+        return true
+    end
     safe(inst, "use", tw, nil)
     state.status = label
     return true
@@ -1715,7 +1756,7 @@ end
 local function basic_attack(tw)
     for _, inst in ipairs(basic_insts()) do
         if not rejected[inst.item.id] then
-            if safe(inst, "canUse", tw) then
+            if safe(inst, "canUse", tw) and runner.may(inst) then
                 safe(inst, "use", tw, nil)
                 if cast.waiting then
                     state.status = "Nothing else ready: normal attack"
@@ -1742,6 +1783,13 @@ local function rotation_tick(tw)
     if tick.cond_ctx then tick.cond_ctx.close = tw ~= nil and core.get_update_time() - close.at < CLOSE_MS and tw:getDistanceToPlayer() - tw:getObjectSize() <= CLOSE_CELLS end
     if swap.for_uid and active_set() == swap.want then
         local uid = swap.for_uid
+        for _, item in ipairs(SK()) do
+            local inst = item.uid == uid and item.enabled and instance_for(item)
+            if inst and not runner.may(inst) then
+                state.status = "Weapon set is ready, no time before the next hit"
+                return
+            end
+        end
         swap.for_uid = nil
         swap.stay = true
         for index, item in ipairs(SK()) do
@@ -1767,7 +1815,7 @@ local function rotation_tick(tw)
     end
     local Circle = require("bot.circle")
     local circling = Bot.running and Circle.active()
-    if circling and Circle.walking() and not Bot.striking() then
+    if circling and Circle.walking() and not Bot.under_fire() then
         state.status = "Walking around the target"
         return
     end
@@ -1782,7 +1830,8 @@ local function rotation_tick(tw)
                 local ok, why = safe(inst, "canUse", tw)
                 if ok and rejected[item.id] then ok, why = false, "ignored by the server, trying the next skill" end
                 if ok and swap.stay and item.set and item.set ~= active_set() then ok, why = false, "staying on the current weapon set" end
-                if ok and Bot.striking() then
+                if ok and not runner.may(inst) then ok, why = false, "no time before the next hit" end
+                if ok and Bot.under_fire() then
                     local types = safe(inst, "getSkillTypes")
                     if type(types) == "table" and (types.AppliesCurse or types.Mark) then ok, why = false, "only damage between dodges" end
                 end
@@ -1896,14 +1945,17 @@ local function do_skills(me, now)
     local target = nil
     if combat_key.on then
         local keep = run.combo and run.target_id or (s.sticky:get() and state.target_id or nil)
-        local reach = 0
-        each_instance(active_items(), function(inst)
+        local reach, mains = 0, {}
+        each_instance(active_items(), function(inst, item)
             local ok, r = pcall(inst.getCurrentMaxSkillDistance, inst)
-            if ok and type(r) == "number" and r > reach then reach = r end
+            if ok and type(r) == "number" and r > 0 then
+                reach = math.max(reach, r)
+                if item.enabled and inst.shortName ~= "Blink" then mains[#mains + 1] = r end
+            end
         end)
         local range = s.range:get()
         if reach > 0 then range = math.min(range, reach) end
-        state.reach = range
+        state.reach = #mains > 0 and math.min(range, require("bot.distance").common(mains)) or range
         target = pick_target(from, range, keep)
     end
     if target then
@@ -1967,6 +2019,7 @@ local function do_skills(me, now)
     if result == "waiting" then return end
 
     local moving = action_name ~= nil and tostring(action_name):lower():find("move", 1, true) ~= nil
+    if readied:holding() and not Bot.may_act(100) then readied:drop() end
     local holding, hold_note = readied:tick(combat_key.on and tw or nil, busy == true and not moving)
     if holding then
         state.status = hold_note
@@ -2004,6 +2057,25 @@ Bot.pilot.casting = function()
     return false
 end
 Bot.pilot.target_id = function() return state.target_id end
+Bot.pilot.drop = function()
+    local w = cast.waiting
+    cast.waiting = nil
+    if w then
+        local taken = w.ticket and core.combat.cancel_actions({ w.ticket })
+        local slot = instances[w.item.uid]
+        if slot then slot.inst.nextActionInitiatedByThis = false end
+        if not taken or #taken == 0 then
+            release_key(w.key)
+        else
+            if w.key then held[w.key] = nil end
+            last_used[w.id] = w.used_before
+            if rotation.last_item == w.item and rotation.last > 0 then rotation.last -= 1 end
+        end
+    end
+    readied:drop()
+    runner.unpin()
+    require("bot.act").release_due(math.huge)
+end
 Bot.pilot.strike = function(p)
     if cast.waiting or state.area_block then return false end
     local at = Poe.Loc(p.x, p.y)
@@ -2044,9 +2116,9 @@ Bot.pilot.out_of_reach = function() return state.out_at ~= nil and core.get_upda
 Bot.pilot.reach = function()
     local r = state.reach or s.range:get()
     local okC, cfg = pcall(Bot.cfg)
-    local fd = okC and type(cfg) == "table" and Bot.fight_distance() or 0
-    if fd > 0 then r = math.min(r, fd / 0.8) end
-    return r
+    if not okC or type(cfg) ~= "table" then return r end
+    local Distance = require("bot.distance")
+    return Distance.reach(r, Bot.fight_distance(), tonumber(cfg.clearing.fight_max) or Distance.MOST)
 end
 
 local Profiles = require("profiles")
@@ -2087,9 +2159,6 @@ function on_tick(stage)
     local in_game = stage == core.stage.IN_GAME
     local input = core.input.get_state()
     local focused = in_game and input.game_focused
-    local bot_fight = Bot.combat_wanted()
-    combat_key.forced = bot_fight
-    flask_key.forced = bot_fight
     update_hotkey(combat_key, focused)
     update_hotkey(travel_key, focused)
     local okO, errO = pcall(orbwalk, core.get_update_time(), focused)
@@ -2126,6 +2195,10 @@ function on_tick(stage)
     bot_call("hotkey", Bot.poll_hotkey, focused)
     bot_call("remote", Bot.poll_remote, core.get_update_time())
     bot_call("tick", Bot.tick, now)
+    combat_key.forced = Bot.combat_wanted()
+    flask_key.forced = Bot.running and Bot.phase == "map"
+    combat_key.on = combat_key.user == true or combat_key.forced
+    flask_key.on = flask_key.user == true or flask_key.forced
     bot_call("rite", require("bot.rite").tick, now)
     bot_call("rite view", require("bot.riteview").tick, now)
     bot_call("profiles", Profiles.tick, now)
@@ -2188,6 +2261,10 @@ function on_tick(stage)
         end
     end
     if flask_key.on then do_flasks(me, now) end
+    if Bot.evading() then
+        runner.pause(me, now)
+        return
+    end
     if was.combat and not combat_key.on then
         Poe.begin_tick(me, now)
         release_all_held()
@@ -2431,12 +2508,12 @@ function on_render()
         if s.range_circle:get() and combat_key.on then
             local me = core.object_manager.get_local_player()
             local p = me and me:get_world_position()
-            if p then world:ring(p.x, p.y, s.range:get() * GRID_TO_WORLD, { width = 3, color = { 255, 220, 0, 140 } }) end
+            if p then world:ring(p.x, p.y, s.range:get() * GRID_TO_WORLD, { material = "light", width = 4, glow = 6, color = { 255, 220, 0, 220 } }) end
         end
         if s.target_circle:get() and state.target_id then
             local e = core.object_manager.get_entity(state.target_id)
             local p = e and e:get_world_position()
-            if p then world:ring(p.x, p.y, 60, { width = 6, glow = 10, gradient = { theme.accent, theme.accent2 } }) end
+            if p then world:ring(p.x, p.y, 60, { material = "light", width = 6, glow = 10, color = theme.accent }) end
         end
     end
     draw_overlay(theme)
