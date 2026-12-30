@@ -915,7 +915,13 @@ function Move.sprint_stop(why)
     -- Release only the physical key that this plugin actually held. The
     -- SDK's input ownership releases this key even on focus loss/unload.
     local ok, r = pcall(core.input.release_key, sprint.vk)
-    if not ok or not r then return end
+    if not ok or not r then
+        -- Focus/epoch changes auto-release script-owned keys.
+        local good, guard = pcall(core.movement.get_sprint_guard)
+        local input = core.input.get_state()
+        if input.game_focused and input.epoch == sprint.input_epoch
+            and (not good or type(guard) ~= "table" or guard.script_hold) then return end
+    end
     sprint.vk = nil
     sprint.on = false
     local normal=why=="arrived" or why=="close to the goal" or why=="sprint leg complete" or why=="travel goal changed"
@@ -1017,6 +1023,7 @@ end
 
 local function sprint_step(ctx, pos, target, cell, ev, near)
     local function deferred(why)
+        sprint.prime = nil
         if ctx.now-(sprint.reason_at or -math.huge)>=3000 then
             sprint.reason_at=ctx.now
             core.log("Bot: sprint deferred: "..why)
