@@ -2744,8 +2744,13 @@ function tick.sand_prepare(q,me,tw,now)
     if remaining>=5 then
         q.step=6; q.pending.sandblast=nil; q.pending.ancestral_cry=nil
     elseif q.step>=6 and not q.refreshed and now-(s.blast_at or -math.huge)>1600 then
-        q.step=1; q.refreshed=true; q.pending={}
+        q.refreshed=true
         s.blast_due=true
+        if q.boss then
+            q.pending.sandblast=true
+        else
+            q.step=1; q.pending={}
+        end
     end
 end
 
@@ -3166,6 +3171,16 @@ local function do_skills(me, now)
                 if sand.step>=3 and (tick.sand_item("ancestral_cry",tw,now,sand) or tick.sand_item("sandblast",tw,now,sand)) then release=true end
             end
             if tick.sand_setup.blast_due and tick.sand_item("sandblast",tw,now,sand) then release=true end
+            -- Readiness may be blocked by the held Cyclone itself. Release
+            -- periodically when the disk is expiring to probe the real gate.
+            local left=tick.sand_buff(me)
+            if sand.boss and left~=nil and left<5
+                and now-(tick.sand_setup.boss_refresh_probe or -math.huge)>=2500 then
+                tick.sand_setup.boss_refresh_probe=now
+                tick.sand_setup.blast_due=true
+                release=true
+                core.log("Co-Pilot: releasing boss Cyclone to refresh Sandblast ("..string.format("%.1fs",left)..")")
+            end
             if tick.sand_setup.scour_due and tick.sand_item("channelled_sand_scour",tw,now,sand) then release=true end
             for _, sid in ipairs({"snipers_mark","ancestral_cry","sandblast","channelled_sand_scour"}) do
                 if sand.pending[sid] and tick.sand_item(sid,tw,now,sand) then release=true end
