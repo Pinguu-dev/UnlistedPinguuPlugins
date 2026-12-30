@@ -164,6 +164,20 @@ local function mark_tile(id)
     end
 end
 
+function M.reopen_failed_tiles(tiles)
+    if not st.tiles_done then return end
+    for id in pairs(tiles or {}) do
+        if st.tiles_done[id] then
+            st.tiles_done[id]=nil
+            if st.tile_rows and st.tile_rows[id] and st.tile_rows[id].walkable then
+                st.tiles_done_n=math.max(0,(st.tiles_done_n or 0)-1)
+            end
+        end
+    end
+    st.done_list,st.frontier,st.exhausted,st.explore_from=nil,nil,false,nil
+    st.req_at=-math.huge
+end
+
 local function update_explored(ctx)
     if st.explore_from and Move.dist(ctx.pos, st.explore_from) < 6 then return end
     st.explore_from = { x = ctx.pos.x, y = ctx.pos.y }

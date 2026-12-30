@@ -535,6 +535,7 @@ local function clear_ritual(task, ctx)
         if res == "fail" then return "fail", why end
         if res == "sent" or res == "waiting" then ctx.bot.encounter_pause(ctx.now, rush and 350 or 1200) end
         if res == "sent" then
+            core.log(string.format("Bot: Ritual activation sent (phase %s, %.0f cells, rush %s)", tostring(phase), Move.dist(ctx.pos,actor), tostring(rush)))
             s.start_wait = ctx.now + (rush and 400 or 1200)
             if early then s.early_tries=(s.early_tries or 0)+1 end
         end

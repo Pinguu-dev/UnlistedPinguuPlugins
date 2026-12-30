@@ -1099,6 +1099,10 @@ local function new_portal(ctx)
     return nil
 end
 
+function M.retry_craft_after_exchange()
+    st=fresh(st.pins)
+end
+
 function M.need()
     return true
 end

@@ -11,6 +11,7 @@ local M = {
     text = "Will sell items for you on the currency exchange.",
     defaults = {
         enabled = false,
+        map_crafting_restock = false,
         require_both_sides = false,
         min_stock_value = 100,
         max_undercut = 5,
@@ -181,6 +182,32 @@ local function currencies()
     table.sort(names)
     st.cur = { by_id = by_id, names = names, keys = keys, tree = tree }
     return st.cur
+end
+
+local MAP_RESTOCK = {
+    ["Orb of Alchemy"] = {10,"Exalted Orb"},
+    ["Regal Orb"] = {10,"Exalted Orb"},
+    ["Orb of Transmutation"] = {10,"Exalted Orb"},
+    ["Orb of Augmentation"] = {10,"Exalted Orb"},
+    ["Vaal Orb"] = {10,"Exalted Orb"},
+    ["Exalted Orb"] = {20,"Chaos Orb"},
+}
+local function ensure_map_restock(mc)
+    if not mc.map_crafting_restock then return false end
+    mc.items = mc.items or {}
+    local found,changed = false,false
+    for cid,c in pairs(currencies().by_id) do
+        local r=MAP_RESTOCK[c.name]
+        if r then
+            found=true
+            if mc.items[cid]==nil then
+                mc.items[cid]={enabled=true, mode="Restock", strategy="Ask", keep=r[1], fiat=r[2], map_crafting=true}
+                changed=true
+            end
+        end
+    end
+    if changed then Store.touch(); core.log("Bot: exchange: waystone restock rules added") end
+    return found
 end
 
 function M.catalog()
@@ -1287,8 +1314,10 @@ end
 local function build_queue(mc, buying)
     local list = {}
     for _, cid in ipairs(enabled_items(mc)) do
-        local count = buying and buy_count(mc, cid) or sell_count(mc, cid)
-        if count > 0 then list[#list + 1] = candidate(mc, cid, count, buying) end
+        if not st.map_only or (buying and MAP_RESTOCK[cname(cid)] and item_cfg(mc,cid).mode=="Restock") then
+            local count = buying and buy_count(mc, cid) or sell_count(mc, cid)
+            if count > 0 then list[#list + 1] = candidate(mc, cid, count, buying) end
+        end
     end
     return rank(list)
 end
@@ -1520,13 +1549,30 @@ local function prices_due(ctx, mc)
     return os.time() - last_scan >= math.max(1, tonumber(mc.price_interval) or 15) * 60
 end
 
+function M.request_map_restock(ctx)
+    local mc=ctx.mcfg(M.id)
+    if not mc.enabled or not mc.map_crafting_restock or not find_npc() then return false end
+    if not ensure_map_restock(mc) then return false end
+    st=fresh()
+    st.mode="full"
+    st.map_only=true
+    st.map_request_at=ctx.now
+    st.prices=false
+    return true
+end
+
 function M.need(ctx)
     if st.done then return false end
     if st.mode then return true end
     if not (ctx.area:is_hideout() or ctx.area:is_town()) then return false end
     if not find_npc() then return false end
     local mc = ctx.mcfg(M.id)
-    st.prices = prices_due(ctx, mc)
+    ensure_map_restock(mc)
+    local only_map=mc.map_crafting_restock
+    for _,s in pairs(mc.items or {}) do
+        if type(s)=="table" and s.enabled and not s.map_crafting then only_map=false; break end
+    end
+    st.prices = not only_map and prices_due(ctx, mc)
     if st.prices then
         st.mode = "prices"
         return true
@@ -1552,6 +1598,10 @@ function M.run(ctx)
     local mc = ctx.mcfg(M.id)
     local pr, pn = settle_pending(ctx)
     if pr then return pr, pn end
+    if st.map_request_at and ctx.now-st.map_request_at>90000 then
+        ctx.event("Currency Exchange: waystone restock timed out, retrying crafting")
+        return finish(ctx)
+    end
     local sr, sn = stash_step(ctx)
     if sr then return sr, sn end
     local open, why = ensure_open(ctx)
@@ -1876,6 +1926,7 @@ end
 local function general(mc, W)
     local kit = core.ui.kit
     kit.section("General Settings")
+    W.toggle(mc, "map_crafting_restock", "Waystone currency restock", "Creates missing restock rules and retries crafting on currency shortage; no automatic sell rules")
     W.number(mc, "run_interval", "Minimum Run Interval", { min = MIN_RUN_INTERVAL, max = 1440, unit = "min", detail = "Minimum wait between runs (min 10); up to 15% extra is added" })
     W.toggle(mc, "collect", "Collect Items", "Whether to collect items from completed exchanges")
     W.toggle(mc, "cancel_listings", "Cancel Listings After", "Whether to cancel listings after a certain time")
