@@ -20,12 +20,18 @@ function Hub.reset_area()
     local s = Hub.st
     s.actions, s.index, s.entering, s.travel = nil, 1, false, {}
     s.start_sent, s.close_sent, s.capacity, s.capacity_refused = nil, nil, nil, nil
+    s.enter_at,s.open_seen,s.grid_seen,s.start_tries,s.no_open_at,s.console_at=nil,nil,nil,nil,nil,nil
 end
 
 local function stop(ctx, text)
-    ctx.event("Vaal Temple: " .. text)
-    ctx.bot.stop("Vaal Temple: " .. text)
-    return "fail", text
+    -- A bad plan or refused action must not stop all mapping. Never close
+    -- or start an unconfirmed temple to work around a planning error.
+    ctx.event("Vaal Temple: " .. text .. "; skipping this temple visit")
+    local s=Hub.st
+    s.done,s.ran_since_map=true,true
+    s.actions,s.entering,s.start_sent=nil,false,nil
+    ctx.move.stop_moving()
+    return "running",text
 end
 
 local function nearest(ctx, list, pred)
@@ -73,6 +79,12 @@ end
 
 function Hub.open_console(ctx)
     if not U.window_open() then
+        Hub.st.grid_seen=nil
+        Hub.st.console_at=Hub.st.console_at or ctx.now
+        if ctx.now-Hub.st.console_at>20000 then
+            stop(ctx,"could not open the temple console within 20 seconds")
+            return true,"skipping unavailable temple console"
+        end
         local console = nearest(ctx, U.entities(CONSOLE))
         if console then
             local st, why = ctx.act.interact(ctx, console, "vt_console", { retry_ms = 1500 })
@@ -83,7 +95,18 @@ function Hub.open_console(ctx)
     end
     local t = U.temple(ctx.now)
     local ok, faults = Grid.IsLoaded(t)
-    if not ok then return true, "waiting for the temple grid to load: " .. table.concat(faults, ", ") end
+    if not ok then
+        Hub.st.grid_seen=nil
+        Hub.st.console_at=Hub.st.console_at or ctx.now
+        if ctx.now-Hub.st.console_at>20000 then
+            stop(ctx,"temple grid did not load")
+            return true,"skipping unreadable temple grid"
+        end
+        return true, "waiting for the temple grid to load: " .. table.concat(faults, ", ")
+    end
+    Hub.st.console_at=nil
+    Hub.st.grid_seen=Hub.st.grid_seen or ctx.now
+    if ctx.now-Hub.st.grid_seen<450 then return true,"confirming temple grid" end
     return false
 end
 
@@ -108,7 +131,11 @@ end
 
 local function run_placement(ctx, a, t)
     local s = a.state
-    if U.tile_room(t, a.x, a.y) then return "done", "placed " .. a.card.room.Id end
+    local existing=U.tile_room(t,a.x,a.y)
+    if existing then
+        if s.sent then return "done","placed "..a.card.room.Id.." ("..tostring(existing)..")" end
+        return "fail","planned tile already occupied; recalculating"
+    end
     if s.sent then
         if ctx.now - s.sent > ACTION_TIMEOUT_MS then return "fail", "room was not placed" end
         return "running", "waiting for " .. a.card.room.Id .. " to be placed"
@@ -190,6 +217,8 @@ end
 
 function Hub.run_action(ctx, a)
     a.state = a.state or {}
+    a.state.started=a.state.started or ctx.now
+    if ctx.now-a.state.started>20000 then return "fail","temple action timed out" end
     local t = U.temple(ctx.now)
     if type(t) ~= "table" then return "running", "reading the temple" end
     if not U.window_open() then
@@ -240,20 +269,29 @@ function Hub.use_instant_medallions(ctx, mc)
     return false
 end
 
+local function open_entrance(ctx)
+    return nearest(ctx,U.entities(TRANSITION),U.targetable)
+end
+
 function Hub.enter(ctx)
     if U.is_temple(ctx) then return "done" end
-    local tr = U.entities(TRANSITION)[1]
-    if tr then
-        if U.targetable(tr) then
-            local st, why = ctx.act.interact(ctx, tr, "vt_enter", { retry_ms = 1500, force = true })
-            if st == "fail" then return "running", "could not reach the temple entrance (" .. tostring(why) .. ")" end
-            return "running", "entering the temple"
-        end
-        local p = U.pos(tr)
-        if p then ctx.move.to(ctx, p, "vt_transition", { near = 12 }) end
-        return "running", "waiting for the temple to open"
+    local s=Hub.st
+    local tr=open_entrance(ctx)
+    s.enter_at=s.enter_at or ctx.now
+    if not tr then
+        -- Do not walk to the sealed transition. A stale button flag can
+        -- otherwise strand the bot there instead of building at the console.
+        ctx.move.stop_moving()
+        s.entering,s.enter_at,s.open_seen=false,nil,nil
+        s.grid_seen=nil
+        U.invalidate()
+        return "running","entrance not open; rechecking temple console"
     end
-    return "running", "cannot find the temple entrance"
+    if ctx.now-s.enter_at>25000 then return stop(ctx,"could not enter the confirmed temple entrance") end
+    if U.window_open() then U.close_window(ctx); return "running","closing planning console before entering" end
+    local st,why=ctx.act.interact(ctx,tr,"vt_enter",{retry_ms=1500,force=true})
+    if st=="fail" then return "running","could not reach the temple entrance ("..tostring(why)..")" end
+    return "running","entering the temple"
 end
 
 local function plan_errors(mc, planned, grid)
@@ -300,13 +338,38 @@ function Hub.build(ctx, mc, planned)
     local s = Hub.st
     local q, qn = Hub.quest_line(ctx)
     if q then return "running", qn end
+    local tr=open_entrance(ctx)
+    if tr then
+        s.open_seen=s.open_seen or ctx.now
+        if ctx.now-s.open_seen>=350 then
+            s.entering,s.enter_at=true,ctx.now
+            core.log("VaalTemple: targetable temple entrance confirmed, entering")
+            return "running","confirmed temple entrance open, entering"
+        end
+        return "running","confirming open temple entrance"
+    end
+    s.open_seen=nil
+    if s.start_sent then
+        if ctx.now-s.start_sent<=ACTION_TIMEOUT_MS then return "running","waiting for confirmed temple entrance" end
+        s.start_sent=nil
+        if (s.start_tries or 0)>=2 then return stop(ctx,"temple did not open after two attempts") end
+        s.grid_seen=nil
+        U.invalidate()
+        return "running","entrance did not open, rechecking the console"
+    end
     local busy, note = Hub.open_console(ctx)
     if busy then return "running", note end
     local t = U.temple(ctx.now)
-    if t.can_close then
-        s.entering = true
-        core.log("VaalTemple: the temple is already open, entering")
-        return "running", "the temple is open, entering"
+    if type(t)~="table" then return "running","reading temple state" end
+    -- A missing hand is not evidence that the hand is empty.
+    if type(t.cards)~="table" or type(t.hand)~="table" then
+        s.hand_unread_at=s.hand_unread_at or ctx.now
+        if ctx.now-s.hand_unread_at>15000 then return stop(ctx,"could not read held cards and medallions") end
+        return "running","waiting for room card and medallion data"
+    end
+    s.hand_unread_at=nil
+    if t.can_close and ctx.act.every("vt_false_open",5000,ctx.now) then
+        core.log("VaalTemple: close control reported but entrance sealed; staying in planner")
     end
     if s.actions == nil and not s.start_sent and not U.can_run_temple(ctx.now, 6) then
         s.done = true
@@ -316,6 +379,7 @@ function Hub.build(ctx, mc, planned)
         local actions, why = plan_next(ctx, mc, planned, t)
         if actions == nil then return stop(ctx, why) end
         s.actions, s.index = actions, 1
+        core.log(string.format("VaalTemple: planner selected %d actions (room cards %d, medallions %d, crystals %s)", #actions,#(t.cards or {}),#(t.hand or {}),tostring(t.crystals)))
     end
     local a = s.actions[s.index]
     if a then
@@ -335,21 +399,20 @@ function Hub.build(ctx, mc, planned)
         return "running", n
     end
     s.actions = nil
-    if s.start_sent then
-        if t.can_close then
-            s.entering = true
-            return "running", "the temple is open"
-        end
-        if ctx.now - s.start_sent > ACTION_TIMEOUT_MS then
-            s.start_sent = nil
-            return "running", "the temple did not open, retrying"
-        end
-        return "running", "starting the temple"
+    if t.can_open~=true then
+        s.no_open_at=s.no_open_at or ctx.now
+        if ctx.now-s.no_open_at>15000 then return stop(ctx,"temple start control unavailable") end
+        return "running","waiting for available start control"
     end
-    if not t.can_open then return stop(ctx, "could not open the temple") end
+    s.no_open_at=nil
+    if not ctx.act.every("vt_start_temple",1200,ctx.now) then return "running","waiting to start temple" end
+    s.start_tries=(s.start_tries or 0)+1
     local r, why = core.incursion.run_temple()
-    if not r then return "running", "starting the temple (" .. tostring(why) .. ")" end
-    core.log("VaalTemple: no more rooms to place, starting the temple")
+    if not r then
+        if s.start_tries>=2 then return stop(ctx,"temple start refused: "..tostring(why)) end
+        return "running", "starting the temple (" .. tostring(why) .. ")"
+    end
+    core.log("VaalTemple: planner has no remaining valid actions, starting the temple")
     s.start_sent = ctx.now
     U.invalidate()
     return "running", "starting the temple"
