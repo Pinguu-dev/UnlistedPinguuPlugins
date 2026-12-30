@@ -795,7 +795,7 @@ local function orbwalk(now, focused)
     return true
 end
 
-local function pick_target(from, range, keep, boss_only, marked_id)
+local function pick_target(from, range, keep, boss_only, marked_id, sand_startup)
     local rows = require("snapshot").threats{ range = range, limit = 30 }
     if not rows then return nil end
     local score = scorer()
@@ -844,8 +844,14 @@ local function pick_target(from, range, keep, boss_only, marked_id)
                 if pack_bonus then value = value + pack_bonus(row) end
                 if keep and row.id == keep then value = value + 500 end
                 -- Finish the marked-target setup before ordinary pack scoring can change targets.
-                if marked_id and row.id==marked_id then value=value+250000 end
-                if Bot.running and Bot.phase=="map" and row.id==Bot.interaction_guard_id then value=value+100000 end
+                if sand_startup and not boss_only then
+                    -- At startup, a nearby hittable enemy is more useful
+                    -- than chasing a distant marked enemy through a pack.
+                    value=-1000*(row.distance or 999)
+                    if (row.distance or 999)<=22 and row.id==marked_id then value+=100000 end
+                    if row.boss and boss_ready(row) then value+=20000 end
+                elseif marked_id and row.id==marked_id then value=value+250000 end
+                if not sand_startup and Bot.running and Bot.phase=="map" and row.id==Bot.interaction_guard_id then value=value+100000 end
                 candidates[#candidates + 1] = { row = row, value = value }
             end
         end
@@ -1623,6 +1629,16 @@ end
 function runner.cast(h, target, location, opts)
     local item = h.item
     if item.id=="rending_dash" and not (tick.sand_dash_ready and tick.sand_dash_ready()) then return false end
+    -- Final send guard: even if selection happened earlier or a weapon swap
+    -- was needed, never cast the Sand build's Blast without the real Cry buff.
+    if item.id=="sandblast" and item.handlerName=="SandRotationSkillHandler" then
+        local me=core.object_manager.get_local_player()
+        local left=tick.sand_cry_buff and tick.sand_cry_buff(me)
+        if not left or left<1.0 then
+            state.cast_note="Sandblast blocked: Ancestral Cry buff missing or expiring"
+            return false
+        end
+    end
     if item.live_ready and not runner.live_ready(h) then return false end
     if item.id=="convalescence_active" and not tick.conval_ready(item,core.get_update_time()) then return false end
     if tick.prison_blocks(target,location) or tick.essence_blocks(h,target,location) then return false end
@@ -2585,8 +2601,8 @@ tick.sand_needs_open=true
 tick.sand_setup={}
 function tick.sand_state(eff,target,now)
     local q=tick.sand
-    local boss=(eff.auto or 0)==1 or (target and (target.boss==true or target.rarity=="rare" or target.rarity=="unique"))
-    if q.uid~=eff.uid or (boss and target and q.target~=target.id)
+    local boss=(eff.auto or 0)==1 or (target~=nil and (target.boss==true or target.rarity=="rare" or target.rarity=="unique"))
+    if q.uid~=eff.uid or q.boss~=boss or (boss and target and q.target~=target.id)
         or (q.last and now-q.last>12000) then
         q={uid=eff.uid,target=target and target.id,step=1,pending={},retry={},boss=boss}
         local me=core.object_manager.get_local_player()
@@ -2630,6 +2646,37 @@ function tick.sand_buff(me)
     return remaining
 end
 
+-- Check actual self buff links and labels, not merely the previous cast.
+function tick.sand_cry_buff(me)
+    if not me then return nil,"player missing" end
+    local buffs=me:get_buffs()
+    if type(buffs)~="table" then return nil,"buffs unreadable" end
+    local cry=catalog.by_id.ancestral_cry
+    local best,label=0,nil
+    for _,b in ipairs(buffs) do
+        local name=tostring(b.name or ""):lower()
+        local visual=tostring(b.buff_visual or ""):lower()
+        local display=tostring(b.display_name or b.definition_name or ""):lower()
+        local linked=false
+        for _,row in ipairs(cry and cry.rows or {}) do
+            if b.skill_instance_id and b.skill_instance_id==row.instance_id then linked=true; break end
+        end
+        -- The live client verified this exact buff definition. A skill-cost
+        -- or other linked transient buff is not the warcry.
+        if name=="ancestral_cry" or (linked and (visual=="ancestral_cry" or display=="ancestral cry")) then
+            local left=tonumber(b.time_left)
+            if left and left>best and left<math.huge then best,label=left,b.name or b.display_name end
+        end
+    end
+    return best,label
+end
+function tick.sand_cry_snapshot(me)
+    local left,name=tick.sand_cry_buff(me)
+    if left==nil then return "unreadable: "..tostring(name) end
+    if left>0 then return string.format("active %.2fs (%s)",left,tostring(name)) end
+    return "not active"
+end
+
 -- This is a shared disk lifecycle, not tied to a particular target or rotation.
 function tick.sand_frenzy(me)
     local n=0
@@ -2665,6 +2712,23 @@ function tick.sand_dash_ready()
     return tick.sand_setup.primed==true and r~=nil and r>=5
 end
 
+-- Glory counters are readable even while holding the other weapon set.
+-- Bank Cry until Blast has its own full Glory instead of spending Cry
+-- prematurely and letting its eight-second buff expire while building Blast.
+function tick.sand_glory_ready(id)
+    local c=catalog.by_id[id]
+    local readable=false
+    for _,row in ipairs(c and c.rows or {}) do
+        local g=core.skill_book.get_glory(row.instance_id)
+        if g then
+            readable=true
+            if g.ready==true then return true end
+        end
+    end
+    if readable then return false end
+    return nil
+end
+
 function tick.sand_item(id,tw,now,q)
     for _, item in ipairs(SK()) do
         if item.enabled and item.id==id then
@@ -2675,6 +2739,18 @@ function tick.sand_item(id,tw,now,q)
                 local me=core.object_manager.get_local_player()
                 local remaining=me and tick.sand_buff(me)
                 if remaining and remaining>=5 then h.lastReason="Sand Disk "..string.format("%.1fs",remaining); return nil end
+                local cry=tick.sand_cry_buff(me)
+                if not cry or cry<1.5 then
+                    h.lastReason="Waiting for active Ancestral Cry"
+                    return nil,"waiting for active Ancestral Cry"
+                end
+            end
+            if id=="ancestral_cry" then
+                local me=core.object_manager.get_local_player()
+                local cry=tick.sand_cry_buff(me)
+                if cry and cry>=1.5 then return nil,"Ancestral Cry already active" end
+                if now-(tick.sand_setup.cry_at or -math.huge)<850 then return nil,"waiting for Cry buff receipt" end
+                if tick.sand_glory_ready("sandblast")~=true then return nil,"banking Cry until Sandblast Glory is full" end
             end
             if id=="channelled_sand_scour" then
                 local me=core.object_manager.get_local_player()
@@ -2712,9 +2788,10 @@ function tick.sand_started(q,item,now,receipt)
             end
         elseif item.id=="ancestral_cry" then
             s.cry_at=now
+            core.log("Co-Pilot: Ancestral Cry cast confirmed; live Cry buff "..tick.sand_cry_snapshot(core.object_manager.get_local_player()))
         elseif item.id=="sandblast" then
             s.blast_at=now; s.blast_due=false; s.scour_due=true; s.primed=false; s.scour_confirmed=false
-            core.log("Co-Pilot: Sandblast confirmed; Scour queued")
+            core.log("Co-Pilot: Sandblast confirmed; Cry before cast: "..tostring(receipt and receipt.sand_cry_before or "not sampled").."; Scour queued")
         elseif item.id=="channelled_sand_scour" then
             s.scour_at=now; s.scour_confirmed=true; s.scour_due=false
             tick.sand_scour_until=now+1100
@@ -2783,8 +2860,10 @@ function tick.sand_idle(q,me,now)
         if not h then return false end
         local pos=me:get_position()
         if not pos then return false end
+        local cry_before=id=="sandblast" and tick.sand_cry_snapshot(me) or nil
         safe(h,"use",nil,Poe.Loc(pos.x,pos.y))
         if cast.waiting then
+            if cry_before then cast.waiting.sand_cry_before=cry_before end
             q.pending_uid=h.item.uid; q.setup_step=nil; q.pending_target=nil
             state.status="Pre-buff: "..h.item.name
             core.log("Co-Pilot: pre-buff "..h.item.name.." without a target")
@@ -2794,7 +2873,7 @@ function tick.sand_idle(q,me,now)
         return false
     end
     if remaining<5 then
-        if now-(s.cry_at or -math.huge)>8000 and send("ancestral_cry") then return true end
+        if send("ancestral_cry") then return true end
         if send("sandblast") then return true end
     elseif s.scour_due and send("channelled_sand_scour") then return true end
     return false
@@ -2817,8 +2896,10 @@ function tick.sand_tick(q,me,tw,now)
             end
             if now<(tick.sand_cast_hold or 0) then return true end
         end
+        local cry_before=id=="sandblast" and tick.sand_cry_snapshot(me) or nil
         safe(h,"use",tw,nil)
         if cast.waiting then
+            if cry_before then cast.waiting.sand_cry_before=cry_before end
             q.pending_uid=h.item.uid; q.setup_step=step; q.pending_target=target_id
             if id=="snipers_mark" then
                 tick.sand_setup.mark_id=target_id; tick.sand_setup.mark_until=now+2500; tick.sand_setup.mark_confirmed=false
@@ -2836,9 +2917,28 @@ function tick.sand_tick(q,me,tw,now)
     local setup=tick.sand_setup
     if now<(tick.sand_scour_until or 0) then return end
     if setup.scour_due and send(tick.sand_item("channelled_sand_scour",tw,now,q),nil) then return end
-    if setup.blast_due and q.step>=3 and send(tick.sand_item("sandblast",tw,now,q),nil) then return end
+    if setup.blast_due and q.step>=3 then
+        -- Cry is now mandatory, not optional. If the client says that the
+        -- buff is absent, keep Cycloning the locked target to build Glory.
+        if send(tick.sand_item("ancestral_cry",tw,now,q),nil) then return end
+        if send(tick.sand_item("sandblast",tw,now,q),nil) then return end
+        if now-(setup.cry_wait_log or -math.huge)>=3500 and tick.sand_glory_ready("sandblast")==true then
+            setup.cry_wait_log=now
+            local _,why=tick.sand_item("ancestral_cry",tw,now,q)
+            local left=tick.sand_cry_buff(me)
+            if not left or left<1.5 then core.log("Co-Pilot: holding Sandblast until Cry buff; "..tostring(why or "Cry ready, awaiting cast")) end
+        end
+    end
     while q.step<=5 do
         local id=order[q.step]
+        -- Approach a normal target before marking; the mark range is far
+        -- larger than Cyclone's melee contact range.
+        if Bot.running and id=="snipers_mark" and Bot.pilot.sand_unbuffed and Bot.pilot.sand_unbuffed()
+            and tw:getDistanceToPlayer()-tw:getObjectSize()>9 then
+            state.out_at=now
+            state.status="Closing to melee before Sniper's Mark"
+            return
+        end
         local h,why=tick.sand_item(id,tw,now,q)
         if id=="snipers_mark" and tw:hasBuff("snipers_mark") then
             q.mark_target=tw.e:get_id(); tick.sand_needs_open=false; q.step+=1
@@ -2849,6 +2949,8 @@ function tick.sand_tick(q,me,tw,now)
         elseif id=="snipers_mark" and not q.boss and (h or why=="retry delay" or why=="target out of range") then
             if why=="target out of range" then state.out_at=now end
             state.status="Opening with Sniper's Mark: "..tostring(why or "waiting for cast")
+            if not h and why=="retry delay" and tw:getDistanceToPlayer()-tw:getObjectSize()<=CLOSE_CELLS
+                and Bot.running and basic_attack(tw) then return end
             return
         elseif id=="cyclone" or (id=="snipers_mark" and not q.boss) then
             if why=="target out of range" then state.out_at=now end
@@ -2972,7 +3074,14 @@ local function do_skills(me, now)
         state.reach = range
         local setup=tick.sand_setup
         local locked=setup and now<(setup.mark_until or 0) and setup.mark_id or nil
-        target = pick_target(from, range, keep, inside, locked)
+        local startup=Bot.running and Bot.phase=="map" and Bot.pilot.sand_active and Bot.pilot.sand_active()
+            and Bot.pilot.sand_unbuffed()
+        target = pick_target(from, range, keep, inside, locked, startup)
+        if startup and locked and target and target.id~=locked and (target.distance or 999)<=18 then
+            setup.mark_id,setup.mark_until,setup.mark_confirmed=nil,nil,nil
+            tick.sand.step=1; tick.sand.mark_target=nil; tick.sand.pending={}
+            core.log("Co-Pilot: released distant/unreachable Mark lock for nearby target "..tostring(target.id))
+        end
     end
     if target then
         remember_target(target)
@@ -3330,6 +3439,7 @@ end
 Bot.pilot.travel_dash = function(ctx,p)
     if not Bot.running or Bot.phase~="map" or not combat_key.on or state.area_block or cast.waiting
         or Bot.essence_focus or not tick.sand_dash_ready() or ctx.now<(tick.sand_dash_at or 0) then return false end
+    if Bot.pilot.sand_defensive_ready and not Bot.pilot.sand_defensive_ready() then return false end
     if tick.target_row and (tick.target_row.boss or tick.target_row.rarity=="rare" or tick.target_row.rarity=="unique") then return false end
     if active_set()~=1 or Bot.pilot.casting() then return false end
     local r=find_rotation(config.mapbot_rotation)
@@ -3377,10 +3487,47 @@ Bot.pilot.strike = function(p)
     end
     return false
 end
-Bot.pilot.sand_active = function() return current_rotation and current_rotation.sand_sequence==true end
+Bot.pilot.sand_active = function()
+    local rot=current_rotation or (Bot.running and find_rotation(config.mapbot_rotation))
+    return rot and rot.sand_sequence==true
+end
+Bot.pilot.sand_marked = function(id)
+    local setup=tick.sand_setup
+    return setup.mark_confirmed and setup.mark_id==id and core.get_update_time()<(setup.mark_until or 0)
+end
+Bot.pilot.sand_unbuffed = function()
+    if not Bot.pilot.sand_active() then return false end
+    local me=core.object_manager.get_local_player()
+    local left=me and tick.sand_buff(me)
+    return left~=nil and left<5
+end
+Bot.pilot.sand_opening_target = function()
+    if not Bot.pilot.sand_unbuffed() then return nil end
+    local row=tick.target_row
+    local id=row and row.id
+    if not id or not row.entity or not require("snapshot").attackable_row(row) then return nil end
+    local p=row.entity:get_position()
+    if not p then return nil end
+    local s=row.entity:get_object_size()
+    local radius=type(s)=="table" and tonumber(s.footprint or s.size) or tonumber(s)
+    return {id=id,x=p.x,y=p.y,near=math.max(6,math.min(24,(radius or 0)+7))}
+end
+Bot.pilot.sand_primed = function()
+    if not Bot.pilot.sand_active() then return false end
+    local me=core.object_manager.get_local_player()
+    local left=me and tick.sand_buff(me)
+    return tick.sand_setup.primed==true and left~=nil and left>=5
+end
+Bot.pilot.sand_defensive_ready = function()
+    if not Bot.pilot.sand_primed() then return false end
+    local me=core.object_manager.get_local_player()
+    local v=me and require("bot.vitals").read(me)
+    return v~=nil and v.body>=0.90 and v.share>=0.75 and not me:has_buff("bleeding") and not me:has_buff("poison")
+end
 Bot.pilot.out_of_reach = function() return state.out_at ~= nil and core.get_update_time() - state.out_at < 300 end
 Bot.pilot.reach = function()
     local r = state.reach or s.range:get()
+    if Bot.running and Bot.pilot.sand_active() and not Bot.pilot.sand_primed() then r=math.min(r,18) end
     local okC, cfg = pcall(Bot.cfg)
     local fd = okC and type(cfg) == "table" and Bot.fight_distance() or 0
     if fd > 0 then r = math.min(r, fd / 0.8) end
