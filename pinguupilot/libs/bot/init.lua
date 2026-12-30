@@ -4,6 +4,7 @@ local Tasks = require("bot.tasks")
 local Move = require("bot.move")
 local Act = require("bot.act")
 local Objectives = require("bot.objectives")
+local King = require("bot.king")
 local Dangers = require("bot.evade.dangers")
 local okP, Patterns = pcall(require, "bot.evade.runner")
 if not okP then
@@ -239,11 +240,11 @@ function Bot.cfg()
 end
 
 function Bot.mcfg(id)
-    return Store.module(id)
+    return King.mcfg(id)
 end
 
 function Bot.enabled(m)
-    local mc = Store.module(m.id)
+    local mc = King.mcfg(m.id)
     if mc.enabled == nil then return m.default_on ~= false end
     return mc.enabled == true
 end
@@ -815,7 +816,7 @@ function Bot.filter(row)
     if row.boss ~= true and row.rarity ~= "unique" and row.x and row.y and Move.fenced(row) then return false end
     if Store.cfg().evade.ignore_fog_targets ~= false and row.boss ~= true and in_void_fog(row) then return false end
     local c = Store.cfg().clearing
-    if row.boss == true then return c.kill_bosses ~= false end
+    if row.boss == true then return King.kills_boss(c) end
     return true
 end
 
@@ -1184,6 +1185,7 @@ function Bot.time_limit()
     local dm = Store.module("device")
     local own = GOAL_MINUTES[dm.strategy]
     if minutes > 0 and own and not Bot.story_on() then minutes = math.max(minutes, tonumber(dm[own]) or 0) end
+    if minutes > 0 and King.active() then minutes = math.max(minutes, tonumber(King.settings().minutes) or 0) end
     return minutes
 end
 
@@ -2361,7 +2363,7 @@ function Bot.poll_remote(now)
                     core.log("Bot: going back for loot at " .. x .. "," .. y)
                 end
             elseif action == "page" then
-                Bot.ui_page = tonumber(cmd:match("^%a+%s+(%d+)|"))
+                Bot.ui_page = cmd:match("^%a+%s+(%w+)|")
             elseif action == "sprint" then
                 local on = cmd:match("^%a+%s+(%a+)|") == "on"
                 Store.cfg().evade.sprint_travel = on

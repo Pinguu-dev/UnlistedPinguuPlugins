@@ -283,9 +283,11 @@ function M.run(task, ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "clear_beacons", "Clear Vaal Beacons", "Clear the Vaal Beacons found in maps")
-    W.toggle(mc, "explore_beacons", "Explore for Vaal Beacons", "If no Vaal Beacon was found yet, explore the map until one is found")
-    W.toggle(mc, "open_chests", "Open Vaal Chests", "Open the Vaal chests after clearing a Vaal Beacon")
+    require("bot.parts").switches({
+        { t = mc, key = "clear_beacons", label = "Clear the beacons", icon = "swords" },
+        { t = mc, key = "explore_beacons", label = "Search for a beacon", icon = "search", detail = "Until the first one is found" },
+        { t = mc, key = "open_chests", label = "Open the Vaal chests", icon = "package" },
+    })
 end
 
 return M

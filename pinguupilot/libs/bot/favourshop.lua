@@ -1,18 +1,23 @@
+local D = require("draw")
 local Bot = require("bot.init")
 local Store = require("bot.store")
 local Items = require("bot.items")
 local Favours = require("bot.favours")
+local King = require("bot.king")
 local W = require("bot.widgets")
 local Parts = require("bot.parts")
+local Editor = require("bot.ruleeditor")
 
 local S = {}
 
 local kit = require("kit")
+local faded = D.faded
 
 local OMENS = "SELECT b.Id AS Id, b.Name AS Name, v.DDSFile AS Art FROM gd_BaseItemTypes b LEFT JOIN gd_ItemVisualIdentity v ON v._row = b.ItemVisualIdentity WHERE b.Name LIKE 'Omen of %'"
 local UNIQUES = "SELECT w.Text2 AS Name, v.DDSFile AS Art FROM gd_UniqueStashLayout u JOIN gd_Words w ON w._row = u.WordsKey LEFT JOIN gd_ItemVisualIdentity v ON v._row = u.ItemVisualIdentityKey"
 local PRICE_BUDGET_S = 0.0008
 local ROWS = 11
+local STEP_H = 52
 local FILTERS = { "All", "Omens", "Uniques", "My choices" }
 local PICKS = { "auto", "first", "no_defer", "never" }
 local PICK_NAMES = { "Automatic", "Buy first", "Automatic, but never defer", "Never buy" }
@@ -25,6 +30,7 @@ local known = {}
 local priced, revision = 0, nil
 local query, filter, chosen = "", 1, nil
 local shown, shown_key = {}, nil
+local list_page = 1
 
 local function query_rows(sql)
     local ok, rows = pcall(core.data.sql, sql)
@@ -121,14 +127,14 @@ end
 
 local function draw_choice(mc)
     if not chosen then
-        kit.text("Click an item to choose what the bot does with it.", { muted = true })
+        kit.text("Click an item: buy it first, never buy it or let the bot decide.", { muted = true })
         return
     end
     kit.field(chosen, function()
         local index = table.find(PICKS, mc.picks[chosen] or "auto") or 1
         local ch, i = kit.dropdown("favour_pick", PICK_NAMES, index)
         if ch then set_pick(mc, chosen, PICKS[i]) end
-    end, { detail = "Automatic = your settings on the left" })
+    end, { detail = "Automatic = as set on the left" })
 end
 
 local function draw_items(mc)
@@ -137,28 +143,32 @@ local function draw_items(mc)
     update_prices()
     local theme = core.ui.theme()
     local fch, f = kit.segmented("favour_filter", FILTERS, filter)
-    if fch then filter = f end
+    if fch then filter, list_page = f, 1 end
     local ch, q = kit.input("favour_search", query, { hint = "Search, e.g. Annulment" })
-    if ch then query = q end
+    if ch then query, list_page = q, 1 end
     update_shown(mc)
     draw_choice(mc)
     if #shown == 0 then
         kit.text(filter == 4 and "You have not chosen anything yet, so everything is automatic." or "Nothing found.", { muted = true })
         return
     end
-    local seen, selected = Favours.seen(), nil
-    for i, row in ipairs(shown) do
-        if row.name == chosen then selected = i break end
-    end
-    local clicked = kit.list("favour_items", #shown, function(i)
+    local seen = Favours.seen()
+    local pages = math.ceil(#shown / ROWS)
+    list_page = math.min(list_page, pages)
+    local first = (list_page - 1) * ROWS
+    for i = first + 1, math.min(#shown, first + ROWS) do
         local row = shown[i]
         local pick = mc.picks[row.name]
         local detail = money(row)
         if seen[row.name] then detail = seen[row.name] .. " tribute   " .. detail end
         if pick then detail = PICK_TAGS[pick] .. "   " .. detail end
-        return { title = row.name, detail = detail, image = row.art, icon = "gem", dot = pick and tag_color(theme, pick) or nil }
-    end, { rows = ROWS, selected = selected })
-    if clicked and shown[clicked] then chosen = shown[clicked].name end
+        local look = { detail = detail, image = row.art, icon = "gem", dot = pick and tag_color(theme, pick) or nil, selected = row.name == chosen }
+        if kit.item("favour_" .. row.name, row.name, look) then chosen = row.name end
+    end
+    if pages > 1 then
+        local pch, page = kit.pager("favour_pages", list_page, pages)
+        if pch then list_page = page end
+    end
 end
 
 local function which_index(mc)
@@ -229,31 +239,59 @@ local function draw_value_rule(mc)
     end
 end
 
-local function draw_steps(mc)
-    kit.section("1. Buy")
-    W.toggle(mc, "use_loot_rules", "Buy by itself", "What your loot rules like. Off = only what you buy first")
-    kit.reveal("shop_buy", mc.use_loot_rules ~= false, function()
-        W.number(mc, "min_value", "Worth at least", { min = 0, max = 100000, unit = "ex", detail = "0 = no limit" })
+local function step(theme, mc, n, key, title, text, always)
+    if kit.running() then return W.toggle(mc, key, title, text) end
+    local on = always or mc[key] == true
+    local clicked = false
+    kit.canvas(nil, STEP_H, function(p)
+        local w, h = p:size()
+        local over, hit = p:hit(0, 0, w, h)
+        clicked = hit and not always
+        p:rect(0, 0, w, h, {
+            color = on and faded(theme.accent, over and not always and 40 or 24) or over and faded(theme.muted, 30) or { 0, 0, 0, 40 }, rounding = 10,
+            border = on and faded(theme.accent, 110) or faded(theme.muted, 40), border_width = 1,
+        })
+        p:circle(26, h / 2, 13, { color = on and faded(theme.accent, 60) or faded(theme.muted, 40) })
+        p:text(26, h / 2 - 9, tostring(n), { size = 13, font = "bold", color = on and theme.accent or theme.muted, align = "center" })
+        local right = w - 58
+        if always then
+            p:text(w - 14, h / 2 - 8, "Always on", { size = 12, color = theme.accent, align = "right" })
+            right = w - 84
+        else
+            D.switch(p, w - 48, h / 2 - 9, on, theme)
+        end
+        p:text(52, 8, D.fit(p, title, right - 52, { size = 14, font = "semibold" }), { size = 14, font = "semibold", color = on and theme.text or theme.text2 })
+        p:text(52, 28, D.fit(p, text, right - 52, { size = 12 }), { size = 12, color = theme.muted })
     end)
-    draw_value_rule(mc)
-    kit.section("2. Defer")
-    W.toggle(mc, "defer", "Defer what is too expensive", "Costs about 5% now, then it comes back 6% cheaper")
-    kit.reveal("shop_defer", mc.defer == true, function()
-        kit.field("Defer", function()
+    if clicked then
+        mc[key] = not on
+        Store.touch()
+    end
+end
+
+local function fine_tuning(mc, king)
+    kit.reveal("shop_tune_buy", not king, function()
+        kit.section("Buy")
+        W.toggle(mc, "use_prices", "Get the most value", "Off = highest tribute cost first")
+    end)
+    kit.section("Defer")
+    kit.reveal("shop_tune_defer", not king, function()
+        kit.field("Which favours", function()
             local ch, i = kit.dropdown("shop_which", WHICH, which_index(mc))
             if ch then
                 mc.defer_filter = i == 1 and "All" or "Only Priority"
                 Store.touch()
             end
         end)
-        kit.reveal("shop_defer_all", which_index(mc) == 1, function()
-            W.number(mc, "defer_min", "Worth at least", { min = 0, max = 100000, unit = "ex", detail = "0 = the same as for buying" })
-            W.number(mc, "defer_max", "At most", { min = 0, max = 50, unit = "items", detail = "0 = no limit. What you buy first always goes" })
-        end)
+        W.toggle(mc, "optimized_defer", "Save up for my first picks", "When you cannot buy all of them")
     end)
-    kit.section("3. Reroll")
-    W.toggle(mc, "reroll", "Reroll the favours", "Keeps enough tribute to defer your items again")
-    kit.reveal("shop_reroll", mc.reroll == true, function()
+    kit.reveal("shop_defer_all", king or which_index(mc) == 1, function()
+        W.number(mc, "defer_min", "Defer from", { min = 0, max = 100000, unit = "ex", detail = "0 = same as for buying" })
+        W.number(mc, "defer_max", "At most", { min = 0, max = 50, unit = "items", detail = "0 = no limit" })
+    end)
+    kit.section("Reroll")
+    W.number(mc, "reroll_min", "Only with at least", { min = 0, max = 100000, step = 100, unit = "tribute", detail = "One reroll costs about 700" })
+    kit.reveal("shop_tune_order", not king, function()
         kit.field("Order", function()
             local ch, i = kit.dropdown("shop_order", ORDERS, order_index(mc))
             if ch then
@@ -261,30 +299,49 @@ local function draw_steps(mc)
                 Store.touch()
             end
         end)
-        W.number(mc, "reroll_min", "Only with at least", { min = 0, max = 100000, step = 100, unit = "tribute", detail = "One reroll costs about 700" })
     end)
-    kit.section("4. What is left")
-    W.toggle(mc, "spend_rest", "Buy cheaper favours too", "Ignores your loot rules, but never what you do not want")
+end
+
+local function draw_steps(theme, mc, king)
+    step(theme, mc, 1, "use_loot_rules", "Buy good favours", "What your loot rules like", king)
+    kit.reveal("shop_buy", king or mc.use_loot_rules ~= false, function()
+        W.number(mc, "min_value", "Worth at least", { min = 0, max = 100000, unit = "ex", detail = "0 = no limit" })
+        draw_value_rule(mc)
+    end)
+    step(theme, mc, 2, "defer", "Defer what is too expensive", "Pay a little now, it comes back cheaper", king)
+    step(theme, mc, 3, "reroll", "Reroll for new favours", "Keeps enough tribute for your items", king)
+    step(theme, mc, 4, "spend_rest", "Buy cheaper favours too", "With the tribute that is left")
     kit.reveal("shop_rest", mc.spend_rest == true, function()
-        W.number(mc, "rest_min", "Worth at least", { min = 0, max = 100000, decimals = 1, unit = "ex" })
+        W.number(mc, "rest_min", "Cheaper ones from", { min = 0, max = 100000, decimals = 1, unit = "ex", detail = "Your loot rules do not count here" })
     end)
-    W.toggle(mc, "king", "Give the rest to the King", "For An Audience with the King")
+    kit.reveal("shop_king", not king, function()
+        step(theme, mc, 5, "king", "Give the rest to the King", "For An Audience with the King")
+    end)
+    kit.space(2)
+end
+
+local function king_card()
+    local s = King.settings()
+    kit.card("Head of the King", function()
+        kit.text("This goal is active. It buys, defers and rerolls by itself.", { muted = true })
+        W.toggle(s, "save_up", "Buy only on the last map", "Until then it only defers")
+        W.toggle(s, "omens_first", "Omens first", "From your minimum value")
+        W.toggle(s, "offer_king", "Offer the rest to the King", "Fills the bar for the next Audience")
+    end)
 end
 
 local function draw_rules(mc)
     local n = #mc.priority_rules + #mc.ignore_rules
     Parts.more("ritual_rules", n > 0 and "Own rules (" .. n .. ")" or "Own rules", function()
-        W.toggle(mc, "use_prices", "Get the most value", "Off = highest tribute cost first")
-        W.toggle(mc, "optimized_defer", "Save up for my first picks", "Defers them when you cannot buy all of them")
-        local Editor = require("bot.ruleeditor")
         Editor.list("ritual_priority", mc.priority_rules, "Buy these first")
         Editor.list("ritual_ignore", mc.ignore_rules, "Never buy")
     end)
 end
 
-function S.draw()
+function S.draw(theme)
     local mc = Store.module("ritual")
-    if mc.enabled == false then
+    local king = King.active()
+    if mc.enabled == false and not king then
         kit.callout("warning", "Ritual is turned off, so the bot buys nothing here.")
         if kit.button("Turn it on", { kind = "primary" }) then
             mc.enabled = true
@@ -293,25 +350,18 @@ function S.draw()
     end
     kit.columns({ 1, 1 }, function(col)
         if col == 1 then
-            kit.card("How it spends your tribute", function()
-                kit.text(S.summary(mc))
-                draw_steps(mc)
+            kit.reveal("shop_king_card", king, king_card)
+            kit.card("How is your tribute spent?", function()
+                if not king then kit.text(S.summary(mc), { muted = true }) end
+                draw_steps(theme, mc, king)
+                Parts.more("ritual_tuning", "Fine tuning", function() fine_tuning(mc, king) end)
                 draw_rules(mc)
             end)
             return
         end
-        kit.card("Your items", function() draw_items(mc) end)
-        Favours.card(6, true)
+        kit.card("Your wish list", function() draw_items(mc) end)
     end)
-end
-
-function S.link(mc)
-    kit.section("Favours")
-    kit.text(S.summary(mc), { muted = true })
-    if kit.button("Open the Ritual shop", { kind = "secondary", icon = W.icon("coins") }) then
-        require("bot.pages.maps").open("Ritual shop")
-        Bot.ui_page = "Maps"
-    end
+    Favours.card(4, true)
 end
 
 return S

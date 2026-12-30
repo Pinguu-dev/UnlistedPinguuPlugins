@@ -2697,37 +2697,46 @@ end
 local fill_note = nil
 local preview_note = nil
 function M.settings(mc, W)
-    W.toggle(mc, "show_plan", "Show the explosive plan", "Draws the planned route (accent colour) and the explosives really placed (green) on the map and in the world")
-    if not require("bot.init").running and require("kit").button("Preview route", { kind = "secondary" }) then
-        local ok, why = require("bot.init").preview_expedition()
-        preview_note = ok and "Planning, the route shows up on the map in a few seconds" or ("Not possible: " .. tostring(why))
+    local Bot = require("bot.init")
+    local kit, Parts = require("kit"), require("bot.parts")
+    Parts.switches({
+        { t = mc, key = "sublevels", label = "Enter side areas", icon = "log-in", detail = "Sulphur Mines, Gilded Deposit and the like" },
+        { t = mc, key = "leave_empty_logbook", label = "Leave empty logbooks", icon = "log-out", detail = "When nothing wanted is left" },
+        { t = mc, key = "reroll", label = "Reroll weak runes", icon = "refresh-cw", detail = "One Liquid Verisium per remnant" },
+    })
+    kit.reveal("expedition_reroll", mc.reroll == true, function()
+        W.number(mc, "reroll_below", "Reroll when worth less than", { min = 0, max = 1000, unit = "ex", detail = "0 = only without a wanted recipe" })
+    end)
+    require("bot.choices").named_set(mc, "skip_targets", "Do not blow up", M.TARGET_NAMES, M.TARGET_NAMES, { placeholder = "Nothing left out", detail = "Left out of the route" })
+    if not Bot.running and kit.button("Preview the route", { kind = "secondary", icon = W.icon("map") }) then
+        local ok, why = Bot.preview_expedition()
+        preview_note = ok and "Planning. The route shows up on the map in a few seconds." or "Not possible: " .. tostring(why)
     end
-    if preview_note then require("kit").text(preview_note, { muted = true }) end
-    W.number(mc, "chain_wait", "Wait after an explosion", { min = 1, max = 15, unit = "s", detail = "Circles the crater this long for monsters before going to the next one; three times as long while a rune remnant there is still armed" })
-    W.number(mc, "exact_seconds", "Exact route search", { min = 0, max = 30, unit = "s", detail = "After the fast solver: searches for a better route or proves the found one is the best. Ends early once it is proven; 0 = off" })
-    W.number(mc, "grab_range", "Open chests and runes first within", { min = 0, max = 80, unit = "cells", detail = "Attacks pause for the moment it takes to open Expedition chests and rune rewards this close, even in a fight. Skipped below 40 % life and shield; 0 = off" })
-    W.toggle(mc, "sublevels", "Enter Expedition sub-levels", "Sulphur Mines, Gilded Deposit and the like. Off: never enters them and the planner spends no explosives on their entrances")
-    W.number(mc, "auto_pref_min", "Auto-fill: preferred from", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at least this go to the preferred list; 0 = leave it alone" })
-    W.number(mc, "auto_black_max", "Auto-fill: blacklist up to", { min = 0, max = 10000, unit = "ex", detail = "Recipes worth at most this go to the blacklist; 0 = leave it alone" })
-    if require("kit").button("Auto-fill", { kind = "secondary" }) then
-        local np, nb = auto_fill(mc)
-        fill_note = string.format("%d preferred, %d blacklisted (prices still loading count as 0 - press again later)", np, nb)
-    end
-    if fill_note then require("kit").text(fill_note, { muted = true }) end
-    W.text(mc, "preference", "Preferred recipes", "Expedition2Recipes Ids in order of preference, comma separated")
-    W.text(mc, "blacklist", "Blacklisted recipes", "Expedition2Recipes Ids never to engrave, comma separated")
-    W.toggle(mc, "reroll", "Reroll weak remnants", "Uses one Liquid Verisium per remnant when no preferred recipe is offered")
-    if mc.reroll then
-        W.number(mc, "reroll_below", "Reroll below", { min = 0, max = 1000, unit = "ex", detail = "Also reroll when the best recipe is worth less; 0 = off" })
-    end
-    W.number(mc, "min_slots", "Minimum sockets", { min = 0, max = 10, detail = "0 = off" })
-    W.number(mc, "max_slots", "Maximum sockets", { min = 0, max = 10, detail = "0 = off" })
-    W.toggle(mc, "leave_empty_logbook", "Leave logbooks with nothing wanted", "In an Expedition logbook, leaves the area once no wanted remnant, marker or object is left")
-    W.number(mc, "remnant_timeout", "Remnant timeout", { min = 30, max = 900, unit = "s", detail = "Give up a remnant or a cleanup without progress after this long" })
-    W.set(mc, "skip_targets", "Skip these targets", M.TARGET_NAMES, "The planner ignores these markers and objects")
-    W.text(mc, "relic_always", "Relics: always take upsides", "Mod Ids (ExpeditionRelicUpside...), comma separated")
-    W.text(mc, "relic_preferred", "Relics: preferred upsides", "Mod Ids (ExpeditionRelicUpside...), comma separated")
-    W.text(mc, "relic_blacklist", "Relics: blacklisted downsides", "Mod Ids (ExpeditionRelicDownside...); explosions never touch these relics")
+    if preview_note then kit.text(preview_note, { muted = true }) end
+    Parts.more("expedition_recipes", "Rune recipes", function()
+        W.text(mc, "preference", "Wanted, best first", "Recipe ids, separated by commas")
+        W.text(mc, "blacklist", "Never use", "Recipe ids, separated by commas")
+        W.number(mc, "min_slots", "Sockets from", { min = 0, max = 10, detail = "0 = off" })
+        W.number(mc, "max_slots", "Sockets up to", { min = 0, max = 10, detail = "0 = off" })
+        kit.section("Fill both lists by price")
+        W.number(mc, "auto_pref_min", "Wanted from", { min = 0, max = 10000, unit = "ex", detail = "0 = keep the list" })
+        W.number(mc, "auto_black_max", "Never up to", { min = 0, max = 10000, unit = "ex", detail = "0 = keep the list" })
+        if kit.button("Fill the lists now", { kind = "secondary" }) then
+            fill_note = string.format("%d wanted, %d never used. Press again later if prices were still loading.", auto_fill(mc))
+        end
+        if fill_note then kit.text(fill_note, { muted = true }) end
+    end)
+    Parts.more("expedition_relics", "Relics", function()
+        W.text(mc, "relic_always", "Always take", "Upside mod ids, separated by commas")
+        W.text(mc, "relic_preferred", "Better to take", "Upside mod ids, separated by commas")
+        W.text(mc, "relic_blacklist", "Never touch", "Downside mod ids, separated by commas")
+    end)
+    Parts.more("expedition_tuning", "Fine tuning", function()
+        W.number(mc, "chain_wait", "Wait after an explosion", { min = 1, max = 15, unit = "s", detail = "For the monsters to come out" })
+        W.number(mc, "grab_range", "Open rewards within", { min = 0, max = 80, unit = "cells", detail = "Even in a fight, 0 = off" })
+        W.number(mc, "exact_seconds", "Look for a better route", { min = 0, max = 30, unit = "s", detail = "0 = takes the first good one" })
+        W.number(mc, "remnant_timeout", "Give up when stuck for", { min = 30, max = 900, unit = "s" })
+    end)
 end
 
 return M

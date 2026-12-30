@@ -1,9 +1,12 @@
 local D = require("draw")
 local RowList = require("rowlist")
+local W = require("bot.widgets")
+local Parts = require("bot.parts")
+local Nav = require("nav")
 
 local C = {}
 
-local kit = core.ui.kit
+local kit = require("kit")
 local faded, fit = D.faded, D.fit
 
 local LIST_H = 46
@@ -11,6 +14,14 @@ local AGAINST = { "Only when I pick it", "Bosses", "Unique enemies", "Rare or be
 local SETS = { "I", "II" }
 local RARITY = { "normal", "magic", "rare", "unique" }
 
+local ORDER = { "One after the other", "Top skill first" }
+local ORDER_TEXT = {
+    "Goes through the list from top to bottom, then starts over. Drag to reorder.",
+    "The highest skill that is ready is always cast first. Drag to reorder.",
+}
+local MODE_HOLD, MODE_ALWAYS, MODE_OFF = 0, 2, 3
+
+local STATUS_H = 44
 local TILE_H = 44
 local BANNER_H = 52
 
@@ -67,23 +78,39 @@ function C.say(conditions)
     return "When " .. table.concat(parts, "  and  ")
 end
 
-function C.header(ctx)
-    local theme = core.ui.theme()
-    kit.canvas(nil, 40, function(p)
+local function key_text(mode, key)
+    if mode == MODE_ALWAYS then return "always on" end
+    if mode == MODE_OFF then return "switched off" end
+    if key == 0 then return "no key yet" end
+    return (mode == MODE_HOLD and "hold " or "press ") .. W.key_name(key)
+end
+
+local function draw_state(p, theme, x, h, name, on, text)
+    local font = { size = 13, font = "semibold" }
+    local title = name .. (on and " is on" or " is off")
+    p:circle(x, h / 2, 4, { color = on and theme.success or theme.muted })
+    p:text(x + 14, h / 2 - 9, title, { size = 13, font = "semibold", color = on and theme.text or theme.text2 })
+    x += 22 + p:measure(title, font)
+    p:text(x, h / 2 - 8, text, { size = 12, color = theme.muted })
+    return x + p:measure(text, { size = 12 }) + 30
+end
+
+function C.status(theme, ctx)
+    local s = ctx.s
+    local clicked = false
+    kit.canvas(nil, STATUS_H, function(p)
         local w, h = p:size()
-        p:rect(0, 0, w, h, { color = { 0, 0, 0, 50 }, rounding = 10, border = faded(theme.muted, 45), border_width = 1 })
-        local x = 18
-        for _, key in ipairs(ctx.keys) do
-            local color = key.on and theme.success or theme.muted
-            p:circle(x, h / 2, 4, { color = color })
-            p:text(x + 12, h / 2 - 9, key.name, { size = 13, font = "semibold", color = key.on and theme.text or theme.text2 })
-            local tw = p:measure(key.name, { size = 13, font = "semibold" })
-            local state = key.on and "on" or "off"
-            p:text(x + 20 + tw, h / 2 - 9, state, { size = 13, color = color })
-            x += 20 + tw + p:measure(state, { size = 13 }) + 28
-        end
-        p:text(w - 16, h / 2 - 8, fit(p, ctx.status, math.max(0, w - x - 20), { size = 12 }), { size = 12, color = theme.muted, align = "right" })
+        local over, hit = p:hit(0, 0, w, h)
+        clicked = hit
+        p:rect(0, 0, w, h, { color = over and faded(theme.muted, 30) or { 0, 0, 0, 40 }, rounding = 10,
+            border = ctx.combat_on and faded(theme.success, 130) or faded(theme.muted, 40), border_width = 1 })
+        local x = draw_state(p, theme, 20, h, "Combat", ctx.combat_on, key_text(s.combat_mode:get(), s.combat_key:get()))
+        x = draw_state(p, theme, x, h, "Travel", ctx.travel_on, key_text(s.travel_mode:get(), s.travel_key:get()))
+        p:icon(w - 26, h / 2 - 7, "chevron-right", { size = 14, color = over and theme.text or theme.muted })
+        local text = over and "Change the keys" or ctx.status or ""
+        p:text(w - 38, h / 2 - 8, fit(p, text, math.max(0, w - x - 50), { size = 12 }), { size = 12, color = over and theme.text or theme.muted, align = "right" })
     end)
+    if clicked then Nav.open("controls") end
 end
 
 local function against_text(ctx, r)
@@ -122,12 +149,57 @@ local function rotation_list(ctx, theme, cur)
             ctx.add_rotation()
             open, confirm = nil, nil
         end
+        if #ctx.config.rotations > 1 then
+            local key = ctx.s.rotation_key:get()
+            Parts.link("Switch with a key", key == 0 and "No key yet" or "Now: " .. W.key_name(key), "controls", nil, { icon = "keyboard" })
+        end
     end)
+end
+
+local function level_settings(ctx, cur)
+    kit.field("Only while leveling", function()
+        local c, v = kit.switch("rot_level" .. cur.uid, cur.level_from ~= nil)
+        if c then
+            cur.level_from, cur.level_to = v and 1 or nil, v and 100 or nil
+            ctx.touch()
+        end
+    end, { detail = "The Story switches to it by itself" })
+    kit.reveal("rot_levels" .. cur.uid, cur.level_from ~= nil, function()
+        kit.field("From level", function()
+            local c, v = kit.number("rot_from" .. cur.uid, cur.level_from or 1, { min = 1, max = 100 })
+            if c then
+                cur.level_from, cur.level_to = v, math.max(v, cur.level_to or 100)
+                ctx.touch()
+            end
+        end)
+        kit.field("To level", function()
+            local c, v = kit.number("rot_to" .. cur.uid, cur.level_to or 100, { min = 1, max = 100 })
+            if c then
+                cur.level_to = math.max(v, cur.level_from or 1)
+                ctx.touch()
+            end
+        end)
+    end)
+end
+
+local function delete_buttons(ctx, cur)
+    if #ctx.config.rotations < 2 then return end
+    kit.space(4)
+    if confirm ~= cur.uid then
+        if kit.button("Delete rotation", { kind = "ghost", icon = "trash-2" }) then confirm = cur.uid end
+        return
+    end
+    if kit.button("Really delete", { kind = "danger", icon = "trash-2" }) then
+        ctx.remove_rotation(cur)
+        open, confirm = nil, nil
+    end
+    kit.same_line()
+    if kit.button("Keep it", { kind = "ghost" }) then confirm = nil end
 end
 
 local function rotation_settings(ctx, cur)
     local config = ctx.config
-    kit.card("Settings of " .. (cur.name or "Rotation"), function()
+    kit.card("When is \"" .. (cur.name or "Rotation") .. "\" used?", function()
         kit.field("Name", function()
             local c, v = kit.input("rot_name" .. cur.uid, cur.name or "")
             if c then
@@ -142,37 +214,15 @@ local function rotation_settings(ctx, cur)
                 ctx.touch()
             end
         end)
-        kit.field("Only while leveling", function()
-            local c, v = kit.switch("rot_level" .. cur.uid, cur.level_from ~= nil)
-            if c then
-                cur.level_from, cur.level_to = v and 1 or nil, v and 100 or nil
-                ctx.touch()
-            end
-        end, { detail = "The Story bot switches to it by itself at the right level" })
-        kit.reveal("rot_levels" .. cur.uid, cur.level_from ~= nil, function()
-            kit.field("From level", function()
-                local c, v = kit.number("rot_from" .. cur.uid, cur.level_from or 1, { min = 1, max = 100 })
-                if c then
-                    cur.level_from, cur.level_to = v, math.max(v, cur.level_to or 100)
-                    ctx.touch()
-                end
-            end)
-            kit.field("To level", function()
-                local c, v = kit.number("rot_to" .. cur.uid, cur.level_to or 100, { min = 1, max = 100 })
-                if c then
-                    cur.level_to = math.max(v, cur.level_from or 1)
-                    ctx.touch()
-                end
-            end)
-        end)
-        kit.field("Everything else", function()
+        kit.field("For everything else", function()
             local active = cur.uid == config.active_rotation
             local c, v = kit.switch("rot_active" .. cur.uid, active, { disabled = active, tooltip = active and "Turn this on in another rotation to change it" or "Use it when no other rotation fits the enemy" })
             if c and v then
                 config.active_rotation = cur.uid
                 ctx.touch()
             end
-        end)
+        end, { detail = "When no other rotation fits" })
+        level_settings(ctx, cur)
         kit.field("Weapon set", function()
             local c, v = kit.segmented("rot_set" .. cur.uid, { "Keep", "I", "II" }, (tonumber(cur.set) or 0) + 1)
             if c then
@@ -180,18 +230,7 @@ local function rotation_settings(ctx, cur)
                 ctx.touch()
             end
         end)
-        if #config.rotations < 2 then return end
-        kit.space(4)
-        if confirm ~= cur.uid then
-            if kit.button("Delete rotation", { kind = "ghost", icon = "trash-2" }) then confirm = cur.uid end
-            return
-        end
-        if kit.button("Really delete", { kind = "danger", icon = "trash-2" }) then
-            ctx.remove_rotation(cur)
-            open, confirm = nil, nil
-        end
-        kit.same_line()
-        if kit.button("Keep it", { kind = "ghost" }) then confirm = nil end
+        delete_buttons(ctx, cur)
     end)
 end
 
@@ -333,6 +372,15 @@ function C.picker(id, label, target, catalog, items, detect)
     return chosen
 end
 
+function C.casting(ctx)
+    local s = ctx.s
+    kit.field("Skill order", function()
+        local c, i = kit.segmented(s.rotation_mode:id(), ORDER, s.rotation_mode:get() + 1)
+        if c then s.rotation_mode:set(i - 1) end
+    end, { wide = true })
+    W.setting_toggle(s.auto_swap, "Swap weapons for a skill", "When it needs the other weapon set")
+end
+
 local function skill_card(ctx, theme, cur)
     local id, name = "rotation" .. cur.uid, cur.name or "Rotation"
     local function add()
@@ -341,25 +389,34 @@ local function skill_card(ctx, theme, cur)
     end
     local adding = picking(id, cur.skills)
     if adding then kit.card("Add skills", add) end
-    if #cur.skills == 0 then return end
+    if #cur.skills == 0 then
+        kit.card("For all rotations", function() C.casting(ctx) end)
+        return
+    end
     kit.card("Skills of " .. name, function()
-        if not adding then add() end
-        kit.text(ctx.order, { muted = true })
+        kit.text(ORDER_TEXT[ctx.s.rotation_mode:get() + 1], { muted = true })
         local event = RowList.draw("skills", skill_rows(ctx, theme, cur), { open = open, body = function(i)
             ctx.options("s" .. cur.skills[i].uid, cur.skills[i])
         end })
-        if not event then return end
-        local changed, removed
-        open, changed, removed = RowList.apply(event, cur.skills, open)
-        if removed then ctx.forget(removed) end
-        if changed then ctx.touch() end
+        if event then
+            local changed, removed
+            open, changed, removed = RowList.apply(event, cur.skills, open)
+            if removed then ctx.forget(removed) end
+            if changed then ctx.touch() end
+        end
+        if not adding then
+            kit.space(4)
+            add()
+        end
+        kit.section("For all rotations")
+        C.casting(ctx)
     end)
 end
 
 function C.rotation(ctx)
     local theme = core.ui.theme()
     local cur = ctx.edited()
-    kit.columns({ 1, 2 }, function(col)
+    kit.columns({ 2, 3 }, function(col)
         if col == 1 then
             rotation_list(ctx, theme, cur)
             rotation_settings(ctx, cur)

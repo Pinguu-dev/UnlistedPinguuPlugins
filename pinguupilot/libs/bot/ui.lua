@@ -2,82 +2,13 @@ local Bot = require("bot.init")
 local Store = require("bot.store")
 local Tasks = require("bot.tasks")
 local Move = require("bot.move")
-local W = require("bot.widgets")
 local Overlay = require("bot.overlay")
 local Lock = require("bot.baglock")
 local Picker = require("bot.markpicker")
-local D = require("draw")
 
 local UI = {}
 
-local kit = core.ui.kit
-
-local HEADER_H = 58
-local PAGES = {
-    { "Home", require("bot.pages.home") },
-    { "Story", require("bot.pages.story") },
-    { "Maps", require("bot.pages.maps") },
-    { "Content", require("bot.pages.content") },
-    { "Loot", require("bot.pages.loot") },
-    { "Town", require("bot.pages.town") },
-    { "Safety", require("bot.pages.safety") },
-    { "Statistics", require("bot.pages.statistics") },
-    { "More", require("bot.pages.more") },
-}
-local TABS = {}
-for i, page in ipairs(PAGES) do TABS[i] = page[1] end
-
-local tab = 1
 local picker_error = nil
-
-local function draw_state(p, theme)
-    local w, h = p:size()
-    local color = Bot.running and theme.success or theme.muted
-    p:rect(0, 0, w, h, { color = Bot.running and D.faded(theme.success, 22) or { 0, 0, 0, 50 }, rounding = 12, border = D.faded(color, Bot.running and 150 or 50), border_width = 1 })
-    p:circle(24, h / 2, 6, { color = color })
-    local maps, value = Bot.stats.per_hour()
-    local right = w - 18
-    p:text(right, 10, string.format("%.1f maps per hour", maps), { size = 13, font = "semibold", color = theme.text2, align = "right" })
-    p:text(right, 30, string.format("%.2f div per hour", value), { size = 12, color = theme.muted, align = "right" })
-    local status = tostring(Bot.status):gsub("^%l", string.upper)
-    p:text(44, 8, Bot.running and "The bot is running" or "The bot is off", { size = 16, font = "semibold", color = theme.text })
-    p:text(44, 31, D.fit(p, status, w - 220, { size = 12 }), { size = 12, color = theme.text2 })
-end
-
-local function header(theme)
-    local c = Store.cfg()
-    kit.canvas(nil, HEADER_H, function(p) draw_state(p, theme) end)
-    kit.space(4)
-    if kit.button(Bot.running and "Stop" or "Start", { kind = Bot.running and "danger" or "primary", icon = W.icon(Bot.running and "square" or "play") }) then
-        Bot.toggle()
-    end
-    kit.same_line()
-    if kit.button(Bot.stop_after_map and "Stops after this map" or "Stop after this map", { kind = Bot.stop_after_map and "primary" or "secondary", icon = W.icon("clock") }) then
-        Bot.stop_after_map = not Bot.stop_after_map
-    end
-    kit.same_line()
-    W.key_button("hotkey", c.hotkey, function(vk)
-        c.hotkey = vk
-        Store.touch()
-    end, { prefix = "Start/stop key: ", kind = "ghost", icon = W.icon("keyboard") })
-    if #Bot.errors > 0 then kit.callout("error", table.concat(Bot.errors, "\n"), { title = "Parts of the bot that failed to load" }) end
-end
-
-function UI.workspace()
-    local theme = core.ui.theme()
-    header(theme)
-    kit.space(6)
-    if Bot.ui_page then
-        tab = math.max(1, math.min(#PAGES, tonumber(Bot.ui_page) or table.find(TABS, Bot.ui_page) or tab))
-        Bot.ui_page = nil
-    end
-    local _, t = kit.tabs("bot_tabs", TABS, tab)
-    tab = t
-    kit.space(4)
-    PAGES[tab][2].draw(theme)
-    Store.flush()
-end
-
 local overlay_error = nil
 
 function UI.render(theme)

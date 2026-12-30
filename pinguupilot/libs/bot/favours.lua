@@ -1,5 +1,6 @@
 local Items = require("bot.items")
 local Store = require("bot.store")
+local King = require("bot.king")
 
 local F = {}
 
@@ -218,7 +219,8 @@ local function draw_bought(limit)
 end
 
 function F.wanted()
-    if Store.module("device").strategy == "Ritual Farmer" then return true end
+    local strategy = Store.module("device").strategy
+    if strategy == "Ritual Farmer" or strategy == King.NAME then return true end
     local m = mine()
     return m ~= nil and (#m.deferred > 0 or m.bought ~= nil)
 end

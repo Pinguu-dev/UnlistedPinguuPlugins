@@ -19,11 +19,11 @@ local KINDS = {
 }
 
 local TOGGLES = {
-    { key = "grim", label = "Collect Grim Remnants" },
-    { key = "mana", label = "Collect Mana Remnants" },
-    { key = "life", label = "Collect Life Remnants" },
-    { key = "infusion", label = "Collect Infusion Remnants" },
-    { key = "chayula", label = "Collect Flames of Chayula" },
+    { key = "life", label = "Life", icon = "heart-pulse" },
+    { key = "mana", label = "Mana", icon = "droplet" },
+    { key = "infusion", label = "Infusions", icon = "zap" },
+    { key = "grim", label = "Grim Remnants", icon = "skull" },
+    { key = "chayula", label = "Flames of Chayula", icon = "flame" },
 }
 
 local M = {
@@ -141,8 +141,11 @@ function M.run(task, ctx)
 end
 
 function M.settings(mc, W)
-    W.number(mc, "range", "Collection range", { min = 10, max = 150, unit = "cells" })
-    for _, k in ipairs(TOGGLES) do W.toggle(mc, k.key, k.label) end
+    require("kit").section("What to collect")
+    local list = {}
+    for i, k in ipairs(TOGGLES) do list[i] = { t = mc, key = k.key, label = k.label, icon = k.icon } end
+    require("bot.parts").switches(list)
+    W.number(mc, "range", "Collect within", { min = 10, max = 150, unit = "cells" })
 end
 
 return M

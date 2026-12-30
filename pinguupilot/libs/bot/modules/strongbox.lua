@@ -16,7 +16,7 @@ local CRAFT = {
 local UNIQUE_AO = {
     { ao = "Metadata/Chests/StrongBoxes/VaalStrongbox.ao", key = "ixchel", label = "Ixchel's Torment" },
     { ao = "Metadata/Chests/StrongBoxes/EzomyteStrongBox.ao", key = "ogham", label = "Ogham's Legacy" },
-    { ao = "Metadata/Chests/StrongBoxes/Unique/LargeEtchedBeetleBossChest.ao", key = "beetle", label = "The Rain Festival Beetle" },
+    { ao = "Metadata/Chests/StrongBoxes/Unique/LargeEtchedBeetleBossChest.ao", key = "beetle", label = "Festival Beetle" },
     { ao = "Metadata/Chests/StrongBoxes/VentorStrongbox/VentorStrongbox.ao", key = "ventor", label = "Ventor's Contraption" },
 }
 
@@ -156,6 +156,39 @@ local function guards(p)
     return best
 end
 
+local function box_list(mc)
+    local kit = require("kit")
+    local unique = {}
+    for i, u in ipairs(UNIQUE_AO) do unique[i] = { t = mc, key = u.key, label = u.label, icon = "gem" } end
+    kit.section("Unique strongboxes")
+    require("bot.parts").switches(unique)
+    kit.reveal("strongbox_ventor", mc.ventor == true, function()
+        W.number(mc, "max_ventor_gold", "Pay Ventor up to", { min = 0, max = 100000, unit = "gold" })
+    end)
+    kit.section("Normal strongboxes, from which rarity")
+    mc.boxes = type(mc.boxes) == "table" and mc.boxes or box_defaults()
+    for _, k in ipairs(KINDS) do
+        local b = mc.boxes[k.key]
+        if type(b) ~= "table" then
+            b = { enabled = true, min = "Normal" }
+            mc.boxes[k.key] = b
+        end
+        kit.field(k.label, function()
+            local ch, v = kit.switch("box_on##" .. k.key, b.enabled ~= false)
+            if ch then
+                b.enabled = v
+                Store.touch()
+            end
+            kit.same_line()
+            local rch, ri = kit.dropdown("box_min##" .. k.key, W.RARITIES, W.rank(b.min), { width = 140 })
+            if rch then
+                b.min = W.RARITIES[ri]
+                Store.touch()
+            end
+        end)
+    end
+end
+
 return Pickup.module({
     id = "strongbox",
     name = "Strongboxes",
@@ -278,40 +311,27 @@ return Pickup.module({
         return "running", "opening"
     end,
     settings = function(mc, W)
-        for _, u in ipairs(UNIQUE_AO) do W.toggle(mc, u.key, u.label) end
-        W.number(mc, "max_ventor_gold", "Ventor's Contraption up to", { min = 0, max = 100000, unit = "gold" })
-        mc.boxes = type(mc.boxes) == "table" and mc.boxes or box_defaults()
-        for _, k in ipairs(KINDS) do
-            local b = mc.boxes[k.key]
-            if type(b) ~= "table" then
-                b = { enabled = true, min = "Normal" }
-                mc.boxes[k.key] = b
-            end
-            require("kit").field(k.label, function()
-                local ch, v = require("kit").switch("box_on##" .. k.key, b.enabled ~= false)
-                if ch then
-                    b.enabled = v
-                    Store.touch()
-                end
-                require("kit").same_line()
-                local index = W.rank(b.min)
-                local rch, ri = require("kit").dropdown("box_min##" .. k.key, W.RARITIES, index, { width = 140 })
-                if rch then
-                    b.min = W.RARITIES[ri]
-                    Store.touch()
-                end
-            end, { detail = "Open it and the minimum rarity" })
-        end
-        W.text(mc, "skip_text", "Skip these boxes", "Comma separated names, e.g. Arcane Strongbox, Large Strongbox")
-        W.text(mc, "mod_blacklist", "Skip boxes with these mods", "Comma separated mod ids or words, e.g. ChestFreeze, ChestChaosProjectiles")
-        W.toggle(mc, "identify", "Identify magic and rare boxes", "Uses Scroll of Wisdom")
-        W.toggle(mc, "require_identified", "Only open identified boxes")
-        W.toggle(mc, "transmute", "Transmute normal boxes", "Uses Orb of Transmutation")
-        W.toggle(mc, "augment", "Augment magic boxes with one mod", "Uses Orb of Augmentation")
-        W.toggle(mc, "alchemy", "Alchemy normal and magic boxes", "Uses Orb of Alchemy, replaces transmute and augment")
-        W.toggle(mc, "regal", "Regal magic boxes", "Uses Regal Orb")
-        W.toggle(mc, "exalt", "Exalt rare boxes", "Uses Exalted Orb")
-        W.number(mc, "exalt_up_to", "Exalt up to", { min = 4, max = 6, unit = "mods" })
-        W.number(mc, "keep", "Keep at least", { min = 0, max = 200, unit = "orbs", detail = "Rolling stops when you are down to this many" })
+        local kit, Parts = require("kit"), require("bot.parts")
+        kit.section("Use currency on them first")
+        Parts.switches({
+            { t = mc, key = "identify", label = "Scroll of Wisdom", icon = "eye", detail = "Identifies magic and rare boxes" },
+            { t = mc, key = "alchemy", label = "Orb of Alchemy", icon = "sparkles", detail = "On normal and magic boxes, instead of the two below" },
+            { t = mc, key = "transmute", label = "Transmutation", icon = "sparkles", detail = "On normal boxes" },
+            { t = mc, key = "augment", label = "Augmentation", icon = "sparkles", detail = "On magic boxes with one mod" },
+            { t = mc, key = "regal", label = "Regal Orb", icon = "sparkles", detail = "On magic boxes" },
+            { t = mc, key = "exalt", label = "Exalted Orb", icon = "sparkles", detail = "On rare boxes" },
+        })
+        kit.reveal("strongbox_exalt", mc.exalt == true, function()
+            W.number(mc, "exalt_up_to", "Exalt up to", { min = 4, max = 6, unit = "mods" })
+        end)
+        kit.reveal("strongbox_keep", mc.transmute or mc.augment or mc.alchemy or mc.regal or mc.exalt or false, function()
+            W.number(mc, "keep", "Never use the last", { min = 0, max = 200, unit = "orbs", detail = "Of every kind of orb" })
+        end)
+        Parts.more("strongbox_kinds", "Which strongboxes?", function() box_list(mc) end)
+        Parts.more("strongbox_mods", "Dangerous boxes", function()
+            W.toggle(mc, "require_identified", "Only open identified boxes")
+            W.text(mc, "mod_blacklist", "Never with these mods", "Mod names, separated by commas")
+            W.text(mc, "skip_text", "Never open these", "Box names, separated by commas")
+        end)
     end,
 })

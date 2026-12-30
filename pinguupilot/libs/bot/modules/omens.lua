@@ -1,9 +1,9 @@
 local Store = require("bot.store")
 
 local OMENS = {
-    { id = "Metadata/Items/Currency/OmenOnDeathPreventExpLoss", key = "omen_exp", label = "Keep the omen that prevents experience loss on death" },
-    { id = "Metadata/Items/Currency/OmenOnLowLifeFullyHeal", key = "omen_heal", label = "Keep the omen that fully heals at low life" },
-    { id = "Metadata/Items/Currency/OmenOnLowLifeRecoverCharges", key = "omen_charges", label = "Keep the omen that refills flask charges at low life" },
+    { id = "Metadata/Items/Currency/OmenOnDeathPreventExpLoss", key = "omen_exp", label = "Lose no experience when dying" },
+    { id = "Metadata/Items/Currency/OmenOnLowLifeFullyHeal", key = "omen_heal", label = "Full life when life is low" },
+    { id = "Metadata/Items/Currency/OmenOnLowLifeRecoverCharges", key = "omen_charges", label = "Full flasks when life is low" },
 }
 
 local M = {
@@ -126,7 +126,8 @@ end
 
 function M.settings(mc, W)
     for _, o in ipairs(OMENS) do W.toggle(mc, o.key, o.label) end
-    W.text(mc, "tabs", "Omen stash tabs", "Comma separated tab names, empty = every tab")
+    require("kit").space(8)
+    require("bot.parts").link("Where they are taken from", "Your tab for omens", "stash")
 end
 
 return M

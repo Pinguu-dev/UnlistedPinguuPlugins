@@ -1,6 +1,6 @@
 local Kit = require("kit")
 local W = require("bot.widgets")
-local Bot = require("bot.init")
+local Nav = require("nav")
 local Store = require("bot.store")
 
 local S = {}
@@ -32,30 +32,24 @@ local function link(title, text)
     return function() Kit.links({ { title = title, text = text } }) end
 end
 
-local function bot_page(tab, name, area)
-    return { name = "Map Bot" .. SEP .. tab .. (name and SEP .. name or ""), draw = area.draw, page = 2, open = function()
-        if area.open then area.open() end
-        Bot.ui_page = tab
-    end }
-end
+local LINKS = { profiles = true, statistics = true, tree = true }
 
-local function build(s)
-    areas = {
-        { name = "Combat" .. SEP .. "Settings", page = 1, tab = "Settings", draw = function() require("settingspage").draw(s) end },
-        { name = "Combat" .. SEP .. "Flasks", page = 1, tab = "Flasks", draw = function() require("flaskpage").draw(s) end },
-        { name = "Combat" .. SEP .. "Orbwalker", page = 1, tab = "Orbwalker", draw = function() require("orbpage").draw(s, false, false) end },
-        { name = "Combat" .. SEP .. "Rotation", page = 1, tab = "Rotation", draw = link("Your skills", "Rotations, conditions, combos and the settings of every skill") },
-        { name = "Profiles", page = 3, draw = link("Profiles", "Switch, copy, rename, restore, one for each character") },
-    }
-    for _, tab in ipairs({ "Home", "Story", "Maps", "Content", "Loot", "Town", "Safety", "More" }) do
-        local page = require("bot.pages." .. tab:lower())
-        if page.areas then
-            for _, area in ipairs(page.areas()) do areas[#areas + 1] = bot_page(tab, area.name, area) end
+local function build(ctx)
+    areas = {}
+    for _, page in ipairs(Nav.LIST) do
+        local name = Nav.GROUP_OF[page.id].title .. SEP .. page.title
+        if LINKS[page.id] then
+            areas[#areas + 1] = { name = name, page = page.id, draw = link(page.title, page.text) }
         else
-            areas[#areas + 1] = bot_page(tab, nil, { draw = page.draw })
+            local module = require("shell").page(page.id)
+            for _, area in ipairs(module.areas and module.areas() or { { draw = module.draw } }) do
+                areas[#areas + 1] = {
+                    name = area.name and name .. SEP .. area.name or name, page = page.id, part = area.part,
+                    draw = function(theme) area.draw(theme, ctx) end,
+                }
+            end
         end
     end
-    areas[#areas + 1] = bot_page("Statistics", nil, { draw = link("Statistics", "Maps, loot, deaths and value per hour") })
 end
 
 local function report(area, why)
@@ -192,7 +186,7 @@ function S.clear()
     query, hits, hits_for = "", {}, nil
 end
 
-function S.draw(s)
+function S.draw(ctx)
     local active = #query >= MIN_LETTERS
     local ch, q = kit.input("settings_search", query, { hint = "Search all settings, e.g. dodge, stash, tablets", reserve = query ~= "" and 48 or nil })
     if ch then query = q end
@@ -204,16 +198,13 @@ function S.draw(s)
     end
     kit.space(4)
     if #query < MIN_LETTERS or not query:find("%S%S") then return false end
-    if not areas then build(s) end
+    if not areas then build(ctx) end
     if not active then passed_at = nil end
     scan(core.get_update_time())
     find()
     local target = draw_hits()
     Store.flush()
-    if target then
-        if target.open then target.open() end
-        S.clear()
-    end
+    if target then S.clear() end
     return true, target
 end
 

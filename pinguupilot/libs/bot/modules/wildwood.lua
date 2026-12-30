@@ -355,13 +355,18 @@ function M.run(task, ctx)
 end
 
 function M.settings(mc, W)
-    W.toggle(mc, "explore", "Explore Wildwood", "Enters the Wildwood portal and runs it until the exit opens")
-    W.toggle(mc, "omen_altars", "Omen Altars", "Looks for Omen Altars to open")
-    W.toggle(mc, "light_spirits", "Light Spirits", "Walks into light explosion spirits and lighting fuel spirits")
-    W.toggle(mc, "wisps", "Wisps", "Higher types and bigger wisps are preferred, a much closer wisp can still win")
-    W.choice(mc, "wisp_first", "Preferred wisp type", DEFAULT_ORDER)
-    W.toggle(mc, "objectives", "Objectives", "Explores the map for the Wildwood entrance while an Azmeri map objective is open")
-    W.number(mc, "range", "Search range", { min = 20, max = 400, unit = "cells" })
+    local kit, Parts = require("kit"), require("bot.parts")
+    Parts.switches({
+        { t = mc, key = "explore", label = "Go inside", icon = "log-in", detail = "Runs it until the exit opens" },
+        { t = mc, key = "objectives", label = "Search the entrance", icon = "search", detail = "While the map asks for it" },
+        { t = mc, key = "wisps", label = "Collect wisps", icon = "sparkles", detail = "Bigger wisps first" },
+        { t = mc, key = "light_spirits", label = "Light spirits", icon = "sun", detail = "Walks into them for more light" },
+        { t = mc, key = "omen_altars", label = "Open Omen Altars", icon = "flame" },
+    })
+    kit.reveal("wildwood_wisps", mc.wisps == true, function() W.choice(mc, "wisp_first", "Best wisp", DEFAULT_ORDER) end)
+    Parts.more("wildwood", "Fine tuning", function()
+        W.number(mc, "range", "Search within", { min = 20, max = 400, unit = "cells" })
+    end)
 end
 
 return M

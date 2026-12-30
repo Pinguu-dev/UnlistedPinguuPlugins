@@ -23,6 +23,7 @@ local MODULE_OF = {
 
 local FARMED = {
     ["Ritual Farmer"] = "ritual",
+    [require("bot.king").NAME] = "ritual",
     ["Breach Farmer"] = "breach",
     ["Abyss Farmer"] = "abyss",
     ["Deliriousness Farmer"] = "delirium",

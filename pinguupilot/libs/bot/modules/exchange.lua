@@ -22,7 +22,6 @@ local M = {
         cancel_listings = true,
         collect = true,
         run_interval = 10,
-        selected_tab = 3,
         items = {},
         auto_prices = true,
         price_interval = 15,
@@ -36,7 +35,7 @@ local CHAOS = "Metadata/Items/Currency/CurrencyRerollRare"
 local FIAT_NAMES = { "Divine Orb", "Chaos Orb", "Exalted Orb" }
 local FIAT_IDS = { ["Exalted Orb"] = EXALT, ["Chaos Orb"] = CHAOS, ["Divine Orb"] = DIVINE }
 local FIAT_AFFIX = { ["Exalted Orb"] = "ex", ["Chaos Orb"] = "c", ["Divine Orb"] = "div" }
-local FIAT_SHORT = { ["Exalted Orb"] = "Exalted", ["Chaos Orb"] = "Chaos", ["Divine Orb"] = "Divine" }
+local FIAT_SHORT = { "Divine", "Chaos", "Exalted" }
 local NPCS = {
     "Metadata/NPC/Hideout/Ange",
     "Metadata/NPC/Four_Interlude/Part2/Risu",
@@ -47,13 +46,21 @@ local NPCS = {
 
 M.ITEM_DEFAULTS = { mode = "Sell", enabled = false, strategy = "Ask", keep = 0, fiat = "Exalted Orb" }
 M.MODES = { "Sell", "Restock" }
-M.STRATEGIES = { "Bid", "Ask", "Undercut" }
 M.FIAT_NAMES = FIAT_NAMES
 
-local STRATEGY_TIPS = {
-    Bid = "Sells at the price people are currently offering to buy for. This is usually instant.",
-    Ask = "Sells at the price other people are currently offering to sell for. This might take longer to sell, but can give higher returns.",
-    Undercut = "Undercut the current sellers. You should be first in line when someone buys at the asking price (assuming nobody else undercuts you). This is in between Bid and Ask in terms of speed and returns.",
+local SPEEDS = { "Fast", "Best price", "In between" }
+local SPEED_KEYS = { Sell = { "Bid", "Ask", "Undercut" }, Restock = { "Ask", "Bid", "Undercut" } }
+local SPEED_TIPS = {
+    Sell = {
+        "Sells at the price buyers pay right now. Mostly done at once.",
+        "Sells at the price of the other sellers. Can take longer.",
+        "Sells a little cheaper than the others, so you are first in line.",
+    },
+    Restock = {
+        "Buys at the price sellers want right now. Mostly done at once.",
+        "Buys at the price other buyers offer. Can take longer.",
+        "Buys a little below the price sellers want.",
+    },
 }
 
 local PLAN_MAX_AGE = 1800
@@ -78,9 +85,9 @@ local COLLECT_STALLS = 3
 local INTERVAL_EXTRA = 0.15
 local DATA_KEY = "bot_exchange"
 local BOOK_DEPTH = 24
-local SEARCH_MIN_COUNT = 10
-local LIST_MAX_HEIGHT = 420
-local SORT_CHOICES = { "Name A to Z", "Name Z to A", "Value Low to High", "Value High to Low" }
+local PAGE_ROWS = 8
+local LIST_MS = 2000
+local SORT_CHOICES = { "Order of the game", "Name A to Z", "Name Z to A", "Cheapest first", "Most valuable first" }
 
 local function fresh()
     return {
@@ -1615,7 +1622,7 @@ function M.run(ctx)
     return finish(ctx)
 end
 
-local ui = { sort = nil, q = {}, rows = {}, order = {}, search = { q = "", cat = 1, enabled = 1, mode = 1, min = "", max = "", fiat = 1, threshold = false } }
+local ui = { rows = {}, open = nil, page = 1, view = nil, sort = 1, q = "", cat = 1, mode = 1, min = "", max = "", fiat = 1, threshold = false, found = nil }
 
 local function fmt_amount(v)
     local s
@@ -1673,30 +1680,24 @@ local function meets_threshold(mc, cid)
     return base_price(cid) * stash_owned(cid) >= (mc.sell_threshold or 0) * tfp
 end
 
-local function ordered(id, keys)
-    local choice = ui.sort
-    if not choice then return keys end
-    local now = core.get_update_time()
-    local c = ui.order[id]
-    if c and c.choice == choice and c.n == #keys and c.first == keys[1] and now - c.at < 1000 then return c.out end
-    local by_value = string.find(choice, "^Value") ~= nil
-    local desc = choice == "Name Z to A" or choice == "Value High to Low"
-    local out, name, val = {}, {}, {}
-    for i, k in ipairs(keys) do
-        out[i] = k
+local function sort_keys(keys)
+    if ui.sort == 1 then return end
+    local by_value, desc = ui.sort > 3, ui.sort == 3 or ui.sort == 5
+    local name, value = {}, {}
+    for _, k in ipairs(keys) do
         name[k] = string.lower(cname(k))
         if by_value then
             local b = row_data(k).base
-            val[k] = (b and b > 0 and b < math.huge) and b or false
+            value[k] = b and b > 0 and b < math.huge and b or nil
         end
     end
-    table.sort(out, function(a, b)
+    table.sort(keys, function(a, b)
         if by_value then
-            local ga, gb = val[a] == false and 2 or 1, val[b] == false and 2 or 1
-            if ga ~= gb then return ga < gb end
-            if val[a] and val[b] and val[a] ~= val[b] then
-                if desc then return val[a] > val[b] end
-                return val[a] < val[b]
+            local va, vb = value[a], value[b]
+            if (va == nil) ~= (vb == nil) then return va ~= nil end
+            if va and va ~= vb then
+                if desc then return va > vb end
+                return va < vb
             end
         elseif name[a] ~= name[b] then
             if desc then return name[a] > name[b] end
@@ -1705,322 +1706,244 @@ local function ordered(id, keys)
         if name[a] ~= name[b] then return name[a] < name[b] end
         return a < b
     end)
-    ui.order[id] = { choice = choice, n = #keys, first = keys[1], at = now, out = out }
-    return out
 end
 
-local function index_of(list, v)
-    for i, x in ipairs(list) do
-        if x == v then return i end
-    end
-    return 1
-end
-
-local function bulk_editor(mc, title, id, keys)
-    local im = core.imgui
-    local function apply(field, value)
-        for _, k in ipairs(keys) do item_cfg(mc, k)[field] = value end
-        ui.rows = {}
-        Store.touch()
-    end
-    im.push_id("bulk_" .. id)
-    im.align_text_to_frame_padding()
-    im.text("Set all " .. title .. ":")
-    im.same_line()
-    im.text_disabled("Enable")
-    im.same_line()
-    if im.small_button("All##en") then apply("enabled", true) end
-    im.same_line()
-    if im.small_button("None##en") then apply("enabled", false) end
-    im.same_line()
-    im.text_disabled("| Strategy")
-    for _, sname in ipairs(M.STRATEGIES) do
-        im.same_line()
-        if im.small_button(sname .. "##st") then apply("strategy", sname) end
-        if im.is_item_hovered() then im.set_tooltip(STRATEGY_TIPS[sname]) end
-    end
-    im.text_disabled("Fiat")
-    for _, fname in ipairs(FIAT_NAMES) do
-        im.same_line()
-        if im.small_button(FIAT_SHORT[fname] .. "##fi") then apply("fiat", fname) end
-        if im.is_item_hovered() then im.set_tooltip("Set the trading currency to " .. fname .. " for all " .. title .. ".") end
-    end
-    im.same_line()
-    im.text_disabled("| Mode")
-    for _, mname in ipairs(M.MODES) do
-        im.same_line()
-        if im.small_button(mname .. "##mo") then apply("mode", mname) end
-    end
-    im.pop_id()
-end
-
-local function sort_selector(id)
-    local kit = core.ui.kit
-    kit.field("Sort", function()
-        local idx = 0
-        for i, c in ipairs(SORT_CHOICES) do
-            if c == ui.sort then idx = i end
-        end
-        local ch, i = kit.dropdown("ex_sort_" .. id, SORT_CHOICES, idx, { placeholder = "Choose order" })
-        if ch and SORT_CHOICES[i] then
-            ui.sort = SORT_CHOICES[i]
-            ui.order = {}
-        end
-    end)
-end
-
-local function item_table(mc, id, keys)
-    local im = core.imgui
-    if #keys == 0 then
-        im.text_disabled("No items.")
-        return
-    end
-    local rows = keys
-    if #keys > SEARCH_MIN_COUNT then
-        local ch, v = core.ui.kit.input("ex_q_" .. id, ui.q[id] or "", { hint = "Item name" })
-        if ch then ui.q[id] = v end
-        local query = string.lower(ui.q[id] or "")
-        if query ~= "" then
-            rows = {}
-            for _, k in ipairs(keys) do
-                if string.find(string.lower(cname(k)), query, 1, true) then rows[#rows + 1] = k end
-            end
-        end
-    end
-    rows = ordered(id, rows)
-    local theme = core.ui.theme()
-    local rh = im.get_frame_height_with_spacing()
-    local h = math.min(LIST_MAX_HEIGHT, (#rows + 1) * rh + 8)
-    if not im.begin_table("ex_tbl_" .. id, 9, { row_bg = true, borders_inner_h = true, scroll_y = true, h = h, sizing = "fixed_fit" }) then return end
-    im.table_setup_column("Enabled", { width = 56, width_fixed = true })
-    im.table_setup_column("Item Name", { width_stretch = true })
-    im.table_setup_column("Value", { width = 170, width_fixed = true })
-    im.table_setup_column("Strategy", { width = 90, width_fixed = true })
-    im.table_setup_column("Fiat", { width = 110, width_fixed = true })
-    im.table_setup_column("Mode", { width = 90, width_fixed = true })
-    im.table_setup_column("Keep", { width = 100, width_fixed = true })
-    im.table_setup_column("Stashed", { width = 60, width_fixed = true })
-    im.table_setup_column("Total", { width = 80, width_fixed = true })
-    im.table_headers_row()
-    for _, cid in ipairs(rows) do
-        local s = item_cfg(mc, cid)
-        local r = row_data(cid)
-        im.push_id("ex_" .. cid)
-        im.table_next_row()
-        im.table_next_column()
-        local ch, v = im.checkbox("##en", s.enabled == true)
-        if ch then
-            s.enabled = v
-            Store.touch()
-        end
-        im.table_next_column()
-        im.align_text_to_frame_padding()
-        im.text(cname(cid))
-        im.table_next_column()
-        im.align_text_to_frame_padding()
-        if #r.quotes > 0 then
-            for i, q in ipairs(r.quotes) do
-                if i > 1 then im.same_line() end
-                if q.fiat == s.fiat then im.text_colored(theme.accent, q.text) else im.text_disabled(q.text) end
-            end
-            if im.is_item_hovered() then im.set_tooltip("Observed exchange quotes; the configured fiat is highlighted.") end
-        elseif r.base > 0 then
-            im.text_disabled("~" .. fmt_price(r.base))
-            if im.is_item_hovered() then im.set_tooltip("No observed quote on the exchange; estimated price.") end
-        else
-            im.text_disabled("-")
-        end
-        im.table_next_column()
-        im.set_next_item_width(-1)
-        local cs, si = im.combo("##st", index_of(M.STRATEGIES, s.strategy), M.STRATEGIES)
-        if cs and M.STRATEGIES[si] then
-            s.strategy = M.STRATEGIES[si]
-            Store.touch()
-        end
-        if im.is_item_hovered() then im.set_tooltip("The selling strategy decides what price the item will be sold for.\n" .. (STRATEGY_TIPS[s.strategy] or "")) end
-        im.table_next_column()
-        im.set_next_item_width(-1)
-        local cf, fi = im.combo("##fi", index_of(FIAT_NAMES, s.fiat), FIAT_NAMES)
-        if cf and FIAT_NAMES[fi] then
-            s.fiat = FIAT_NAMES[fi]
-            ui.rows[cid] = nil
-            Store.touch()
-        end
-        im.table_next_column()
-        im.set_next_item_width(-1)
-        local modes = M.MODES
-        if not contains(modes, s.mode) then modes = { "Sell", "Restock", s.mode } end
-        local cm, mi = im.combo("##mo", index_of(modes, s.mode), modes)
-        if cm and modes[mi] then
-            s.mode = modes[mi]
-            Store.touch()
-        end
-        im.table_next_column()
-        im.set_next_item_width(-1)
-        local ck, kv = im.input_int("##keep", math.floor(tonumber(s.keep) or 0), 1)
-        if ck then
-            s.keep = math.max(0, math.floor(tonumber(kv) or 0))
-            Store.touch()
-        end
-        im.table_next_column()
-        im.align_text_to_frame_padding()
-        im.text(r.stashed > 0 and tostring(r.stashed) or "-")
-        im.table_next_column()
-        im.align_text_to_frame_padding()
-        if r.base > 0 and r.stashed > 0 then im.text(fmt_price(r.base * r.stashed)) else im.text("-") end
-        im.pop_id()
-    end
-    im.end_table()
-end
-
-local function general(mc, W)
-    local kit = require("kit")
-    kit.section("General Settings")
-    W.number(mc, "run_interval", "Minimum Run Interval", { min = MIN_RUN_INTERVAL, max = 1440, unit = "min", detail = "Minimum wait between runs (min 10); up to 15% extra is added" })
-    W.toggle(mc, "collect", "Collect Items", "Whether to collect items from completed exchanges")
-    W.toggle(mc, "cancel_listings", "Cancel Listings After", "Whether to cancel listings after a certain time")
-    if mc.cancel_listings then
-        W.number(mc, "cancel_after", "Cancel after", { min = 0, max = 100000, unit = "min", detail = "How long to wait before cancelling listings" })
-    end
-    kit.field("Unknown prices", function()
-        local i, n, got = M.scan_state()
-        if i then
-            kit.text(string.format("Loading %d / %d (%d priced)", math.min(i, n), n, got), { muted = true })
-        elseif kit.button("Load from the exchange", { kind = "secondary" }) then
-            if core.exchange.is_open() == true then M.scan_start() else core.log("Bot: exchange: open the Currency Exchange first") end
-        end
-    end, { detail = "Reads the market of every currency poe.ninja has no price for (about 0.5 s each); the Currency Exchange must be open" })
-    W.toggle(mc, "auto_prices", "Load unknown prices automatically", "Reads the market of currencies poe.ninja has no price for during exchange visits")
-    if mc.auto_prices then
-        W.toggle(mc, "price_on_start", "Load when the bot starts")
-        W.number(mc, "price_interval", "Load every", { min = 1, max = 1440, unit = "min", detail = "Visits the exchange for this even when there is nothing to trade" })
-    end
-    kit.section("Pricing")
-    W.number(mc, "sell_threshold", "Sell Threshold", { min = 0, max = 100000, detail = "Do not sell an item when the order is worth less than this" })
-    W.choice(mc, "sell_threshold_fiat", "Sell Threshold Currency", FIAT_NAMES, "The currency used to calculate the sell threshold")
-    W.number(mc, "max_slippage", "Max Slippage", { min = 0, max = 50, unit = "%", detail = "How far past the best price an order may reach to cross more of the book; 0 = best price only" })
-    W.number(mc, "target_undercut", "Target Undercut", { min = 0, max = 100, unit = "%", detail = "Target undercut for the Undercut strategy (ignores Max Slippage)" })
-    W.number(mc, "max_undercut", "Max Undercut", { min = 0, max = 100, unit = "%", detail = "Maximum undercut; a target deeper than this refuses the order" })
-    W.number(mc, "min_stock_value", "Min Value Price Acceptance", { min = 0, max = 1000000, unit = "ex", detail = "Minimum value of standing orders near the best price for a price to be accepted" })
-    W.toggle(mc, "require_both_sides", "Require Both Sides Acceptance", "Require both the bid and ask prices to be present")
-end
-
-local function search_tab(mc)
-    local kit = core.ui.kit
-    local cat = currencies()
-    local s = ui.search
-    local cat_names, cat_sel = { "None" }, { {} }
+local function category_choices(cat)
+    if cat.choices then return cat.choices end
+    local names, keys = { "Every kind" }, { cat.keys }
     for _, main in ipairs(cat.tree.order) do
-        cat_names[#cat_names + 1] = "[Main] " .. main.name
-        cat_sel[#cat_sel + 1] = { main = main }
-        if #main.order > 1 then
-            for _, sub in ipairs(main.order) do
-                cat_names[#cat_names + 1] = "[Sub] " .. sub.name
-                cat_sel[#cat_sel + 1] = { main = main, sub = sub }
-            end
+        names[#names + 1], keys[#keys + 1] = main.name, main.keys
+        for _, sub in ipairs(#main.order > 1 and main.order or {}) do
+            names[#names + 1], keys[#keys + 1] = main.name .. ": " .. sub.name, sub.keys
         end
     end
-    if s.cat > #cat_names then s.cat = 1 end
-    local ch, v = kit.input("ex_search_name", s.q, { hint = "Item name" })
-    if ch then s.q = v end
-    kit.field("Category", function()
-        local c, i = kit.dropdown("ex_search_cat", cat_names, s.cat)
-        if c then s.cat = i end
-    end)
-    kit.field("Enabled / Mode", function()
-        local c1, i1 = kit.dropdown("ex_search_en", { "All", "Enabled", "Disabled" }, s.enabled, { width = 120 })
-        if c1 then s.enabled = i1 end
-        kit.same_line()
-        local c2, i2 = kit.dropdown("ex_search_mode", { "All", "Sell", "Restock" }, s.mode, { width = 120 })
-        if c2 then s.mode = i2 end
-    end)
-    kit.field("Price Range", function()
-        local c1, v1 = kit.input("ex_search_min", s.min, { hint = "Min", width = 70 })
-        if c1 then s.min = v1 end
-        kit.same_line()
-        local c2, v2 = kit.input("ex_search_max", s.max, { hint = "Max", width = 70 })
-        if c2 then s.max = v2 end
-        kit.same_line()
-        local c3, i3 = kit.dropdown("ex_search_fiat", FIAT_NAMES, s.fiat, { width = 110 })
-        if c3 then s.fiat = i3 end
-    end, { detail = "Unit price in the selected fiat; items without a known price are still shown" })
-    kit.field("Threshold", function()
-        local c, val = kit.switch("ex_search_thr", s.threshold, { tooltip = "Only items whose stashed value reaches the sell threshold" })
-        if c then s.threshold = val end
-    end)
-    local query = string.lower(s.q or "")
-    local minp, maxp = tonumber(s.min), tonumber(s.max)
-    local filtering = query ~= "" or s.cat > 1 or s.enabled > 1 or s.mode > 1 or minp ~= nil or maxp ~= nil or s.threshold
-    local matches = {}
-    if filtering then
-        local pick = cat_sel[s.cat] or {}
-        local cands = pick.sub and pick.sub.keys or (pick.main and pick.main.keys) or cat.keys
-        local want_en = s.enabled == 2 and true or (s.enabled == 3 and false or nil)
-        local want_mode = s.mode == 2 and "Sell" or (s.mode == 3 and "Restock" or nil)
-        for _, k in ipairs(cands) do
-            local it = mc.items and mc.items[k]
-            local en = type(it) == "table" and it.enabled == true
-            local mode = type(it) == "table" and it.mode or M.ITEM_DEFAULTS.mode
-            local keep = (want_en == nil or en == want_en) and (want_mode == nil or mode == want_mode)
-                and (query == "" or string.find(string.lower(cname(k)), query, 1, true) ~= nil)
-            if keep and (minp ~= nil or maxp ~= nil) then
-                local price = unit_price(k, FIAT_NAMES[s.fiat])
-                keep = price == nil or ((minp == nil or price >= minp) and (maxp == nil or price <= maxp))
-            end
-            if keep and s.threshold then keep = meets_threshold(mc, k) end
-            if keep then matches[#matches + 1] = k end
-        end
-    end
-    kit.separator()
-    kit.section("Search Results")
-    bulk_editor(mc, "search results", "search_results", matches)
-    sort_selector("search")
-    item_table(mc, "search_items", matches)
+    cat.choices = { names = names, keys = keys }
+    return cat.choices
 end
 
-local function items_tab(mc)
-    local im = core.imgui
-    local cat = currencies()
-    bulk_editor(mc, "items", "all_items", cat.keys)
-    sort_selector("settings")
-    for _, main in ipairs(cat.tree.order) do
-        local visible = im.collapsing_header("[Main] " .. main.name .. "##ex_main_" .. main.name)
-        if visible then
-            if #main.order ~= 1 then bulk_editor(mc, "items in " .. main.name, "main_" .. main.name, main.keys) end
-            for _, sub in ipairs(main.order) do
-                local sid = main.name .. "_" .. sub.name
-                if #main.order == 1 then
-                    bulk_editor(mc, "items in " .. sub.name, "sub_" .. sid, sub.keys)
-                    item_table(mc, "tree_" .. sid, sub.keys)
-                elseif im.tree_node("[Sub] " .. sub.name .. "##ex_sub_" .. sid) then
-                    bulk_editor(mc, "items in " .. sub.name, "sub_" .. sid, sub.keys)
-                    item_table(mc, "tree_" .. sid, sub.keys)
-                    im.tree_pop()
+local function is_on(mc, cid)
+    local s = mc.items and mc.items[cid]
+    return s ~= nil and s.enabled == true
+end
+
+local function fits(mc, cid, f)
+    if f.view < 3 and is_on(mc, cid) ~= (f.view == 1) then return false end
+    local s = mc.items and mc.items[cid] or M.ITEM_DEFAULTS
+    if f.mode and (s.mode or M.ITEM_DEFAULTS.mode) ~= f.mode then return false end
+    if f.query ~= "" and not string.find(string.lower(cname(cid)), f.query, 1, true) then return false end
+    if f.min or f.max then
+        local price = unit_price(cid, FIAT_NAMES[ui.fiat])
+        if price and (f.min and price < f.min or f.max and price > f.max) then return false end
+    end
+    return not ui.threshold or meets_threshold(mc, cid)
+end
+
+local function find_items(mc, cat, choices)
+    local now = core.get_update_time()
+    local key = table.concat({ ui.view, ui.sort, ui.q, ui.cat, ui.mode, ui.min, ui.max, ui.fiat, tostring(ui.threshold), Store.changes }, "|")
+    local found = ui.found
+    if found and found.key == key and found.cat == cat and now - found.at < LIST_MS then return found end
+    local filter = { view = ui.view, mode = M.MODES[ui.mode - 1], query = string.lower(ui.q), min = tonumber(ui.min), max = tonumber(ui.max) }
+    local keys, on = {}, 0
+    for _, k in ipairs(choices.keys[ui.cat]) do
+        if fits(mc, k, filter) then keys[#keys + 1] = k end
+    end
+    for _, k in ipairs(cat.keys) do
+        if is_on(mc, k) then on += 1 end
+    end
+    sort_keys(keys)
+    ui.found = { key = key, cat = cat, at = now, keys = keys, on = on }
+    return ui.found
+end
+
+local function list_dropdown(kit, id, options, key)
+    local ch, i = kit.dropdown(id, options, ui[key], { width = kit.width(), search = #options > 10 })
+    if ch then ui[key], ui.page = i, 1 end
+end
+
+local function more_filters(kit)
+    kit.section("Show only")
+    kit.field("What it does", function()
+        list_dropdown(kit, "ex_mode", { "Sells or restocks", "Only sells", "Only restocks" }, "mode")
+    end)
+    kit.field("Price of one", function()
+        for _, key in ipairs({ "min", "max" }) do
+            local ch, v = kit.input("ex_" .. key, ui[key], { hint = key == "min" and "From" or "To", width = 64 })
+            if ch then ui[key], ui.page = v, 1 end
+            kit.same_line()
+        end
+        local ch, i = kit.dropdown("ex_fiat", FIAT_SHORT, ui.fiat, { width = 110 })
+        if ch then ui.fiat = i end
+    end)
+    kit.field("Only what is worth selling now", function()
+        local ch, v = kit.switch("ex_threshold", ui.threshold)
+        if ch then ui.threshold, ui.page = v, 1 end
+    end)
+end
+
+local function speed_keys(mode)
+    return SPEED_KEYS[mode] or SPEED_KEYS.Sell
+end
+
+local function change_all(mc, kit, keys)
+    local function row(label, names, change)
+        core.imgui.push_id("ex_all_" .. label)
+        kit.field(label, function()
+            for i, name in ipairs(names) do
+                if i > 1 then kit.same_line() end
+                if kit.button(name, { kind = "secondary" }) then
+                    for _, k in ipairs(keys) do change(item_cfg(mc, k), i) end
+                    ui.rows = {}
+                    Store.touch()
                 end
             end
-        end
+        end, { label_width = 90 })
+        core.imgui.pop_id()
     end
+    kit.section("Change all " .. #keys .. " in this list")
+    row("Trade", { "Switch on", "Switch off" }, function(s, i) s.enabled = i == 1 end)
+    row("Do", { "Sell", "Restock" }, function(s, i) s.mode = M.MODES[i] end)
+    row("How", SPEEDS, function(s, i) s.strategy = speed_keys(s.mode)[i] end)
+    row("Paid in", FIAT_SHORT, function(s, i) s.fiat = FIAT_NAMES[i] end)
+end
+
+local function pick(kit, s, key, label, names, values, detail)
+    kit.field(label, function()
+        local ch, i = kit.segmented("ex_" .. key, names, table.find(values, s[key]) or 1)
+        if ch then
+            s[key] = values[i]
+            ui.rows = {}
+            Store.touch()
+        end
+    end, { detail = detail, label_width = 150 })
+end
+
+local function item_body(mc, kit, cid)
+    local s = item_cfg(mc, cid)
+    local names, values = { "Sell", "Restock" }, M.MODES
+    if not contains(values, s.mode) then names, values = { "Sell", "Restock", "Both" }, { "Sell", "Restock", s.mode } end
+    pick(kit, s, "mode", "What to do", names, values)
+    kit.field(s.mode == "Restock" and "Buy until I have" or "Always keep", function()
+        local ch, v = kit.number("ex_keep", math.floor(tonumber(s.keep) or 0), { min = 0, max = 1000000 })
+        if ch then
+            s.keep = math.max(0, math.floor(v))
+            Store.touch()
+        end
+    end, { label_width = 150 })
+    local speeds = speed_keys(s.mode)
+    pick(kit, s, "strategy", "How", SPEEDS, speeds)
+    kit.text((SPEED_TIPS[s.mode] or SPEED_TIPS.Sell)[table.find(speeds, s.strategy) or 1], { muted = true })
+    pick(kit, s, "fiat", "Paid in", FIAT_SHORT, FIAT_NAMES)
+    local r, quotes = row_data(cid), {}
+    for i, q in ipairs(r.quotes) do quotes[i] = q.text end
+    kit.space(6)
+    kit.kv("Price on the exchange", #quotes > 0 and table.concat(quotes, "  or  ") or "Not seen yet")
+    if r.base > 0 and r.stashed > 0 then kit.kv("Yours together", fmt_price(r.base * r.stashed)) end
+end
+
+local function item_row(mc, cid)
+    local s = mc.items and mc.items[cid] or M.ITEM_DEFAULTS
+    local r = row_data(cid)
+    local how = SPEEDS[table.find(speed_keys(s.mode), s.strategy) or 1]
+    local fiat = FIAT_SHORT[table.find(FIAT_NAMES, s.fiat) or 3]
+    local keep = tonumber(s.keep) or 0
+    local parts = { s.mode == "Restock" and "Buy until you have " .. keep or s.mode == "Sell" and "Sell" or "Sell and restock", string.lower(how), "for " .. fiat }
+    if s.mode ~= "Restock" and keep > 0 then parts[#parts + 1] = "keep " .. keep end
+    return {
+        key = cid, title = cname(cid), sub = table.concat(parts, ", "), enabled = s.enabled == true, fixed = true, picture = Items.base_art(cname(cid)), icon = "coins",
+        extra = r.stashed > 0 and "x" .. r.stashed or nil, state = r.base > 0 and fmt_price(r.base) or "No price",
+    }
+end
+
+local function item_rows(mc, kit, keys)
+    local pages = math.max(1, math.ceil(#keys / PAGE_ROWS))
+    ui.page = math.min(ui.page, pages)
+    local rows, first = {}, (ui.page - 1) * PAGE_ROWS
+    for i = first + 1, math.min(#keys, first + PAGE_ROWS) do rows[#rows + 1] = item_row(mc, keys[i]) end
+    local event = require("rowlist").draw("ex_items", rows, { open = ui.open, body = function(i) item_body(mc, kit, rows[i].key) end })
+    if event and event.kind == "open" then
+        ui.open = ui.open ~= event.key and event.key or nil
+    elseif event and event.kind == "toggle" then
+        item_cfg(mc, rows[event.index].key).enabled = event.value
+        Store.touch()
+    end
+    if pages > 1 then
+        local ch, page = kit.pager("ex_pages", ui.page, pages)
+        if ch then ui.page = page end
+    end
+end
+
+function M.item_list(mc)
+    local kit = require("kit")
+    if kit.running() then return end
+    local cat = currencies()
+    if #cat.keys == 0 then
+        kit.empty("coins", "No currency known yet", "Open the Currency Exchange once in the game, then pick here what to trade.")
+        return
+    end
+    local choices = category_choices(cat)
+    if not choices.keys[ui.cat] then ui.cat = 1 end
+    if not ui.view then
+        ui.view = 1
+        if find_items(mc, cat, choices).on == 0 then ui.view = 3 end
+    end
+    local on = find_items(mc, cat, choices).on
+    local ch, view = kit.segmented("ex_view", { "Traded (" .. on .. ")", "Not traded", "All" }, ui.view)
+    if ch then ui.view, ui.page = view, 1 end
+    local typed, q = kit.input("ex_name", ui.q, { hint = "Search by name" })
+    if typed then ui.q, ui.page = q, 1 end
+    kit.columns({ 1, 1 }, function(col)
+        if col == 1 then list_dropdown(kit, "ex_kind", choices.names, "cat") else list_dropdown(kit, "ex_sort", SORT_CHOICES, "sort") end
+    end)
+    local keys = find_items(mc, cat, choices).keys
+    kit.space(4)
+    if #keys == 0 then
+        kit.empty("search", "Nothing here", ui.view == 1 and "Choose \"All\" and switch on what you want to trade." or "Try another name or kind.")
+    else
+        item_rows(mc, kit, keys)
+    end
+    local Parts = require("bot.parts")
+    Parts.more("ex_filters", "More filters", function() more_filters(kit) end)
+    if #keys > 0 then Parts.more("ex_all", "Change many at once", function() change_all(mc, kit, keys) end) end
 end
 
 function M.settings(mc, W)
-    if require("kit").running() then return general(mc, W) end
-    local kit = core.ui.kit
-    local tab = mc.selected_tab or 3
-    local ch, t = kit.tabs("exchange_tabs", { "General", "Items", "Search" }, tab)
-    if ch then
-        mc.selected_tab = t
-        Store.touch()
-    end
-    tab = ch and t or tab
-    if tab == 1 then
-        general(mc, W)
-        return
-    end
-    if #currencies().keys == 0 then
-        kit.text("Open the Currency Exchange once in game, then the currencies show up here.", { muted = true })
-        return
-    end
-    if tab == 2 then items_tab(mc) else search_tab(mc) end
+    local kit = require("kit")
+    W.number(mc, "run_interval", "Wait between visits", { min = MIN_RUN_INTERVAL, max = 1440, unit = "min" })
+    W.toggle(mc, "collect", "Collect finished trades")
+    W.toggle(mc, "cancel_listings", "Take back old offers")
+    kit.reveal("ex_cancel", mc.cancel_listings == true, function()
+        W.number(mc, "cancel_after", "When older than", { min = 0, max = 100000, unit = "min" })
+    end)
+end
+
+function M.worth_settings(mc, W)
+    W.number(mc, "sell_threshold", "Sell from a value of", { min = 0, max = 100000, detail = "All you sell of one kind together" })
+    W.choice(mc, "sell_threshold_fiat", "Counted in", FIAT_NAMES)
+    require("bot.parts").more("ex_worth", "Fine tuning", function()
+        W.number(mc, "max_slippage", "Accept a worse price by", { min = 0, max = 50, unit = "%", detail = "To trade more at once, 0 = never" })
+        W.number(mc, "target_undercut", "\"In between\" is cheaper by", { min = 0, max = 100, unit = "%", detail = "Than the other sellers" })
+        W.number(mc, "max_undercut", "But never by more than", { min = 0, max = 100, unit = "%" })
+        W.number(mc, "min_stock_value", "Trust a price from", { min = 0, max = 1000000, unit = "ex", detail = "Worth of all offers at that price" })
+        W.toggle(mc, "require_both_sides", "Only with buyers and sellers", "Skips currency only one side offers")
+    end)
+end
+
+function M.price_settings(mc, W)
+    local kit = require("kit")
+    W.toggle(mc, "auto_prices", "Look up the price by itself", "On the exchange")
+    kit.reveal("ex_auto", mc.auto_prices == true, function()
+        W.toggle(mc, "price_on_start", "When the bot starts")
+        W.number(mc, "price_interval", "And again every", { min = 1, max = 1440, unit = "min" })
+    end)
+    kit.field("Look up now", function()
+        local i, n, got = M.scan_state()
+        if i then
+            kit.text(string.format("%d of %d, %d found", math.min(i, n), n, got), { muted = true })
+        elseif kit.button("Start", { kind = "secondary", icon = "search" }) then
+            if core.exchange.is_open() == true then M.scan_start() else core.log("Bot: exchange: open the Currency Exchange first") end
+        end
+    end, { detail = "Open the Currency Exchange first" })
 end
 
 function M.on_area()

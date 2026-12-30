@@ -2126,6 +2126,8 @@ function on_tick(stage)
     bot_call("hotkey", Bot.poll_hotkey, focused)
     bot_call("remote", Bot.poll_remote, core.get_update_time())
     bot_call("tick", Bot.tick, now)
+    bot_call("rite", require("bot.rite").tick, now)
+    bot_call("rite view", require("bot.riteview").tick, now)
     bot_call("profiles", Profiles.tick, now)
     if in_game and not Bot.running then bot_call("pickup", Picker.tick, now, focused) end
     Share.set("alive_at", now)
@@ -2439,6 +2441,7 @@ function on_render()
     end
     draw_overlay(theme)
     bot_call("render", BotUI.render, theme)
+    bot_call("rite render", require("bot.riteview").render, theme)
     if not s.hud:get() or require("bot.overlay").covered() then return end
     panel:value("Combat", combat_key.on and "ON" or "OFF", { color = combat_key.on and theme.success or theme.error })
     if s.travel_key:get() ~= 0 or s.travel_mode:get() == 2 then
@@ -2707,7 +2710,6 @@ end
 local page_ctx = {
     config = config,
     catalog = catalog,
-    keys = {},
     edited = edited_rotation,
     select = function(uid) edit_rotation_uid = uid end,
     touch = function() dirty = true end,
@@ -2780,7 +2782,7 @@ local function draw_combos()
         dirty = true
     end
     if #config.combos == 0 then
-        kit.empty("list", "No combos yet", "A combo casts its steps strictly in order. Each step uses its handler and waits for its conditions, e.g. 'I have buff: stealth'")
+        kit.empty("list", "No combos yet", "Press New combo and add the skills in the order they should be cast.")
         return
     end
     local rows = {}
@@ -2817,8 +2819,6 @@ local function draw_combos()
     end
 end
 
-local tab = "Rotation"
-local page = 1
 local settings_hidden = false
 
 local function hide_standard_settings()
@@ -2828,68 +2828,16 @@ local function hide_standard_settings()
 end
 
 function on_workspace()
-    if Bot.ui_page then page = 2 end
-    local pch, pi = kit.segmented("copilot_page", { "Combat", "Map Bot", "Profile: " .. Profiles.current() }, page)
-    if pch then
-        page = pi
-        require("settingsearch").clear()
-    end
-    kit.space(4)
     hide_standard_settings()
-    local searching, target = require("settingsearch").draw(s)
-    if target then page, tab = target.page, target.tab or tab end
-    if searching then
-        if dirty then save() end
-        return
-    end
-    if page == 2 then
-        bot_call("page", BotUI.workspace)
-        return
-    end
-    if page == 3 then
-        bot_call("page", require("profilespage").draw)
-        return
-    end
-    local CombatPage = require("combatpage")
-    page_ctx.keys[1] = { name = "Combat", on = combat_key.on }
-    page_ctx.keys[2] = { name = "Travel", on = travel_key.on }
-    page_ctx.keys[3] = { name = "Flasks", on = flask_key.on }
+    page_ctx.s = s
     page_ctx.status = tostring(state.status)
-    CombatPage.header(page_ctx)
-    if cast.blocked then
-        kit.callout("warning", "Direct casting is refused right now: " .. tostring(cast.blocked) .. ". Skills and steps with a fallback key are pressed instead.", { title = "Direct casting blocked" })
-    end
-    local tabs = { "Rotation", "Flasks", "Orbwalker", "Settings" }
-    if s.use_combos:get() then table.insert(tabs, 2, "Combos") end
-    local _, t = kit.tabs("tabs", tabs, table.find(tabs, tab) or 1)
-    tab = tabs[t]
-    if tab == "Flasks" then
-        require("flaskpage").draw(s)
-        if dirty then save() end
-        return
-    end
-    if tab == "Orbwalker" then
-        require("orbpage").draw(s, orb.held, combat_key.on)
-        if dirty then save() end
-        return
-    end
-    if tab == "Settings" then
-        require("settingspage").draw(s)
-        if dirty then save() end
-        return
-    end
-    if tab == "Rotation" then
-        if #Registry.Errors > 0 then
-            kit.callout("error", table.concat(Registry.Errors, "\n"), { title = "Skill handlers that failed to load" })
-        end
-        page_ctx.combat_on = combat_key.on
-        page_ctx.running = current_rotation or manual_rotation()
-        page_ctx.order = s.rotation_mode:get() == 0 and "Goes through the list from top to bottom, then starts over. Drag to reorder."
-            or "The highest ready skill is always cast first. Drag to reorder."
-        CombatPage.rotation(page_ctx)
-    else
-        kit.card("Combos: checked before the rotation, steps run strictly in order", draw_combos)
-    end
+    page_ctx.blocked = cast.blocked and tostring(cast.blocked) or nil
+    page_ctx.combat_on, page_ctx.travel_on, page_ctx.flasks_on = combat_key.on, travel_key.on, flask_key.on
+    page_ctx.walking = orb.held
+    page_ctx.running = current_rotation or manual_rotation()
+    page_ctx.errors = Registry.Errors
+    page_ctx.combos = draw_combos
+    bot_call("page", require("shell").draw, page_ctx)
     if dirty then save() end
 end
 

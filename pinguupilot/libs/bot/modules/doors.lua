@@ -64,6 +64,6 @@ return Pickup.module({
     finish_after_send = true,
     max_sends = 3,
     settings = function(mc, W)
-        W.number(mc, "radius", "Search radius", { min = 10, max = 100, unit = "cells" })
+        W.number(mc, "radius", "Search within", { min = 10, max = 100, unit = "cells" })
     end,
 })

@@ -1,6 +1,11 @@
 local Store = require("bot.store")
 local Rules = require("bot.rules")
 local Items = require("bot.items")
+local Catalog = require("bot.itemcatalog")
+local Picker = require("bot.itempicker")
+local Pictures = require("bot.pictures")
+local Nav = require("nav")
+local D = require("draw")
 local W = require("bot.widgets")
 local RowList = require("rowlist")
 
@@ -8,32 +13,39 @@ local E = {}
 
 local kit = require("kit")
 
+local HEAD_H = 60
+
 local OP_WORDS = { [">="] = "is at least", ["<="] = "is at most", ["=="] = "is", ["!="] = "is not" }
 local OP_TEXT = { ["=="] = "contains", ["!="] = "does not contain" }
 local RARITIES = { "Normal", "Magic", "Rare", "Unique" }
-local CLASS_PICTURES = {
-    StackableCurrency = "divine", Map = "waystone", TowerAugmentation = "tablet", Omen = "omen", Breachstone = "breach",
-    UncutSkillGem = "gem", UncutSkillGemStackable = "gem", UncutSupportGem = "gem", UncutSupportGemStackable = "gem",
-    UncutReservationGem = "gem", UncutReservationGemStackable = "gem", ["Active Skill Gem"] = "gem", ["Support Skill Gem"] = "gem",
-    ["Meta Skill Gem"] = "gem", Expedition2Logbooks = "logbook", ExpeditionLogbook = "logbook", MapFragment = "ritual",
-}
 
-local editors = {}
+local state = nil
 
-local function editor(id)
-    editors[id] = editors[id] or { open = nil, query = "", found = {} }
-    return editors[id]
+E.class_name = Catalog.label
+
+local function empty(rule)
+    return not rule.all and next(rule.bases or {}) == nil and next(rule.classes or {}) == nil and #(rule.conds or {}) == 0
 end
 
-function E.open(id, key)
-    editor(id).open = key
+function E.close()
+    if not state then return end
+    local at = empty(state.rule) and table.find(state.list, state.rule)
+    if at then
+        table.remove(state.list, at)
+        Store.touch()
+    end
+    state = nil
 end
 
-function E.class_name(id)
-    local known = Items.class_labels()[id]
-    if known then return known end
-    local s = tostring(id):gsub("(%l)(%u)", "%1 %2"):gsub("(%a)(%d)", "%1 %2")
-    return s
+function E.edit(list, rule, opts)
+    E.close()
+    rule.bases, rule.classes, rule.conds = rule.bases or {}, rule.classes or {}, rule.conds or {}
+    state = { list = list, rule = rule, opts = opts or {}, page = Nav.page, pick = Picker.start(rule) }
+end
+
+function E.active(page)
+    if state and (state.page ~= page or not table.find(state.list, state.rule)) then E.close() end
+    return state ~= nil
 end
 
 local function op_label(field, op)
@@ -70,11 +82,12 @@ local function sorted_keys(t)
 end
 
 function E.title(rule)
-    if rule.all then return "All items" end
+    if rule.all then return "Every item" end
+    if empty(rule) then return "New rule" end
     local parts = {}
     for _, b in ipairs(sorted_keys(rule.bases)) do parts[#parts + 1] = b end
     for _, c in ipairs(sorted_keys(rule.classes)) do parts[#parts + 1] = E.class_name(c) end
-    if #parts == 0 then return "All items" end
+    if #parts == 0 then return "Every item" end
     if #parts > 3 then return table.concat(parts, ", ", 1, 3) .. " +" .. (#parts - 3) end
     return table.concat(parts, ", ")
 end
@@ -92,7 +105,8 @@ local function rule_picture(rule)
         if path then return path end
     end
     for _, c in ipairs(sorted_keys(rule.classes)) do
-        if CLASS_PICTURES[c] then return CLASS_PICTURES[c] end
+        local picture = Catalog.picture(c)
+        if picture then return picture end
     end
     return nil
 end
@@ -101,6 +115,10 @@ local function cond_rows(rule)
     local fields, labels = Rules.FIELDS, {}
     for i, f in ipairs(fields) do labels[i] = f.label end
     local remove = nil
+    local room = kit.width()
+    local op_w = math.floor(room * 0.42)
+    local value_w = room - op_w - 12
+    if #rule.conds == 0 then kit.text("Always. Add a condition to be more exact, e.g. only Rare items.", { muted = true }) end
     for ci, cnd in ipairs(rule.conds) do
         core.imgui.push_id("cond" .. ci)
         local f = Rules.field(cnd.field) or fields[1]
@@ -108,7 +126,7 @@ local function cond_rows(rule)
         for i, x in ipairs(fields) do
             if x.id == f.id then fi = i end
         end
-        local ch, i = kit.dropdown("field", labels, fi, { width = 170 })
+        local ch, i = kit.dropdown("field", labels, fi, { width = room - 48 })
         if ch then
             f = fields[i]
             cnd.field = f.id
@@ -117,13 +135,14 @@ local function cond_rows(rule)
             Store.touch()
         end
         kit.same_line()
+        if kit.button("", { kind = "ghost", icon = "x" }) then remove = ci end
         local ops = ops_for(f)
         local words, oi = {}, 1
         for k, o in ipairs(ops) do
             words[k] = op_label(f, o)
             if o == cnd.op then oi = k end
         end
-        local och, o = kit.dropdown("op", words, oi, { width = 140 })
+        local och, o = kit.dropdown("op", words, oi, { width = op_w })
         if och then
             cnd.op = ops[o]
             Store.touch()
@@ -134,20 +153,19 @@ local function cond_rows(rule)
             for k, r in ipairs(Rules.RARITY_NAMES) do
                 if r == tostring(cnd.value):lower() then ri = k end
             end
-            local rch, r = kit.dropdown("value", RARITIES, ri, { width = 110 })
+            local rch, r = kit.dropdown("value", RARITIES, ri, { width = value_w })
             if rch then cnd.value = Rules.RARITY_NAMES[r]; Store.touch() end
         elseif f.kind == "bool" then
             local bch, b = kit.switch("value", cnd.value == true)
             if bch then cnd.value = b; Store.touch() end
         elseif f.kind == "text" then
-            local tch, t = kit.input("value", tostring(cnd.value or ""), { width = 160 })
+            local tch, t = kit.input("value", tostring(cnd.value or ""), { width = value_w })
             if tch then cnd.value = t; Store.touch() end
         else
-            local nch, n = kit.number("value", tonumber(cnd.value) or 0, { decimals = 2, step = 1, width = 130, max = 1e9 })
+            local nch, n = kit.number("value", tonumber(cnd.value) or 0, { decimals = 2, step = 1, width = value_w, max = 1e9 })
             if nch then cnd.value = n; Store.touch() end
         end
-        kit.same_line()
-        if kit.button("", { kind = "ghost", icon = "x" }) then remove = ci end
+        kit.space(6)
         core.imgui.pop_id()
     end
     if remove then
@@ -160,67 +178,82 @@ local function cond_rows(rule)
     end
 end
 
-local function item_picker(ed, rule)
-    local classes = Items.pick_classes()
-    local labels = { "Add a kind of item..." }
-    for _, c in ipairs(classes) do labels[#labels + 1] = E.class_name(c) end
-    local cch, ci = kit.dropdown("add_class", labels, 1, { width = 260, search = true })
-    if cch and ci > 1 then
-        rule.classes[classes[ci - 1]] = true
+local function head(theme, rule)
+    local back, switched, removed = false, false, false
+    kit.canvas(nil, HEAD_H, function(p)
+        local w, h = p:size()
+        p:rect(0, 0, w, h, { color = D.faded(theme.accent, 20), rounding = 12, border = D.faded(theme.accent, 90), border_width = 1 })
+        local over, hit = p:hit(8, 10, 128, h - 20)
+        back = hit
+        p:rect(8, 10, 128, h - 20, { color = D.faded(theme.muted, over and 60 or 34), rounding = 9 })
+        p:icon(18, h / 2 - 8, "chevron-left", { size = 16, color = theme.text })
+        p:text(40, h / 2 - 9, "Back to list", { size = 13, font = "semibold", color = theme.text })
+        Pictures.draw(p, 150, h / 2 - 18, 36, rule_picture(rule), rule.all and "layers" or "filter", theme.accent)
+        local on = rule.enabled ~= false
+        local bin, gone = p:hit(w - 46, h / 2 - 17, 34, 34)
+        removed = gone
+        p:icon(w - 38, h / 2 - 9, "trash-2", { size = 18, color = bin and theme.error or theme.muted })
+        local _, flip = p:hit(w - 180, h / 2 - 17, 124, 34)
+        switched = flip
+        p:text(w - 108, h / 2 - 9, on and "Rule is on" or "Rule is off", { size = 12, color = on and theme.text2 or theme.muted, align = "right" })
+        D.switch(p, w - 98, h / 2 - 9, on, theme)
+        local room = w - 200 - 190
+        p:text(200, 11, D.fit(p, E.title(rule), room, { size = 16, font = "semibold" }), { size = 16, font = "semibold", color = theme.text })
+        p:text(200, 35, D.fit(p, empty(rule) and "Choose items below. An empty rule is not kept." or rule_sub(rule) .. ". Changes are saved at once.", room, { size = 12 }), { size = 12, color = theme.muted })
+    end)
+    if switched then
+        rule.enabled = rule.enabled == false
         Store.touch()
     end
-    kit.same_line()
-    local bch, q = kit.input("base_query", ed.query, { hint = "Or type a name, e.g. Divine Orb" })
-    if bch then
-        ed.query = q
-        ed.found = Items.find_bases(q, 8)
-    end
-    for _, b in ipairs(ed.found) do
-        if not rule.bases[b] and kit.item("found_" .. b, b, { image = Items.base_art(b), icon = W.icon("plus"), detail = "add" }) then
-            rule.bases[b] = true
-            ed.query, ed.found = "", {}
-            Store.touch()
-            break
-        end
-    end
-    local chosen, keys = {}, {}
-    for _, c in ipairs(sorted_keys(rule.classes)) do
-        chosen[#chosen + 1] = E.class_name(c)
-        keys[#keys + 1] = { "classes", c }
-    end
-    for _, b in ipairs(sorted_keys(rule.bases)) do
-        chosen[#chosen + 1] = b
-        keys[#keys + 1] = { "bases", b }
-    end
-    if #chosen == 0 then
-        kit.text("Nothing chosen yet, so this rule fits every item.", { muted = true })
-        return
-    end
-    local rm = kit.chips("chosen", chosen)
-    if rm then
-        rule[keys[rm][1]][keys[rm][2]] = nil
-        Store.touch()
-    end
+    return back, removed
 end
 
-local function rule_body(id, rule, opts)
-    kit.section("Which items")
-    local ach, all = kit.toggle("Every item", rule.all == true)
-    if ach then rule.all = all; Store.touch() end
-    if not rule.all then item_picker(editor(id), rule) end
-    kit.section("Only when")
-    cond_rows(rule)
-    if opts.tabs then
-        kit.section("Goes to")
-        local tch, t = W.tab_picker("tabs", rule.tabs or "", "Dump tabs")
-        if tch then rule.tabs = t; Store.touch() end
+function E.draw(theme)
+    local list, rule, opts = state.list, state.rule, state.opts
+    core.imgui.push_id("rule_" .. tostring(rule.key))
+    local back, removed = head(theme, rule)
+    kit.space(4)
+    kit.columns({ 2, 1 }, function(col)
+        if col == 1 then
+            kit.card("Which items?", function()
+                local ch, i = kit.segmented("scope", { "Only what I choose", "Every item" }, rule.all and 2 or 1)
+                if ch then
+                    rule.all = i == 2 or nil
+                    Store.touch()
+                end
+                if rule.all then
+                    kit.text("This rule counts for every item. Add a condition on the right to narrow it down.", { muted = true })
+                else
+                    Picker.draw(state.pick, rule)
+                end
+            end)
+            return
+        end
+        if opts.tabs then
+            kit.card("Where does it go?", function()
+                local ch, t = W.tab_picker("tabs", rule.tabs or "", "Same tabs as everything else")
+                if ch then
+                    rule.tabs = t
+                    Store.touch()
+                end
+            end)
+        end
+        if opts.extra then kit.card("Price and tabs", function() opts.extra(rule) end) end
+        kit.card("Only when", function() cond_rows(rule) end)
+        if kit.button("Done", { kind = "primary", icon = "check" }) then back = true end
+    end)
+    core.imgui.pop_id()
+    if removed then
+        table.remove(list, table.find(list, rule))
+        Store.touch()
+        state = nil
+    elseif back then
+        E.close()
     end
-    if opts.extra then opts.extra(rule) end
 end
 
 function E.list(id, list, title, opts)
     opts = opts or {}
-    local ed = editor(id)
     local theme = core.ui.theme()
     core.imgui.push_id(id)
     if title then kit.section(title) end
@@ -238,20 +271,21 @@ function E.list(id, list, title, opts)
         }
     end
     if #rows == 0 then kit.text("No rules yet.", { muted = true }) end
-    local event = RowList.draw(id, rows, { open = ed.open, body = function(i) rule_body(id, list[i], opts) end })
-    if event then
-        local before = ed.open
-        local changed
-        ed.open, changed = RowList.apply(event, list, ed.open)
-        if before ~= ed.open then ed.query, ed.found = "", {} end
+    local event = RowList.draw(id, rows, {})
+    if event and event.kind == "open" then
+        for _, rule in ipairs(list) do
+            if rule.key == event.key then E.edit(list, rule, opts) end
+        end
+    elseif event then
+        local _, changed = RowList.apply(event, list)
         if changed then Store.touch() end
     end
     if kit.button("Add rule", { kind = "secondary", icon = "plus" }) then
         local r = Rules.rule({}, {}, {}, opts.tabs and { tabs = "" } or nil)
         r.key = id .. "_new_" .. (#list + 1) .. "_" .. math.floor(core.get_update_time())
         list[#list + 1] = r
-        ed.open, ed.query, ed.found = r.key, "", {}
         Store.touch()
+        E.edit(list, r, opts)
     end
     core.imgui.pop_id()
 end

@@ -259,8 +259,9 @@ function M.want_exit()
 end
 
 function M.settings(mc, W)
-    W.choice(mc, "sim_first", "Simulacrum: first shard", SIM_CHOICES, "Escalation shard activated between waves")
-    W.choice(mc, "sim_second", "Simulacrum: second shard", SIM_CHOICES)
+    require("kit").section("Simulacrum")
+    W.choice(mc, "sim_first", "First shard", SIM_CHOICES, "Used between the waves")
+    W.choice(mc, "sim_second", "Second shard", SIM_CHOICES)
 end
 
 local function map_complete()

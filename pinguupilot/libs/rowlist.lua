@@ -81,6 +81,7 @@ local function draw_row(id, row, i, opts, down)
             event = { kind = "open", key = row.key }
         end
     end)
+    if not opts.body then return event end
     kit.reveal("row_open_" .. id .. row.key, is_open, function()
         core.imgui.push_id(id .. row.key)
         opts.body(i)

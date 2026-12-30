@@ -2,7 +2,6 @@ local Items = {}
 
 local base_names = {}
 local prices = {}
-local class_list = nil
 
 function Items.base_name(row)
     local id = row and row.id
@@ -142,35 +141,6 @@ function Items.normalize(row, with_value)
     }
 end
 
-function Items.classes()
-    if class_list then return class_list end
-    local out, seen = {}, {}
-    local ok, rows = pcall(core.data.sql, "SELECT Id FROM gd_ItemClasses")
-    if ok and type(rows) == "table" then
-        for _, r in ipairs(rows) do
-            local id = r.Id or r.id
-            if id and not seen[id] then
-                seen[id] = true
-                out[#out + 1] = id
-            end
-        end
-    end
-    if #out == 0 then
-        local ok2, list = pcall(core.data.find, "ItemClasses", "", 400)
-        if ok2 and type(list) == "table" then
-            for _, r in ipairs(list) do
-                local id = r.Id or r.id
-                if id and not seen[id] then
-                    seen[id] = true
-                    out[#out + 1] = id
-                end
-            end
-        end
-    end
-    table.sort(out)
-    class_list = out
-    return out
-end
 
 local class_labels = nil
 
@@ -191,22 +161,6 @@ function Items.class_labels()
         if uses[name] > 1 then out[id] = name .. " (" .. id .. ")" end
     end
     class_labels = out
-    return out
-end
-
-local pick_list = nil
-
-function Items.pick_classes()
-    if pick_list then return pick_list end
-    local names = Items.class_labels()
-    local out = {}
-    for id in pairs(names) do out[#out + 1] = id end
-    if #out == 0 then return Items.classes() end
-    table.sort(out, function(a, b)
-        if names[a] == names[b] then return a < b end
-        return names[a] < names[b]
-    end)
-    pick_list = out
     return out
 end
 
