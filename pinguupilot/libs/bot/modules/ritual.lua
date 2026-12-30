@@ -13,7 +13,7 @@ local M = {
     defaults = {
         enabled = true, reroll = true, defer = true, king = true, use_prices = true, priority_rules = {}, ignore_rules = {},
         use_loot_rules = true, defer_filter = "Auto", optimized_defer = true, reroll_after = "Priority Rules",
-        only_buy_after_rerolls = false, explore = true, run_in_acts = true, explore_acts = false, min_value = 5,
+        only_buy_after_rerolls = false, belt_hunt = true, explore = true, run_in_acts = true, explore_acts = false, min_value = 5,
     },
     priorities = {
         { key = "ritual", label = "Ritual", default = 1.0 },
@@ -764,7 +764,7 @@ local function defer(task, ctx, o, label)
     return "refused"
 end
 
-local function take_loot(task, ctx, fav, pred, buying, can_defer, optimized, min_ex)
+local function take_loot(task, ctx, fav, pred, buying, can_defer, optimized, min_ex, exclusive)
     local mc = ctx.mcfg(M.id)
     local s = task.state
     local tribute = fav.tribute or 0
@@ -797,7 +797,7 @@ local function take_loot(task, ctx, fav, pred, buying, can_defer, optimized, min
             local deferral = s.bad_defer[o.id] and math.huge or deferral_cost(o, base, tribute, stats)
             local item = offer_item(o, mc)
             local ex = item and Items.value_ex(o.item) or 0
-            if item and not Rules.first(mc.ignore_rules, item) and (price <= tribute or (discount < price and deferral <= budget)) and (ex >= min_ex or price <= discount) and pred(item) then
+            if item and (exclusive or not Rules.first(mc.ignore_rules, item)) and (price <= tribute or (discount < price and deferral <= budget)) and (ex >= min_ex or price <= discount) and pred(item) then
                 total = total + price
                 wanted[#wanted + 1] = {
                     o = o, item = item, index = index, ex = ex, base = base ~= 0xffff and base or price, price = price, discount = discount,
@@ -908,6 +908,27 @@ local function reroll(task, ctx, fav, sig)
     return true
 end
 
+-- Exact unique-name matches only: never buy random Leather/Heavy Belts or
+-- other rewards because a loot filter happens to match their base type.
+local function chase_belt(item)
+    local name=tostring(item and (item.unique_name or item.name) or ""):lower()
+    return name=="headhunter" or name=="mageblood"
+end
+
+local function visible_chase_belt(fav)
+    local present
+    if type(fav.inventory)=="table" then
+        present={}
+        for _,id in ipairs(fav.inventory) do present[id]=true end
+    end
+    for _,o in ipairs(fav.offers or {}) do
+        if chase_belt(o.item) and tonumber(o.cost) and tonumber(o.cost)~=0xffff and (not present or present[o.id]) then
+            return true
+        end
+    end
+    return false
+end
+
 local function loot_pred(ctx)
     local lc = ctx.mcfg("loot")
     return function(item)
@@ -986,6 +1007,21 @@ local function shop(task, ctx)
     log_favours(task, fav)
 
     local full_shop = ctx.area:get_area_type() == 6
+    local belt_hunt = mc.belt_hunt ~= false
+    if belt_hunt then
+        if visible_chase_belt(fav) and not s.belt_seen then
+            s.belt_seen=true
+            core.log("Bot: Ritual chase belt found; stopping rerolls and prioritizing purchase or deferral")
+        end
+        -- Buy immediately if affordable; otherwise preserve the unique belt
+        -- by deferring when the map allows it. Never invoke other loot rules.
+        local r=take_loot(task,ctx,fav,chase_belt,true,full_shop,false,0,true)
+        if r=="full" then return bag_full(task,ctx) end
+        if r then return "running","Ritual: buying or deferring Headhunter / Mageblood" end
+        if full_shop and not s.belt_seen and reroll(task,ctx,fav,sig) then
+            return "running","Ritual: rerolling for Headhunter / Mageblood"
+        end
+    else
     local any_priority = type(mc.priority_rules) == "table" and #mc.priority_rules > 0
     local waiting_reroll = full_shop and mc.reroll and mc.only_buy_after_rerolls and can_reroll(task, fav)
     local can_defer = full_shop and mc.defer == true
@@ -1011,8 +1047,9 @@ local function shop(task, ctx)
         return "running", "rerolling the favours"
     end
 
+    end -- normal reward rules (belt hunt bypasses both priority and loot lists)
     local sac = fav.sacrifice
-    if full_shop and mc.king and not s.king_off and (fav.tribute or 0) >= 1 and type(sac) == "table" and sac.can_offer then
+    if full_shop and (belt_hunt or mc.king) and not s.king_off and (fav.tribute or 0) >= 1 and type(sac) == "table" and sac.can_offer then
         if ctx.act.every("ritual_king", 500, ctx.now) then
             local ok, why = core.league.ritual.sacrifice()
             if ok then
@@ -1025,7 +1062,7 @@ local function shop(task, ctx)
         end
         return "running", "offering to the King"
     end
-    return finish_shop(ctx, "favours bought")
+    return finish_shop(ctx, belt_hunt and (s.belt_seen and "chase belt handled" or "chase belts not found; tribute offered if available") or "favours bought")
 end
 
 function M.run(task, ctx)
@@ -1067,6 +1104,7 @@ end
 
 function M.settings(mc, W)
     W.toggle(mc, "explore", "Search the map for altars")
+    W.toggle(mc, "belt_hunt", "Headhunter / Mageblood only", "Overrides reward rules: buy or defer either unique belt immediately; reroll until found or exhausted, then give remaining tribute to the King. Turn off to restore your saved rules.")
     W.toggle(mc, "use_loot_rules", "Buy what my loot rules like", "After the list below")
     core.ui.kit.reveal("ritual_min_value", mc.use_loot_rules == true, function() M.min_value_setting(mc, W) end)
     W.toggle(mc, "use_prices", "Get the most value", "Picks what brings the most for your tribute. Off = highest tribute cost first")
