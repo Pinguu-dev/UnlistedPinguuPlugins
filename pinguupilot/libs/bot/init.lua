@@ -1046,6 +1046,13 @@ local function evade(ctx)
     local d, why = require("bot.crystals").danger(ctx.pos)
     if not d then log_once("evade " .. tostring(why), "Bot: dangers not readable: " .. tostring(why)) end
     if not d or not d.in_danger then
+        -- A fresh, clear danger read cancels an obsolete dodge destination.
+        -- Far/boss hazards retain their own explicit hold and checks.
+        if d and not d.in_danger and not evading.far and not Dangers.due then
+            if evading.cell then Move.stop_moving() end
+            evading.cell,evading.from,evading.low_since=nil,nil,nil
+            if not (Bot.dodge_must and ctx.now<Bot.dodge_must) then Bot.dodge_until=nil end
+        end
         if evading.cell and ctx.now < evading.until_at and Move.dist(ctx.pos, evading.cell) > 3 then
             Bot.pilot.interrupt_channel("continued evasion")
             Bot.status = "evading"

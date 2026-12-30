@@ -502,15 +502,60 @@ function Act.essence_interact(ctx, entity, key)
         if not clear then a.armed=nil; a.stationary=nil; return timeout and "fail" or "waiting", note end
     end
     local ok, ip = pcall(entity.get_interaction_point, entity, {radius=30})
-    if not ok or type(ip)~="table" or not ip.nav or ip.status=="unreachable" or ip.status=="no_grid" then
-        a.armed=nil
-        return "waiting", "no verified crystal approach"
-    end
-    if not ip.in_range or (ip.requires_los and ip.sight_ok~=true) then
+    local readable=ok and type(ip)=="table"
+    local point=readable and ip.distance_point or c
+    if type(point)~="table" or not point.x or not point.y then point=c end
+    local gap=Move.dist(ctx.pos,point)
+    local ready=readable and ip.in_range==true and (not ip.requires_los or ip.sight_ok==true)
+    if not ready then
         a.armed=nil; a.stationary=nil
-        local st, why=Move.to(ctx,ip.nav,key..":essence",{near=1,urgent=true,no_sprint=true})
-        return st=="fail" and "fail" or "moving",why
+        a.approach_at=a.approach_at or ctx.now
+        a.bad=a.bad or {}
+        -- The queued entity interaction may walk the last short distance itself.
+        -- Do not let a blocked crystal nav cell prevent the first click.
+        if rush and gap<=22 and ctx.now-(a.near_direct or -math.huge)>=2200 then
+            Move.stop_moving()
+            if ctx.pilot.interrupt_channel and ctx.pilot.interrupt_channel("opening Essence") then return "waiting","releasing Cyclone" end
+            a.near_direct=ctx.now
+            local sent,err=Act.send_interact(entity)
+            if sent then a.tries+=1; return "sent" end
+            core.log("Bot: Essence near click refused: "..tostring(err))
+        end
+        if ctx.now-(a.near_direct or -math.huge)<700 then return "waiting","confirming near Essence click" end
+        local function sk(p) return math.floor(p.x+0.5)..":"..math.floor(p.y+0.5) end
+        local function usable(p)
+            return p and p.x and p.y and Move.dist(ctx.pos,p)>2 and not a.bad[sk(p)] and not crystals.position_blocked(p)
+        end
+        if a.goal and not usable(a.goal) then a.bad[sk(a.goal)]=true; a.goal=nil end
+        if not a.goal and readable and usable(ip.nav) and (ip.status=="found" or ip.status=="center" or ip.status=="exact") then a.goal=ip.nav end
+        if not a.goal then
+            local best,bd=nil,math.huge
+            for _,r in ipairs({5,8,11}) do
+                for i=0,7 do
+                    local angle=math.rad(i*45)
+                    local spot=Move.spot(point.x+r*math.cos(angle),point.y+r*math.sin(angle),2)
+                    if usable(spot) and Move.dist(spot,point)<=14 then
+                        local d=Move.dist(ctx.pos,spot)
+                        if d<bd then best,bd=spot,d end
+                    end
+                end
+                if best then break end
+            end
+            a.goal=best
+        end
+        if ctx.now-a.approach_at>18000 then
+            a.approach_at=nil; a.goal=nil; a.bad={}
+            return "fail","Essence approach timed out; retrying later"
+        end
+        if not a.goal then return "waiting","finding an alternate Essence approach" end
+        local st,why=Move.to(ctx,a.goal,key..":essence:"..sk(a.goal),{near=1,urgent=true,no_sprint=true})
+        if st=="arrived" or st=="fail" then
+            a.bad[sk(a.goal)]=true; a.goal=nil; Move.reset()
+            if st=="fail" then core.log("Bot: Essence alternate approach: "..tostring(why)) end
+        end
+        return "moving",why
     end
+    a.approach_at=nil; a.goal=nil; a.bad={}
     if not a.stationary or Move.dist(ctx.pos,a.stationary)>2 then
         Move.stop_moving(); a.stationary={x=ctx.pos.x,y=ctx.pos.y}; a.armed=nil; return "waiting"
     end
@@ -521,7 +566,7 @@ function Act.essence_interact(ctx, entity, key)
     if not Act.every("essence-aim:"..key,120,ctx.now) then return "waiting" end
     -- Try the entity-directed interaction immediately, then retain the
     -- verified-hover click routine for crystals that reject direct sends.
-    if rush and not a.armed and ctx.now-(a.direct_at or -math.huge)>=1000 then
+    if rush and not a.armed and (a.tries<2 or a.aim>2) and ctx.now-(a.direct_at or -math.huge)>=700 then
         a.direct_at=ctx.now
         local sent, err=Act.send_interact(entity)
         if sent then
