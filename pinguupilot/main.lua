@@ -2742,7 +2742,7 @@ function tick.sand_prepare(q,me,tw,now)
     if not tw or remaining==nil then return end
     local s=tick.sand_setup
     if remaining>=5 then
-        q.step=6; q.pending.sandblast=nil; q.pending.ancestral_cry=nil
+        q.step=6; q.pending.sandblast=nil; q.pending.ancestral_cry=nil; q.pending.snipers_mark=nil; q.pending.cyclone=nil
     elseif q.step>=6 and not q.refreshed and now-(s.blast_at or -math.huge)>1600 then
         q.refreshed=true
         s.blast_due=true
@@ -2852,6 +2852,30 @@ function tick.sand_tick(q,me,tw,now)
             return
         elseif id=="cyclone" or (id=="snipers_mark" and not q.boss) then
             if why=="target out of range" then state.out_at=now end
+            if id=="cyclone" then
+                -- Mark range is much larger than Cyclone range. Force a
+                -- short, non-sprinting approach to the actual locked target.
+                if Bot.running and why=="target out of range" and now-(setup.close_at or -math.huge)>250 then
+                    local pos=me:get_position()
+                    local tp=tw.e:get_position()
+                    if pos and tp then
+                        local gap=OrbMove.dist(pos,tp)
+                        local reach=math.max(4,math.min(10,gap-2))
+                        local f=math.max(0,(gap-reach)/math.max(1,gap))
+                        local cell=OrbMove.spot(pos.x+(tp.x-pos.x)*f,pos.y+(tp.y-pos.y)*f,3)
+                        if cell and not require("bot.crystals").position_blocked(cell) then
+                            setup.close_at=now
+                            OrbMove.sprint_stop("closing on marked target")
+                            OrbMove.urgent({now=now,pos=pos},cell)
+                            state.status="Closing on Sniper's Mark target"
+                            return
+                        end
+                    end
+                end
+                if q.mark_target==tw.e:get_id() and tw:getDistanceToPlayer()-tw:getObjectSize()<=CLOSE_CELLS and why~="retry delay" then
+                    if basic_attack(tw) then return end
+                end
+            end
             if id=="cyclone" and now-(setup.wait_cyclone_log or -math.huge)>2000 then
                 setup.wait_cyclone_log=now; core.log("Co-Pilot: Cyclone waiting on marked target: "..tostring(why or "cast unavailable"))
             end
@@ -3353,6 +3377,7 @@ Bot.pilot.strike = function(p)
     end
     return false
 end
+Bot.pilot.sand_active = function() return current_rotation and current_rotation.sand_sequence==true end
 Bot.pilot.out_of_reach = function() return state.out_at ~= nil and core.get_update_time() - state.out_at < 300 end
 Bot.pilot.reach = function()
     local r = state.reach or s.range:get()
