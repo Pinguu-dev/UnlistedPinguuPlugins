@@ -1569,7 +1569,7 @@ function Move.to(ctx, cell, key, opts)
         end
         sprint.direction = {x=dx,y=dy}
     end
-    if ev and not sprinting and not sprint.on and now >= sprint.blocked_until and ev.roll_travel and not target.via and dist(pos, target) > 12 and dist(pos, cell) > 25 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
+    if ev and not sprinting and not sprint.on and now >= sprint.blocked_until and ev.roll_travel and not (ctx.pilot and ctx.pilot.sand_unbuffed and ctx.pilot.sand_unbuffed()) and not target.via and dist(pos, target) > 12 and dist(pos, cell) > 25 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
         local okD, dr = pcall(core.movement.get_dodge_roll)
         if okD and type(dr) == "table" and dr.ready and travel_roll_clear(ctx, target, cell) and Move.roll(ctx, target, 1000, true, false, true) then
             Move.travel_roll_until = now + 650

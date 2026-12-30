@@ -562,7 +562,7 @@ function survive.flee(ctx, v)
     local sand=Bot.pilot.sand_active and Bot.pilot.sand_active()
     local limit = sand and (survive.fleeing and 0.75 or 0.60) or (survive.fleeing and 0.6 or 0.4)
     local opener=Bot.pilot.sand_unbuffed and Bot.pilot.sand_unbuffed()
-    local opener_low=opener and v.share<(survive.fleeing and 0.82 or 0.66)
+    local opener_low=opener and (v.share<(survive.fleeing and 0.56 or 0.38) or v.body<0.48)
     if not opener_low and (not draining or (ci and v.share >= (survive.fleeing and 0.65 or 0.4)) or (not ci and v.body >= limit)) then
         if survive.fleeing then core.log(string.format("Bot: poison or bleeding is over, going on (life %d%%)", math.floor(v.body * 100))) end
         survive.fleeing, survive.flee_cell, survive.flee_from = nil, nil, nil
@@ -681,6 +681,7 @@ survive.JAM_LOSS = 0.08
 function survive.jam(ctx, near)
     local now, v, j = ctx.now, survive.now, survive.jammed
     if not v then return false end
+    if Bot.pilot.sand_unbuffed and Bot.pilot.sand_unbuffed() and Bot.pilot.sand_defensive_ready and Bot.pilot.sand_defensive_ready() and not (Bot.dodge_must and now<Bot.dodge_must) then return false end
     if not j or now - j.seen > survive.JAM_GAP_MS or Move.dist(j, ctx.pos) > survive.JAM_CELLS then
         survive.jammed = { x = ctx.pos.x, y = ctx.pos.y, at = now, seen = now, left = v.left }
         return false
@@ -1065,6 +1066,23 @@ local function evade(ctx)
     evading.calm = false
     local d, why = require("bot.crystals").danger(ctx.pos)
     if not d then log_once("evade " .. tostring(why), "Bot: dangers not readable: " .. tostring(why)) end
+    -- Native proximity fields from ordinary packs are not actual telegraphed
+    -- attacks. Keep Cyclone running through them while defenses remain healthy.
+    if d and d.in_danger and d.complete==true and not Dangers.due and not evading.far
+        and Bot.pilot.sand_defensive_ready and Bot.pilot.sand_defensive_ready()
+        and type(d.sources)=="table" and #d.sources>0 then
+        local ordinary=true
+        for _,src in ipairs(d.sources) do
+            local entity=src.entity or (src.id and core.object_manager.get_entity(src.id))
+            local rarity=entity and entity:get_rarity()
+            if src.kind~="monster" or (rarity~="normal" and rarity~="white" and rarity~="magic") then ordinary=false;break end
+        end
+        if ordinary then
+            d={in_danger=false,high=false,complete=true,sources={}}
+            evading.cell,evading.from,evading.low_since=nil,nil,nil
+            if not (Bot.dodge_must and ctx.now<Bot.dodge_must) then Bot.dodge_until=nil end
+        end
+    end
     if not d or not d.in_danger then
         -- A fresh, clear danger read cancels an obsolete dodge destination.
         -- Far/boss hazards retain their own explicit hold and checks.
@@ -1989,7 +2007,7 @@ local function sand_opening_move(ctx)
     if d<s.best-2 then s.best,s.progress=d,ctx.now end
     if ctx.now<(s.backoff or 0) then return false end
     if Bot.pilot.casting() then
-        Bot.status="Glory opener: casting on selected target"
+        Bot.status="Glory opener: Cyclone through nearby pack / setup cast"
         return true
     end
     if d<=target.near+2 then
