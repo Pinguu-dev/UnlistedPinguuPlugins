@@ -200,6 +200,21 @@ function D.update(ctx, cfg)
                 if source and source:is_alive()==false then stale=true end
             end
         end
+        -- Only suppress basic melee (already filtered below) and confirmed
+        -- ordinary point projectiles from local packs when defenses are good.
+        -- Unknown sources, elite projectiles and telegraphed areas stay live.
+        local source=row.entity_id and core.object_manager.get_entity(row.entity_id)
+        local ordinary=row.rarity=="normal" or row.rarity=="white" or row.rarity=="magic"
+        if not ordinary and source then
+            local rarity=source:get_rarity()
+            ordinary=rarity=="normal" or rarity=="white" or rarity=="magic"
+        end
+        if not stale and row.kind=="projectile" and ordinary and not row.boss and ctx.pilot
+            and ctx.pilot.sand_unbuffed and ctx.pilot.sand_unbuffed() and ctx.pilot.sand_defensive_ready
+            and ctx.pilot.sand_defensive_ready() and source then
+            local p=source:get_position()
+            if p and (p.x-ctx.pos.x)^2+(p.y-ctx.pos.y)^2<=25^2 and (row.radius or 0)<=5 then stale=true end
+        end
         local shape = not stale and wanted(cfg, row) and row.confidence ~= "unknown" and D.shape(row)
         if shape then
             local t = hit_time(row)
