@@ -213,7 +213,7 @@ function D.update(ctx, cfg)
                 -- Ordinary melee swings are not a reason to repeatedly
                 -- interrupt the Sand build's close-range damage. Real boss,
                 -- rare, area and projectile hazards keep their full priority.
-                if ctx.pilot and ctx.pilot.sand_active and ctx.pilot.sand_active() and row.kind=="melee" and not row.boss and (row.rarity=="normal" or row.rarity=="white" or row.rarity=="magic") and tostring(row.skill or ""):find("^MeleeAtAnimationSpeed") then
+                if ctx.pilot and ctx.pilot.sand_defensive_ready and ctx.pilot.sand_defensive_ready() and row.kind=="melee" and not row.boss and (row.rarity=="normal" or row.rarity=="white" or row.rarity=="magic") and tostring(row.skill or ""):find("^MeleeAtAnimationSpeed") then
                     keep=false; high=false
                 end
             end
