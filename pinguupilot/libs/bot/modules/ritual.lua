@@ -164,6 +164,12 @@ local function altar_phase(actor, sm, rec)
     return "unknown"
 end
 
+local function can_try_start(e)
+    if e:is_targetable() ~= true then return false end
+    local ok, it=pcall(e.get_interaction,e)
+    return ok and type(it)=="table" and it.available==true and it.enabled~=false
+end
+
 local function spendable(e)
     if not e or e:is_targetable() ~= true then return false end
     local sm = state_of(e)
@@ -356,10 +362,12 @@ local function propose(ctx, out)
         end
         if label then
             actionable = true
+            local rush = not held and (phase=="ready" or (phase~="completed" and can_try_start(a.entity)))
+                and ctx.act.rush_interactions(ctx) and Move.dist(ctx.pos,a)<=35
             out[#out + 1] = {
                 key = "ritual:" .. k .. ":" .. cs .. (held and ":held" or ""), kind = "altar", label = label, cell = { x = a.x, y = a.y },
-                entity_id = a.id, data = { loc = { x = a.x, y = a.y } }, repeatable = true,
-                collect = true, score = ctx.score(110, prio, Move.dist(ctx.pos, a)),
+                entity_id = a.id, data = { loc = { x = a.x, y = a.y } }, repeatable = true, interrupt = rush,
+                collect = true, score = ctx.score(rush and 1500 or 110, prio, Move.dist(ctx.pos, a)),
             }
         end
     end
@@ -517,12 +525,19 @@ local function clear_ritual(task, ctx)
     local recs = altar_info()
     local rec = record_at(recs, loc)
     local phase = altar_phase(actor, sm, rec)
-    if phase == "ready" and not held and actor.entity:is_targetable() == true then
+    local rush=ctx.act.rush_interactions(ctx)
+    local early=rush and (phase=="unready" or phase=="unknown") and not held
+        and (s.early_tries or 0)<2 and can_try_start(actor.entity)
+    if (phase == "ready" or early) and not held and actor.entity:is_targetable() == true then
         if s.start_wait and ctx.now < s.start_wait then return "running", "waiting for Ritual to activate" end
-        local res, why = ctx.act.interact(ctx, actor.entity, task.key .. ":start", { force = true, retry_ms = 1500 })
+        local retry=rush and 400 or 1500
+        local res, why = ctx.act.interact(ctx, actor.entity, task.key .. ":start", { force = true, retry_ms = retry })
         if res == "fail" then return "fail", why end
-        if res == "sent" or res == "waiting" then ctx.bot.encounter_pause(ctx.now, 1200) end
-        if res == "sent" then s.start_wait = ctx.now + 1200 end
+        if res == "sent" or res == "waiting" then ctx.bot.encounter_pause(ctx.now, rush and 350 or 1200) end
+        if res == "sent" then
+            s.start_wait = ctx.now + (rush and 400 or 1200)
+            if early then s.early_tries=(s.early_tries or 0)+1 end
+        end
         return "running", "starting Ritual altar"
     elseif phase == "completed" then
         if Move.dist(ctx.pos, actor) > 20 then
@@ -924,7 +939,7 @@ local function shop(task, ctx)
     local e = altar or core.object_manager.get_entity(task.entity_id)
     if not e then return "fail", "altar gone" end
     local p = e:get_position()
-    if p then
+    if p and not ctx.act.rush_interactions(ctx) then
         for _, r in ipairs(require("snapshot").threats({ range = 150, limit = 30 }) or {}) do
             if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) and not ctx.bot.encounter_blocked(r) and Move.dist({ x = r.x, y = r.y }, p) < 100 then
                 local okR, ray = pcall(core.nav.raycast, { x = r.x, y = r.y }, p, { layer = "sight" })
@@ -947,7 +962,7 @@ local function shop(task, ctx)
         if not spendable(e) then return finish_shop(ctx, "no favours to open here") end
         s.target = s.target or M.click_target(e, p)
         local tgt = core.object_manager.get_entity(s.target) or e
-        local res, why = ctx.act.interact(ctx, tgt, task.key, { retry_ms = 1500 })
+        local res, why = ctx.act.interact(ctx, tgt, task.key, { force=ctx.act.rush_interactions(ctx), retry_ms=ctx.act.rush_interactions(ctx) and 400 or 1500 })
         if res == "fail" then
             st.reachable, st.reach_at = false, ctx.now + 20000
             return "fail", "cannot get to the altar (" .. tostring(why) .. ")"
