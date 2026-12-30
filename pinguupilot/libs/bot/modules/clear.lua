@@ -369,7 +369,21 @@ end
 local function request_completion_mobs(ctx)
     local out, requested = {}, false
     for id, u in pairs(st.uniques) do
-        if not u.skip and not u.child and not ctx.bot.is_ignored(id) and not (u.parked and ctx.now < u.parked) then
+        -- Western Gateway's Separator is gated by the four levers and lift.
+        -- A dormant boss behind that gate must not outrank exploration.
+        local gateway_locked = false
+        if tostring(ctx.area:get_id() or "") == "MapUniqueReactor_02"
+            and tostring(u.name or "") == "Precursor Separator" then
+            local e = core.object_manager.get_entity(id)
+            if e and (e:is_targetable() == false or e:cannot_be_damaged() == true) then
+                gateway_locked = true
+                for _, lift in ipairs(core.object_manager.get_entities({path_contains="BossLift", max_distance=1000}) or {}) do
+                    local machine = lift:get_state_machine()
+                    if machine and tonumber(machine.levers) and tonumber(machine.levers)>=4 then gateway_locked=false; break end
+                end
+            end
+        end
+        if not gateway_locked and not u.skip and not u.child and not ctx.bot.is_ignored(id) and not (u.parked and ctx.now < u.parked) then
             local cell, ok = closest_reachable(u, CLOSEST_REACHABLE_LIMIT)
             if ok then
                 u.good_cell, u.good_at = cell, ctx.now

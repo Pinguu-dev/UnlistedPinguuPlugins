@@ -696,8 +696,18 @@ function MAP.Gateway(ctx, out)
             end
         end
     else
+        -- Prioritize the closest reachable, unpulled platform lever.
+        local best, best_dist
         for _, lever in ipairs(by_path(GATEWAY_LEVER, { range = 600 })) do
-            if targetable(lever) then safe_lever(ctx, out, lever, "Pull the boss platform lever") end
+            local p = lever:get_position()
+            if targetable(lever) and p and reachable(p, 12) then
+                local d = Move.dist(ctx.pos, p)
+                if not best_dist or d < best_dist then best, best_dist = lever, d end
+            end
+        end
+        if best then
+            use(out, best, "Pull the boss platform lever", { urgent = true, gateway_lever = true })
+            return
         end
     end
     for _, summon in ipairs(by_path("Metadata/Terrain/Maps/UniqueReactor_02/Objects/SummonDoryani")) do
@@ -724,8 +734,12 @@ function MAP.Gateway(ctx, out)
         if targetable(el) and not known then use(out, el, "Taking the entrance lift") end
     end
     if not is_complete() then
-        if lift and lp and reachable(lp, 6) then
-            live(out, "gateway_lift", nav_of(lift), "Moving to Gateway boss lift to progress the map", 4, { fallback = true })
+        if lift and lp and state_num(lift, "levers") >= 4 and reachable(lp, 6) then
+            if targetable(lift) then
+                use(out, lift, "Taking Gateway boss lift", { urgent = true, gateway_lever = true })
+            elseif Move.dist(ctx.pos,lp) > 10 then
+                live(out, "gateway_lift", nav_of(lift), "Moving to Gateway boss lift to progress the map", 4, { urgent = true })
+            end
             return
         end
         for _, door in ipairs(by_path("Metadata/Terrain/Maps/UniqueReactor_01/Objects/DoorQuest", { range = 600 })) do
@@ -2139,9 +2153,9 @@ function M.run(task, ctx)
         if resS == "fail" then return "fail", whyS end
         if resS ~= "arrived" then return "running", "moving" end
     end
-    local res, why = ctx.act.interact(ctx, e, task.key, { force = true, retry_ms = 900, range = t.stand and 40 or nil })
+    local res, why = ctx.act.interact(ctx, e, task.key, { force = true, retry_ms = 900, range = t.stand and 40 or nil, quick_chest = t.gateway_lever or nil })
     if res == "fail" then
-        st.used[t.id] = true
+        if not t.gateway_lever then st.used[t.id] = true end
         return "fail", why
     end
     if res == "sent" then

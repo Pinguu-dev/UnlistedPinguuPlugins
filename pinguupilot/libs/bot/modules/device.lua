@@ -372,7 +372,19 @@ M.tablet_tab_names = tablet_tab_names
 
 local function waystone_tab_names(mc)
     local tabs = Stash.list_of(mc.waystone_tabs)
-    if #tabs > 0 and st.more_ways then return with_rule_tabs(tabs, "Map", "map") end
+    if #tabs > 0 and st.more_ways then
+        local out = with_rule_tabs(tabs, "Map", "map")
+        local known = {}
+        for _,name in ipairs(out) do known[tostring(name):lower()] = true end
+        -- Search other personal stash tabs only after configured tabs fail.
+        for _,name in ipairs(all_tab_names(function(t) return not t.remove_only end)) do
+            if not known[tostring(name):lower()] then
+                known[tostring(name):lower()] = true
+                out[#out+1] = name
+            end
+        end
+        return out
+    end
     if #tabs == 0 then
         tabs = all_tab_names(function(t) return tostring(t.type or ""):lower():find("map", 1, true) ~= nil end)
     end
