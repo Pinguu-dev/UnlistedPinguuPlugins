@@ -5,6 +5,8 @@ local Move = require("bot.move")
 local Act = require("bot.act")
 local Objectives = require("bot.objectives")
 local King = require("bot.king")
+local Trip = require("bot.kingtrip")
+local Rite = require("bot.rite")
 local Engine = require("bot.evade.engine")
 local Dangers = Engine.dangers
 
@@ -1572,7 +1574,7 @@ local function town_tick(ctx)
                 elseif st == "done" or st == "fail" then
                     visit.done[m.id] = true
                     if st == "fail" then Bot.event(m.name .. ": " .. tostring(note)) end
-                    if m.id == "device" and st == "fail" then Bot.stop(tostring(note)) end
+                    if m.id == "device" and st == "fail" then Bot.stop(tostring(note), Trip.finished) end
                 else
                     Bot.status = m.name .. (note and (": " .. note) or "")
                 end
@@ -1622,6 +1624,8 @@ function Bot.start()
     Trace.arm(0)
     configure_evade()
     Bot.running = true
+    Bot.over = nil
+    Trip.start()
     Bot.stop_after_map = false
     Bot.phase = "idle"
     Bot.session = { started = core.get_update_time(), maps = 0, deaths = 0, loot = 0, value = 0, value_ex = 0 }
@@ -1683,8 +1687,10 @@ end
 
 local MANUAL_STOPS = { hotkey = true, harness = true, ["scheduled stop"] = true }
 
-function Bot.stop(reason)
+function Bot.stop(reason, over)
     if not Bot.running then return end
+    Bot.over = over
+    Trip.stop()
     if MANUAL_STOPS[reason] and Store.cfg().movement.continuous then
         Store.cfg().movement.continuous = false
         Store.touch()
@@ -1745,6 +1751,11 @@ function Bot.tick(now)
     end
     if input.paused then
         Bot.status = "paused: panic key"
+        return
+    end
+    if Rite.auto and Rite.active then
+        Bot.phase = "town"
+        Bot.status = "Head of the King: " .. tostring(Rite.note)
         return
     end
     if not input.game_paused then Bot.paused_since = nil end
@@ -1816,6 +1827,12 @@ function Bot.tick(now)
     local okF, in_fog = pcall(deadly_fog, ctx)
     if not okF then log_once("deadly fog", "Bot: fog check error: " .. tostring(in_fog)) end
     if okF and in_fog then return end
+    if Trip.on() and Trip.at(area) then
+        Bot.phase = "town"
+        local note = Trip.tick(ctx)
+        if Bot.running then Bot.status = "Head of the King: " .. tostring(note) end
+        return
+    end
     if Bot.story_on() and stunned_for_ever(ctx) then return end
     if Bot.phase == "map" and Bot.story_on() then
         local okS, hiding, note = pcall(Bot.by_id.story.shelter, ctx)
@@ -1858,6 +1875,7 @@ end
 
 function Bot.area_change(area)
     Circle.reset()
+    Trip.reset()
     pcall(Engine.on_area)
     Immune.on_area()
     local keep = Bot.map and Bot.map.resume and area and (area_kind(area) ~= "map" or area:get_id() == Bot.map.id)
@@ -1941,7 +1959,7 @@ local RESTART_MS = 180000
 local function keep_running(now)
     local stage = core.get_stage()
     local ready = stage == core.stage.IN_GAME or Bot.stopped_at ~= nil and (stage == core.stage.CHARACTER_SELECT or stage == core.stage.LOGIN)
-    if Bot.running or not Store.cfg().movement.continuous or not ready then
+    if Bot.running or Bot.over or not Store.cfg().movement.continuous or not ready then
         remote.idle_at = nil
         return
     end

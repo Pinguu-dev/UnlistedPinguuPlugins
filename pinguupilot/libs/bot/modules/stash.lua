@@ -142,7 +142,7 @@ local function split(mc)
             why = "you need it for the story"
         elseif row.locked_in_place == true then
             why = "it is locked in place"
-        elseif keep_omen(row) or keep_vaal(row) then
+        elseif keep_omen(row) or keep_vaal(row) or King.keeps(row) then
             why = "the bot needs it"
         elseif KEEP_CLASSES[cls] then
             counts[cls] = (counts[cls] or 0) + 1
@@ -254,7 +254,7 @@ local PLAIN_TABS = { normal = true, premium = true, quad = true }
 
 local function rule_tab_names(mc, row)
     local item = Items.normalize(row, false)
-    local names = {}
+    local names = row.id == King.HEAD and list_of(King.settings().rite_tabs) or {}
     for _, rule in ipairs(mc.rules or {}) do
         if rule.tabs and Rules.matches(rule, item) then
             for _, n in ipairs(list_of(rule.tabs)) do names[#names + 1] = n end

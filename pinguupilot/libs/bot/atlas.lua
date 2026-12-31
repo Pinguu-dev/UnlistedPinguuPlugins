@@ -760,7 +760,12 @@ local function king_load(nodes, missing, lost, now)
 end
 
 local function king_blocked(line, here, tier, blacklist)
-    local open = nil
+    local open, over = nil, true
+    for i in ipairs(line) do
+        local n = here[i]
+        local s = n and n.state or {}
+        if not s.completed and not s.failed and not (n and blacklist[n.id]) then over = false end
+    end
     for i in ipairs(line) do
         local n = here[i]
         local s = n and n.state or {}
@@ -778,7 +783,7 @@ local function king_blocked(line, here, tier, blacklist)
             break
         end
     end
-    return open and ("The path of the Head of the King cannot go on: " .. open) or KING_DONE
+    return open and ("The path of the Head of the King cannot go on: " .. open) or KING_DONE, King.auto() and over and "attach" or nil
 end
 
 local function king_line(mc, nodes, tier, blacklist, now)
@@ -789,7 +794,7 @@ local function king_line(mc, nodes, tier, blacklist, now)
     tiles.king.seen = now
     local line, ready = King.line(now)
     if #line == 0 and not ready then return nil, "reading the path of the Head of the King", "wait" end
-    if #line == 0 then return nil, KING_DONE end
+    if #line == 0 then return nil, KING_DONE, King.auto() and "attach" or nil end
     local place, here, at = {}, {}, {}
     for i, e in ipairs(line) do
         place[e.x] = place[e.x] or {}
@@ -831,7 +836,10 @@ local function king_line(mc, nodes, tier, blacklist, now)
     end
     if king_load(nodes, missing, lost, now) then return nil, "loading the Atlas to find the maps of the Head of the King", "wait" end
     best = best or best_of(true)
-    if not best then return nil, king_blocked(line, here, tier, blacklist) end
+    if not best then
+        local why, mode = king_blocked(line, here, tier, blacklist)
+        return nil, why, mode
+    end
     local function title(i)
         local n = here[i]
         return string.format("%s (map %d of %d)", tostring(n.area_name or n.area or n.id), i, #line)
@@ -853,7 +861,7 @@ end
 local function king(mc, nodes, tier, blacklist, now)
     local node, why, mode = king_line(mc, nodes, tier, blacklist, now)
     if node or mode then return node, why, mode end
-    if King.settings().only_path == true then return nil, why, "stop" end
+    if King.settings().only_path == true and not King.auto() then return nil, why, "stop" end
     return ritual_maps(mc, nodes, tier, blacklist, now, King.NAME, King.NAME .. ", Ritual map")
 end
 

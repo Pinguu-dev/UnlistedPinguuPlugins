@@ -118,7 +118,13 @@ local function king_rows()
     kit.reveal("king_boss", s.boss_first == true, function()
         W.number(s, "boss_minutes", "Give up on the boss after", { min = 2, max = 30, unit = "min" })
     end)
-    W.toggle(s, "only_path", "Stop when the path is done", "Off = goes on with other Ritual maps")
+    W.toggle(s, "rite_auto", "Attach the next head by itself", "Goes to Caer Tarth when the path is done, stops without heads")
+    kit.reveal("king_heads", s.rite_auto ~= false, function()
+        W.tabs(s, "rite_tabs", "Your heads are in", "Heads in your bag are used first", "Any stash tab")
+    end)
+    kit.reveal("king_only", s.rite_auto == false, function()
+        W.toggle(s, "only_path", "Stop when the path is done", "Off = goes on with other Ritual maps")
+    end)
 end
 
 local function breach_rows(dm)
@@ -399,19 +405,28 @@ local function picks_card(dm)
     end)
 end
 
-local function find_path()
+local function bonus_rows()
     local s = King.settings()
-    kit.text("No path yet. Stand next to the statue in Caer Tarth with a Head of the King in your bag. The bot attaches it again and again until the path has:", { muted = true })
     for i = 1, 2 do W.toggle(s, Rite.WANTED[i].key, Rite.WANTED[i].label) end
     Parts.more("rite", "More bonuses", function()
         for i = 3, #Rite.WANTED do W.toggle(s, Rite.WANTED[i].key, Rite.WANTED[i].label) end
         W.toggle(s, "rite_any", "One of them is enough", "Off = the path must have all of them")
-        W.toggle(s, "rite_review", "Ask me before taking it", "Stops before the last map, you decide")
+        kit.reveal("rite_auto_more", s.rite_auto ~= false, function()
+            W.toggle(s, "rite_best", "Take the best one it can find", "When no path has all of them")
+        end)
+        W.toggle(s, "rite_review", "Ask me before taking it", "Only when you start the search with the button")
     end)
+end
+
+local function find_path()
+    local auto = King.settings().rite_auto ~= false
+    kit.text(auto and "No path yet. Start the bot, it takes a Head of the King to Caer Tarth and attaches it until the path has:"
+        or "No path yet. Stand next to the statue in Caer Tarth with a Head of the King in your bag. The bot attaches it again and again until the path has:", { muted = true })
+    bonus_rows()
     if Rite.active then
         if kit.button("Stop the search", { kind = "danger" }) then Rite.stop("Stopped") end
     elseif Bot.running then
-        kit.text("Stop the bot to search for a path.", { muted = true })
+        if not auto then kit.text("Stop the bot to search for a path.", { muted = true }) end
     elseif kit.button("Find a good path", { kind = "primary", icon = W.icon("search") }) then
         Rite.start()
     end
@@ -428,6 +443,7 @@ local function path_list(now)
     end
     if kit.button("Show it on the Atlas", { kind = "secondary", icon = W.icon("map") }) then RiteView.show() end
     if RiteView.note then kit.text(RiteView.note, { muted = true }) end
+    if King.settings().rite_auto ~= false then Parts.more("rite_next", "Bonuses for the next path", bonus_rows) end
 end
 
 local function path_card()

@@ -1,10 +1,11 @@
 id = "waystonealtar"
 name = "Waystone Altar"
-version = "1.7.1"
+version = "3.4.0"
 author = "Pinguu"
 description = "Rolls your waystones and tablets the way you want them, right in the stash. Pick a goal, watch it happen."
 icon = "map"
 entry = "main.lua"
 sdk = "25"
 default_enabled = true
-tick_ms = 50
+tick = "urgent"
+tick_ms = 33

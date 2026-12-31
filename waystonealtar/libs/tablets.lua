@@ -348,6 +348,10 @@ function Recipe.judge(w, cfg, stock, chaos_used)
     return "done", nil, mods_text(w)
 end
 
+function Recipe.good(w, cfg)
+    return (Recipe.judge(w, cfg, {}, math.huge)) == "done"
+end
+
 function Recipe.estimate(w, cfg, stock, need)
     local status, orb = Recipe.judge(w, cfg, stock, 0)
     if status ~= "roll" then return end

@@ -7,6 +7,7 @@ local Hideouts = require("bot.hideouts")
 local Marks = require("bot.marks")
 local W = require("bot.waystones")
 local King = require("bot.king")
+local Trip = require("bot.kingtrip")
 local okEF, EF = pcall(require, "bot.expfarmer")
 if not okEF then EF = nil end
 
@@ -137,6 +138,7 @@ local MAX_RUN_FAILS = 6
 local MAX_SENDS = 3
 local CRAFT_LIMIT = 15
 local TAB_WAIT_MS = 10000
+local HEAD_MS, TRIP_SEARCH_MS = 180000, 30000
 local TAB_EMPTY_MS, TAB_LOADING_MS = 1500, 5000
 local OMEN_TOGGLE_WAIT = 1000
 local BLOOM_NAME = "Sacred Bloom"
@@ -915,7 +917,7 @@ local function choose_node(mc, tier)
         elseif pick then
             local i = index_of[pick.id]
             if i then return nodes[i], i, #nodes, tostring(why), mode end
-        elseif mode == "wait" or mode == "stop" or mode == "ocean" then
+        elseif mode == "wait" or mode == "stop" or mode == "ocean" or mode == "attach" then
             return nil, nil, #nodes, tostring(why), mode
         elseif why then
             core.log("Bot: " .. tostring(why) .. ", using the default choice")
@@ -1564,6 +1566,10 @@ function M.run(ctx)
             end
             for _, e in ipairs(portals(ctx)) do
                 st.old_portals[e:get_id()] = true
+                if Trip.on() and Trip.portal(e) then
+                    if not dead_portals[e:get_id()] and e:is_targetable() ~= false then st.trip_portal = e:get_id() end
+                    continue
+                end
                 if dead_portals[e:get_id()] or not resume and e:is_targetable() == false then continue end
                 local name = tostring(e:get_name() or "")
                 local sdata = ctx.bot.stats.data()
@@ -1604,6 +1610,30 @@ function M.run(ctx)
         else
             st.note = "Waiting for portals!"
             return "running", "Waiting for portals!"
+        end
+    end
+    if st.step == "waystone" and Trip.on() then
+        local over = King.over(ctx.now)
+        if over == "wait" then return "running", "reading the path of the Head of the King" end
+        if over then
+            Trip.begin()
+            step("head")
+        end
+    end
+    if st.step == "head" then
+        if timed_out(ctx, HEAD_MS) then return "fail", "could not take a Head of the King out of the stash" end
+        local r, note = Trip.fetch(ctx, D)
+        if r then return r, note end
+        if core.game_ui.is_open("stash") == true then
+            ctx.act.close_panels(ctx.now)
+            return "running", "closing the stash"
+        end
+        st.trip = true
+        if st.trip_portal then
+            st.reuse_id, st.trip_portal = st.trip_portal, nil
+            step("portal", "back to Caer Tarth")
+        else
+            step("open", "going to Caer Tarth")
         end
     end
     if st.step == "waystone" then
@@ -1647,7 +1677,21 @@ function M.run(ctx)
         if not okB then ctx.log_once("bloom error", "Bot: Sacred Bloom error: " .. tostring(errB)) end
         if not st.node then
             if not ctx.act.every("device_nodes", 1000, ctx.now) then return "running", "reading the Atlas" end
-            local node, index, count, info, mode = choose_node(mc, st.waystone and st.waystone.tier or 16)
+            local node, index, count, info, mode
+            if st.trip then
+                node, index, count, info = Trip.choose()
+                if not node and timed_out(ctx, TRIP_SEARCH_MS) then return "fail", "Caer Tarth was not found on your Atlas" end
+                if not node then return "running", info end
+            else
+                node, index, count, info, mode = choose_node(mc, st.waystone and st.waystone.tier or 16)
+            end
+            if not node and mode == "attach" then
+                ctx.event(tostring(info))
+                Trip.begin()
+                ctx.act.close_panels(ctx.now)
+                step("head")
+                return "running", "getting the next Head of the King"
+            end
             if not node and mode == "wait" then return "running", tostring(info) end
             if not node and mode == "stop" then return "fail", tostring(info) end
             if not node and mode == "ocean" and EF then
@@ -1664,11 +1708,11 @@ function M.run(ctx)
             st.node = {
                 id = node.id, x = node.x, y = node.y, name = node.area_name or node.area or tostring(node.id), index = index, count = count,
                 biome_id = node.biome_id, tablet_slots = node.tablet_slots, simulacrum = ns.simulacrum == true, nexus = ns.nexus == true,
-                required_tier = node.required_tier, attempted = W.node_attempted(node),
-                no_waystone = EF ~= nil and EF.no_waystone(mc, node) or nil,
+                required_tier = node.required_tier, attempted = not st.trip and W.node_attempted(node),
+                no_waystone = st.trip or EF ~= nil and EF.no_waystone(mc, node) or nil,
                 area = node.area, player_hideout = Hideouts.is_hideout(node), hideout_mod = Hideouts.is_modded(node), reward = Hideouts.reward(node),
                 ritual = mc.strategy == Atlas.RITUAL_FARMER and (mode or (Atlas.is_ritual(node) and "ritual" or "tablet")) or nil,
-                king = mc.strategy == King.NAME and M.king_mode(node, mode) or nil,
+                king = not st.trip and mc.strategy == King.NAME and M.king_mode(node, mode) or nil,
                 breach = mc.strategy == Atlas.BREACH_FARMER and Atlas.breach_role(node) or nil,
                 abyss = mc.strategy == Atlas.ABYSS_FARMER and Atlas.abyss_role(node) or nil,
                 expedition = EF ~= nil and mc.strategy == EF.NAME and (EF.is_grand(node) and "grand" or "way") or nil,

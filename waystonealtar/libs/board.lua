@@ -1,11 +1,10 @@
 local fit = require("fit")
+local Skin = require("skin")
 
 local kit = core.ui.kit
 local GAP, ROW, HEAD, TILE_MIN = 6, 36, 26, 225
 
-local function alpha(c, a)
-    return { c[1], c[2], c[3], a }
-end
+local alpha = Skin.alpha
 
 local function mark(p, x, y, size, icon, color, on, th)
     local over, clicked = p:hit(x, y, size, size)
@@ -30,11 +29,28 @@ local function tile(p, x, y, w, title, below, want, never, can_ban, th)
     return need, ban
 end
 
+local function level_tile(p, x, y, w, title, level, th)
+    local on = level > 0
+    p:rect(x, y, w, ROW, { color = alpha(on and th.accent or th.raised, on and 30 or 130), rounding = 8, border = alpha(on and th.accent or th.muted, on and 170 or 45), border_width = 1 })
+    local size, picked = 24, nil
+    local left = x + w - 3 * (size + 4) - 4
+    for i = 1, 3 do
+        local bx, by = left + (i - 1) * (size + 4), y + (ROW - size) / 2
+        local over, clicked = p:hit(bx, by, size, size)
+        local lit = i <= level
+        p:rect(bx, by, size, size, { color = alpha(th.accent, lit and 210 or over and 90 or 22), rounding = 6, border = alpha(th.accent, lit and 255 or over and 220 or 70), border_width = 1 })
+        p:text(bx + size / 2, by + 5, tostring(i), { size = 12, font = "semibold", align = "center", color = lit and th.ink or th.text2 })
+        if clicked then picked = i == level and 0 or i end
+    end
+    p:text(x + 8, y + 10, fit(p, title, left - x - 14, { size = 13, font = "medium" }), { size = 13, font = "medium", color = th.text })
+    return picked
+end
+
 return function(Recipe)
     local Board = {}
 
     function Board.draw(cfg, save, busy)
-        local th = core.ui.theme()
+        local th = Skin.theme()
         local width = kit.width() or 640
         local cols = math.max(1, math.floor((width + GAP) / (TILE_MIN + GAP)))
         local w = (width - GAP * (cols - 1)) / cols
@@ -44,7 +60,8 @@ return function(Recipe)
             sections[#sections + 1] = { title = title, list = list, bonus = bonus, y = height }
             height += HEAD + math.ceil(#list / cols) * (ROW + GAP) + 8
         end
-        add("Bonuses", Recipe.BONUSES, true)
+        local levels = Recipe.scores and cfg.score.on and cfg.score.weights or nil
+        add(levels and "How important is each bonus?  1 a little, 3 very" or "Bonuses", Recipe.BONUSES, true)
         for _, s in ipairs(Recipe.sections(cfg)) do add(s.title, s.mods, false) end
         local changed = false
         kit.canvas(width, height, function(p)
@@ -52,7 +69,13 @@ return function(Recipe)
                 p:text(0, s.y + 2, s.title, { size = 13, font = "semibold", color = th.text })
                 for i, m in ipairs(s.list) do
                     local x, y = ((i - 1) % cols) * (w + GAP), s.y + HEAD + (i - 1) // cols * (ROW + GAP)
-                    if s.bonus then
+                    if s.bonus and levels then
+                        local level = level_tile(p, x, y, w, m.label, levels[m.key] or 0, th)
+                        if level and not busy then
+                            levels[m.key] = level
+                            changed = true
+                        end
+                    elseif s.bonus then
                         local min = cfg.want_bonus[m.key]
                         if tile(p, x, y, w, m.label, nil, min ~= nil, false, false, th) and not busy then
                             if min then cfg.want_bonus[m.key] = nil else cfg.want_bonus[m.key] = 1 end

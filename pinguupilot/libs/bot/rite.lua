@@ -3,13 +3,12 @@ local King = require("bot.king")
 
 local R = { active = false, note = nil, rounds = 0 }
 
-local AREA = "MapUberBoss_Ritual"
-local HEAD = "Metadata/Items/Currency/Ritual/RitualPinnacleKey"
+local AREA, HEAD = King.AREA, King.HEAD
 local STATUE = "Metadata/Monsters/RitualWendigo/"
 local ATTACH = "attach the head of the king"
 local STEP_MS, PRESS_MS, WAIT_MS, LABEL_MS, SETTLE_MS, SHOW_MS = 100, 1500, 12000, 2000, 600, 2000
 local MODE_FIELD, PINS_FIELD = 16, 24
-local MAX_ROUNDS = 400
+local MAX_ROUNDS, AUTO_ROUNDS = 400, 150
 
 R.WANTED = {
     { key = "rite_tribute", label = "Increased Tribute", mod = "RitualRiteOtherMapsIncreasedTribute", values = { 25 }, words = { "increased", "tribute" } },
@@ -89,6 +88,13 @@ function R.stop(why)
     say(why)
 end
 
+function R.asked()
+    for _, w in ipairs(R.WANTED) do
+        if King.settings()[w.key] == true then return true end
+    end
+    return false
+end
+
 local function heads()
     local n = 0
     for _, i in ipairs(core.inventory.get_items("main") or {}) do
@@ -97,20 +103,22 @@ local function heads()
     return n
 end
 
-function R.start()
+R.heads = heads
+
+function R.start(auto)
     if R.active then return end
+    R.auto, R.result = auto == true, false
     local area = core.object_manager.get_current_area()
     if not area or area:get_id() ~= AREA then return say("Go to Caer Tarth first and stand next to the statue") end
     if not core.endgame.pick_selection_node or not core.world_labels.press then return say("Update Unlisted first, this needs the newest version") end
     if heads() == 0 then return say("There is no Head of the King in your bag") end
-    local asked = false
-    for _, w in ipairs(R.WANTED) do asked = asked or King.settings()[w.key] == true end
-    if not asked then return say("Choose at least one bonus") end
+    if not R.asked() then return say("Choose at least one bonus") end
     R.active, R.rounds = true, 0
     R.route, R.placed = nil, nil
     st = { at = -math.huge, tried = {}, seen = {}, best = {} }
     say("Starting")
     go("attach", core.get_update_time())
+    return true
 end
 
 local function selection()
@@ -118,18 +126,26 @@ local function selection()
     return sel and sel.mode == "ritual" and sel or nil
 end
 
-local function press_statue()
-    local why = "the statue is not in sight"
-    for _, e in ipairs(core.object_manager.get_entities({ path_contains = STATUE })) do
+function R.statue()
+    for _, e in ipairs(core.object_manager.get_entities({ path_contains = STATUE }) or {}) do
         for _, b in ipairs(core.world_labels.get_buttons(e) or {}) do
-            if R.plain(b.text or ""):lower() == ATTACH then
-                local r, err = core.world_labels.press(e, b.index)
-                if r then return true end
-                why = tostring(err)
-            end
+            if R.plain(b.text or ""):lower() == ATTACH then return e, b.index end
         end
     end
-    return false, why
+    return nil
+end
+
+local function press_statue()
+    local e, index = R.statue()
+    if not e then return false, "the statue is not in sight" end
+    local r, err = core.world_labels.press(e, index)
+    return r ~= nil and r ~= false, tostring(err)
+end
+
+local function signature(nodes)
+    local out = {}
+    for i, n in ipairs(nodes) do out[i] = n.x .. "," .. n.y end
+    return table.concat(out, " ")
 end
 
 local PHASES = {}
@@ -193,6 +209,13 @@ local function pick(id, sel, now)
 end
 
 local function give_up(why)
+    local found = #(st.best.have or {})
+    if R.auto and not st.settle and found > 0 and King.settings().rite_best ~= false then
+        st.settle, st.tried, st.seen, st.again, R.rounds = found, {}, {}, nil, 0
+        core.log("Rite: " .. why .. ", now taking a path with " .. found .. " of the bonuses")
+        go("close", core.get_update_time())
+        return
+    end
     local best = st.best.have and #st.best.have > 0 and ". Best was " .. table.concat(st.best.have, ", ") .. " from " .. st.best.name or ""
     R.stop(why .. best)
 end
@@ -201,7 +224,8 @@ function PHASES.start(now)
     local sel = selection()
     if not sel then return go("attach", now) end
     if #sel.selected > 0 then return go("close", now) end
-    if R.rounds >= MAX_ROUNDS then return give_up("Nothing found in " .. MAX_ROUNDS .. " tries") end
+    local limit = R.auto and AUTO_ROUNDS or MAX_ROUNDS
+    if R.rounds >= limit then return give_up("Nothing found in " .. limit .. " tries") end
     if loading(sel, now) then return end
     local node = next_start(sel)
     if not node then
@@ -225,7 +249,7 @@ end
 local function finish_round(now, good, have)
     local text = table.concat(st.texts, " | ")
     core.log("Rite: try " .. R.rounds .. ", start " .. st.node.name .. " " .. st.node.id .. ": " .. text)
-    if good then return true end
+    if good or st.settle and #have >= st.settle then return true end
     if st.again and st.seen[st.node.id] == text then return give_up("Every start map was tried, the bonuses stay the same") end
     st.seen[st.node.id] = text
     if #have > #(st.best.have or {}) then st.best = { have = have, name = st.node.name } end
@@ -268,7 +292,7 @@ function PHASES.walk(now)
         local good, have = R.judge(st.texts, cfg)
         if not finish_round(now, good, have) then return end
         st.last, st.have = o.id, table.concat(have, " and ")
-        if cfg.rite_review == true then
+        if cfg.rite_review == true and not R.auto then
             R.placed = true
             return R.stop("Found after " .. R.rounds .. " tries: " .. st.have .. ". Click map 6 on the Atlas to take this path")
         end
@@ -294,6 +318,8 @@ end
 function PHASES.confirm(now)
     if not st.sent then
         if now - st.since < SHOW_MS then return end
+        local old = core.endgame.get_ritual_line()
+        st.before = signature(old and old.nodes or {})
         local r, why = core.endgame.pick_selection_node(st.last)
         if r and r.sent then
             st.sent, st.since, st.heads, st.opcode = true, now, heads(), r.opcode
@@ -304,7 +330,7 @@ function PHASES.confirm(now)
         return
     end
     local r = core.endgame.get_ritual_line()
-    if r and #r.nodes > 0 then
+    if r and #r.nodes > 0 and signature(r.nodes) ~= st.before then
         if selection() and now - st.since < WAIT_MS then
             if not st.closing or now - st.closing >= PRESS_MS then
                 st.closing = now
@@ -313,7 +339,7 @@ function PHASES.confirm(now)
             return
         end
         King.reread()
-        R.placed = true
+        R.placed, R.result = not R.auto, true
         return R.stop("Your path is set after " .. R.rounds .. " tries: " .. st.have)
     end
     if now - st.since > WAIT_MS then

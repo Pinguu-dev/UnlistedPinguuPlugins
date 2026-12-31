@@ -2,7 +2,7 @@ local checker = require("regex").checker()
 
 local Recipe = {
     class = "Map", one = "waystone", many = "waystones", group_key = "tiers", group_title = "Tiers", group_columns = 8, group_ranges = true, side = 3, sorts = true,
-    limits = { "exalt", "chaos", "vaal" }, banned_title = "Never these mods", regex_hint = '"effectiveness" "!burning"', closed_text = "Your waystones stay in the stash. The orbs come to them.",
+    blind = true, scores = true, fresh_only = true, limits = { "exalt", "chaos", "vaal" }, banned_title = "Never these mods", regex_hint = '"effectiveness" "!burning"', closed_text = "Your waystones stay in the stash. The orbs come to them.",
 }
 
 local MAX_MODS = 6
@@ -75,6 +75,57 @@ function Recipe.goal(key)
     return Recipe.GOALS[2]
 end
 
+local function scoring(cfg)
+    if not cfg.score or not cfg.score.on then return nil end
+    for _, b in ipairs(Recipe.BONUSES) do
+        if (cfg.score.weights[b.key] or 0) > 0 then return cfg.score end
+    end
+    return nil
+end
+
+local typical, typical_of = 1, nil
+
+local function mod_worth(mod, weights)
+    local sum = 0
+    for _, b in ipairs(Recipe.BONUSES) do sum += (weights[b.key] or 0) * gives(mod, b.key) / b.top end
+    return sum
+end
+
+local function scale(cfg)
+    local weights, count = cfg.score.weights, Recipe.goal(cfg.goal).mods
+    local parts = { count }
+    for _, b in ipairs(Recipe.BONUSES) do parts[#parts + 1] = weights[b.key] or 0 end
+    local key = table.concat(parts, ":")
+    if key ~= typical_of then
+        local sum, n = 0, 0
+        for _, mod in ipairs(Recipe.MODS) do
+            if not mod.special then
+                sum += mod_worth(mod, weights)
+                n += 1
+            end
+        end
+        typical, typical_of = sum / n * count, key
+    end
+    return 100 / typical
+end
+
+local function raw_points(w, cfg)
+    local sum = 0
+    for _, b in ipairs(Recipe.BONUSES) do sum += (cfg.score.weights[b.key] or 0) * w.bonus[b.key] / b.top end
+    return sum * scale(cfg)
+end
+
+function Recipe.rating(w, cfg)
+    for _, b in ipairs(Recipe.BONUSES) do
+        if (cfg.score.weights[b.key] or 0) > 0 then return math.floor(raw_points(w, cfg) + 0.5) end
+    end
+    return nil
+end
+
+function Recipe.points(w, cfg)
+    return scoring(cfg) and math.floor(raw_points(w, cfg) + 0.5) or nil
+end
+
 local TIERS = {}
 for tier = 1, 16 do TIERS[tier] = { key = tier, label = tostring(tier), base = "Metadata/Items/Maps/MapKeyTier" .. tier } end
 
@@ -107,7 +158,8 @@ function Recipe.problem(parents)
 end
 
 function Recipe.holds(state, parents)
-    return parents[state.parent] == true
+    if parents[state.parent] == true then return true end
+    return state.layout == "grid" and not state.hidden and not state.parent and not tostring(state.name):lower():find("remove%-only")
 end
 
 local HIDDEN = {
@@ -177,6 +229,7 @@ end
 function Recipe.wanted(stem, cfg)
     if cfg.want_mods[stem] then return true end
     local mod = MOD[stem]
+    if scoring(cfg) then return mod ~= nil and mod.bonus ~= nil and (cfg.score.weights[mod.bonus] or 0) > 0 end
     return mod ~= nil and mod.bonus ~= nil and cfg.want_bonus[mod.bonus] ~= nil
 end
 
@@ -186,11 +239,28 @@ local function missing(w, cfg)
     for _, m in ipairs(Recipe.MODS) do
         if cfg.want_mods[m[1]] and not have[m[1]] then return "No " .. m[2] end
     end
+    if scoring(cfg) then
+        local points = Recipe.points(w, cfg)
+        return points < cfg.score.min and points .. " of " .. cfg.score.min .. " points" or nil
+    end
     for _, b in ipairs(Recipe.BONUSES) do
         local min = cfg.want_bonus[b.key]
         if min and w.bonus[b.key] < min then return b.label .. " " .. w.bonus[b.key] .. " %" end
     end
     return nil
+end
+
+local function best_left(have, free, cfg, worth)
+    local best, sum = { [true] = {}, [false] = {} }, 0
+    for _, mod in ipairs(Recipe.MODS) do
+        local amount = worth(mod)
+        if amount > 0 and not have[mod[1]] and not cfg.banned[mod[1]] then table.insert(best[mod.suffix], amount) end
+    end
+    for side, list in pairs(best) do
+        table.sort(list, function(a, b) return a > b end)
+        for i = 1, math.min(free[side], #list) do sum += list[i] end
+    end
+    return sum
 end
 
 local function out_of_reach(w, cfg)
@@ -207,18 +277,13 @@ local function out_of_reach(w, cfg)
             if need[mod.suffix] > free[mod.suffix] then return "No room left for " .. mod[2] end
         end
     end
+    if scoring(cfg) then
+        local left = best_left(have, free, cfg, function(mod) return mod_worth(mod, cfg.score.weights) end) * scale(cfg)
+        return raw_points(w, cfg) + left + 0.5 < cfg.score.min and "Cannot reach " .. cfg.score.min .. " points" or nil
+    end
     for key, min in pairs(cfg.want_bonus) do
-        local best = { [true] = {}, [false] = {} }
-        for _, mod in ipairs(Recipe.MODS) do
-            local amount = gives(mod, key)
-            if amount > 0 and not have[mod[1]] and not cfg.banned[mod[1]] then table.insert(best[mod.suffix], amount) end
-        end
-        local reach = w.bonus[key]
-        for side, list in pairs(best) do
-            table.sort(list, function(a, b) return a > b end)
-            for i = 1, math.min(free[side], #list) do reach += list[i] end
-        end
-        if reach < min then return "No room left for " .. BONUS_LABEL[key] end
+        local left = best_left(have, free, cfg, function(mod) return gives(mod, key) end)
+        if w.bonus[key] + left < min then return "No room left for " .. BONUS_LABEL[key] end
     end
     return nil
 end
@@ -239,21 +304,31 @@ local function draw_mods(count, pool)
 end
 
 function Recipe.chance(cfg)
-    if next(cfg.want_mods) == nil and next(cfg.want_bonus) == nil and next(cfg.banned) == nil then return nil end
-    local pool, hits, tries = {}, 0, 3000
+    local score = scoring(cfg)
+    if not score and next(cfg.want_mods) == nil and next(cfg.want_bonus) == nil and next(cfg.banned) == nil then return nil end
+    local pool, hits, tries = {}, 0, 1200
+    local factor = score and scale(cfg)
     for _, m in ipairs(Recipe.MODS) do
         if not m.special then pool[#pool + 1] = m end
     end
     local count = Recipe.goal(cfg.goal).mods
     for _ = 1, tries do
-        local have, bonus, ok = {}, {}, true
+        local have, bonus, points, ok = {}, {}, 0, true
         for _, mod in ipairs(draw_mods(count, pool)) do
             have[mod[1]] = true
             ok = ok and not cfg.banned[mod[1]]
-            for key in pairs(cfg.want_bonus) do bonus[key] = (bonus[key] or 0) + gives(mod, key) end
+            if score then
+                points += mod_worth(mod, score.weights) * factor
+            else
+                for key in pairs(cfg.want_bonus) do bonus[key] = (bonus[key] or 0) + gives(mod, key) end
+            end
         end
         for stem in pairs(cfg.want_mods) do ok = ok and have[stem] == true end
-        for key, min in pairs(cfg.want_bonus) do ok = ok and bonus[key] >= min end
+        if score then
+            ok = ok and math.floor(points + 0.5) >= score.min
+        else
+            for key, min in pairs(cfg.want_bonus) do ok = ok and bonus[key] >= min end
+        end
         if ok then hits += 1 end
     end
     return hits / tries
@@ -276,6 +351,11 @@ function Recipe.matches(w, cfg)
     local rx, check = checker(cfg.regex)
     local hits, excluded = check(w)
     return not rx.error and not excluded and hits >= rx.wanted
+end
+
+function Recipe.good(w, cfg)
+    if not w.identified or not w.readable or #w.mods < Recipe.goal(cfg.goal).mods then return false end
+    return Recipe.banned(w, cfg) == nil and missing(w, cfg) == nil and Recipe.matches(w, cfg)
 end
 
 local function miss(why)
@@ -306,6 +386,8 @@ function Recipe.judge(w, cfg, stock, chaos_used)
         return "roll", "alch"
     end
     local can_chaos = cfg.chaos and (chaos_used or 0) < cfg.chaos_max
+    local gamble = goal.key == "corrupt" and not can_chaos and (cfg.chaos or cfg.blind)
+    if gamble then return "roll", #w.mods < MAX_MODS and "exalt" or "vaal" end
     if bad then
         if can_chaos then return "roll", "chaos" end
         return miss(bad.label)

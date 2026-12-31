@@ -239,7 +239,7 @@ end
 local function path_problem(add, now)
     if not King.active() then return end
     local nodes, read = King.line(now)
-    if read and #nodes == 0 then add("No path for the Head of the King", "Until you have one it runs normal Ritual maps", "goal", true) end
+    if read and #nodes == 0 then add("No path for the Head of the King", King.auto() and "It attaches your next head first, without a head it stops" or "Until you have one it runs normal Ritual maps", "goal", true) end
 end
 
 local function stash_problems(add)

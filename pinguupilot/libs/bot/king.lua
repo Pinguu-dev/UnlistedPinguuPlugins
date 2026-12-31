@@ -1,6 +1,6 @@
 local Store = require("bot.store")
 
-local K = { NAME = "Head of the King" }
+local K = { NAME = "Head of the King", AREA = "MapUberBoss_Ritual", HEAD = "Metadata/Items/Currency/Ritual/RitualPinnacleKey" }
 
 K.DEFAULTS = {
     tiers = "15-16",
@@ -39,6 +39,9 @@ K.DEFAULTS = {
     rite_packs = false,
     rite_any = false,
     rite_review = false,
+    rite_auto = true,
+    rite_tabs = "",
+    rite_best = true,
 }
 
 Store.register("modules.king", K.DEFAULTS)
@@ -53,6 +56,7 @@ K.WEIGHTS = {
 }
 
 local LINE_MS, RETRY_MS, UNREAD_MS = 5000, 500, 10000
+local EMPTY_MS = 3000
 
 local line = { at = -math.huge, nodes = {}, wait = LINE_MS }
 
@@ -62,6 +66,14 @@ end
 
 function K.active()
     return Store.module("device").strategy == K.NAME and Store.cfg().strategy ~= "Story"
+end
+
+function K.auto()
+    return K.active() and K.settings().rite_auto ~= false
+end
+
+function K.keeps(row)
+    return row.id == K.HEAD and K.auto()
 end
 
 function K.kills_boss(clearing)
@@ -85,6 +97,19 @@ end
 
 function K.reread()
     line.at = -math.huge
+end
+
+function K.over(now)
+    local nodes, ready = K.line(now)
+    if #nodes > 0 or not line.read then
+        line.empty = nil
+        return not ready and "wait" or false
+    end
+    if not line.empty then
+        line.empty = now
+        K.reread()
+    end
+    return now - line.empty < EMPTY_MS and "wait" or true
 end
 
 local MAP_KEY = "king_map"
