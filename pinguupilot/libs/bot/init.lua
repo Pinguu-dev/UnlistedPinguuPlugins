@@ -895,7 +895,7 @@ Bot.sub_area = sub_area
 
 local function start_map(area, now)
     Bot.map = {
-        id = area:get_id(), name = area:get_name() or area:get_id(), started = now, kills = 0,
+        id = area:get_id(), instance = area:get_instance_id(), name = area:get_name() or area:get_id(), started = now, kills = 0,
         rare_kills = 0, loot = 0, value = 0, value_ex = 0, deaths = 0, exit_reason = nil, entered_at = os.time(),
     }
     Bot.map.story = Bot.story_on()
@@ -1307,13 +1307,40 @@ local EXIT_GAP_MS = 3000
 local exit_state = { bad = {}, sealed_since = nil, blocked_since = nil }
 Bot.relogging = nil
 
+-- Server instance IDs survive a relog; the client world serial and map_new do not.
+-- Persist the failed instance so a plugin reload cannot grant another full map timer.
+function Bot.exit_guard_get()
+    if not Bot.exit_guard_loaded then
+        Bot.exit_guard_loaded=true
+        local ok,g=pcall(core.storage.get,"map_exit_recovery_v2")
+        if ok and type(g)=="table" and g.instance and g.name then Bot.exit_guard=g end
+    end
+    return Bot.exit_guard
+end
+
+function Bot.exit_guard_save(g)
+    Bot.exit_guard_loaded=true; Bot.exit_guard=g
+    pcall(core.storage.set,"map_exit_recovery_v2",g)
+end
+
 local function start_relog(ctx, why)
-    if Bot.map and (Bot.map.relogs or 0) >= 1 then
-        Bot.stop("could not leave the map (" .. why .. ")")
+    if Bot.story_on() then
+        if Bot.map and (Bot.map.relogs or 0)>=1 then Bot.stop("could not leave the map ("..why..")"); return end
+        if Bot.map then Bot.map.relogs=(Bot.map.relogs or 0)+1 end
+        Bot.relogging={at=ctx.now,why=why,name=ctx.me:get_name()}
+        Bot.event("relogging: "..why)
         return
     end
+    local instance=ctx.area:get_instance_id()
+    local name=ctx.me:get_name()
+    local g=Bot.exit_guard_get()
+    if g and g.instance==instance and g.name==name then return end
+    if not instance or not name then Bot.stop("map exit: instance or character unreadable"); return end
     if Bot.map then Bot.map.relogs = (Bot.map.relogs or 0) + 1 end
-    Bot.relogging = { at = ctx.now, why = why, name = ctx.me:get_name() }
+    Bot.exit_guard_save({instance=instance, name=name, area=ctx.area:get_id(), reason=why,
+        started=Bot.map and Bot.map.entered_at or os.time(), phase="relog"})
+    Move.release_all(); Move.reset()
+    Bot.relogging = { at = ctx.now, why = why, name = name, map_exit=true }
     Bot.event("relogging: " .. why)
 end
 
@@ -1337,18 +1364,36 @@ end
 local function poll_relog(now)
     local r = Bot.relogging
     if not r then return false end
+    local stage = core.get_stage()
+    if r.hold_until and os.time()<r.hold_until then
+        if stage==core.stage.CHARACTER_SELECT then
+            r.at=now
+            Bot.status="failed map: waiting for instance expiry ("..math.ceil((r.hold_until-os.time())/60).." min)"
+            return true
+        elseif stage==core.stage.IN_GAME and not core.is_loading() then
+            if Act.every("map_exit_hold_logout",3000,now) then
+                local ok,why=core.logout({mode="character_select"})
+                core.log("Bot: failed map expiry logout -> "..tostring(ok).." "..tostring(why))
+            end
+        elseif stage==core.stage.LOGIN then r.at=now; return true end
+        if now-r.at<90000 then return true end
+    elseif r.hold_until then
+        r.hold_until=nil; r.at=now
+        local g=Bot.exit_guard_get()
+        if g and g.phase=="expiry" then g.phase="final"; g.escape_at=nil; Bot.exit_guard_save(g) end
+    end
     if now - r.at > 90000 then
         Bot.relogging = nil
         Bot.relog_failed = true
         Bot.stop("relog did not finish")
         return true
     end
-    local stage = core.get_stage()
+    if stage==core.stage.LOADING or core.is_loading() then return true end
     if r.ticket ~= nil and stage == core.stage.CHARACTER_SELECT then
         local okP, whyP = core.login.play(type(r.ticket) == "string" and r.ticket or nil)
         Bot.status = "relogging (" .. tostring(okP and "entering" or whyP) .. ")"
         if okP then
-            if r.exchange then r.entered=true; r.ticket=nil else Bot.relogging=nil; Bot.event("relog done") end
+            if r.exchange or r.map_exit then r.entered=true; r.ticket=nil else Bot.relogging=nil; Bot.event("relog done") end
         end
         return true
     end
@@ -1424,7 +1469,7 @@ local function poll_relog(now)
     end
     Bot.status = "relogging (" .. tostring(ok and "entering" or why) .. ")"
     if ok then
-        if r.exchange then r.entered=true else Bot.relogging=nil; Bot.event("relog done") end
+        if r.exchange or r.map_exit then r.entered=true else Bot.relogging=nil; Bot.event("relog done") end
     elseif why ~= "pending" and why ~= "already_logging_out" and why ~= "not_in_game" then
         core.log_warning("Bot: relog refused: " .. tostring(why))
     end
@@ -1656,6 +1701,14 @@ local function exit_map(ctx, reason)
         Bot.event("inventory full, going to town and coming back")
     end
     if not Bot.map.resume then finish_map(reason) end
+    -- Even a portal or checkpoint returning 'running' forever must not keep
+    -- resetting the exit watchdog. This is the first exit, not the relog guard.
+    Bot.map.exit_started=Bot.map.exit_started or ctx.now
+    if not Bot.story_on() and ctx.now-Bot.map.exit_started>120000 then
+        Bot.map.resume=false; finish_map(reason)
+        start_relog(ctx,"exit attempts exceeded 120s ("..reason..")")
+        return
+    end
     local portal = Act.own_portal(ctx.me, 60)
     if portal then
         exit_state.blocked_since = nil
@@ -2056,13 +2109,17 @@ local function map_tick(ctx)
         elseif Bot.map and Bot.map.sub and Bot.map.id == ctx.area:get_id() then
             Bot.map.sub = nil
             Bot.event("back in " .. tostring(Bot.map.name))
-        elseif Bot.map and Bot.map.resume and Bot.map.id == ctx.area:get_id() then
+        elseif Bot.map and Bot.map.resume and Bot.map.id == ctx.area:get_id() and (not Bot.map.instance or Bot.map.instance==ctx.area:get_instance_id()) then
             Bot.map.resume = false
             reopen_blocked_tasks(Bot.map.route_recovery)
             Bot.map.route_recovery,Bot.map.route_block=nil,nil
             Bot.map.started = Bot.map.started + math.max(0, ctx.now - (Bot.map.left_at or ctx.now))
-            Bot.map.left_at = nil
+            Bot.map.left_at, Bot.map.exit_started = nil,nil
             Bot.event("back in " .. tostring(Bot.map.name))
+        elseif Bot.map and Bot.map.instance and Bot.map.instance==ctx.area:get_instance_id() then
+            -- Checkpoint travel/relog can reload the identical server instance.
+            -- Never grant another time limit or reset its deaths/exit counters.
+            Bot.event("same map instance re-entered; preserving timer and counters")
         else
             if Bot.map and not Bot.map.finished then finish_map("left the map") end
             start_map(ctx.area, ctx.now)
@@ -2438,6 +2495,123 @@ local function log_status(now)
     end
 end
 
+-- Runs ahead of the combat/navigation early returns. A failed map is owned
+-- by recovery until a DIFFERENT server instance or town is actually observed.
+function Bot.exit_recovery_tick(ctx)
+    local g=Bot.exit_guard_get()
+    if not g or ctx.me:get_name()~=g.name then return false end
+    local inst=ctx.area:get_instance_id()
+    if ctx.area:is_hideout() or ctx.area:is_town() or (inst and inst~=g.instance) then
+        Bot.exit_guard_save(nil)
+        Bot.exit_guard_runtime=nil
+        if Bot.map then Bot.map.resume=false end
+        Bot.event("failed map recovery: exited instance; continuing normally")
+        return false
+    end
+    if not inst then return false end
+    if Bot.story_on() then return false end
+    if g.phase=="blocked" then
+        Bot.stop("failed map: all exit routes exhausted, manual exit required")
+        return true
+    end
+    if g.phase=="expiry" then
+        if os.time()<(g.wait_until or 0) then
+            Bot.relogging={at=ctx.now,name=g.name,map_exit=true,hold_until=g.wait_until}
+            return true
+        end
+        g.phase="final";g.escape_at=nil
+    elseif g.phase=="relog" then
+        g.phase="escape"
+        Bot.event("failed map: same instance "..tostring(inst).." after relog; trying alternate exits immediately")
+    end
+    if not g.escape_at then g.escape_at=os.time(); Bot.exit_guard_save(g) end
+    Bot.phase="map"
+    if Bot.map then Bot.map.resume=false end
+    local elapsed=os.time()-g.escape_at
+    local r=Bot.exit_guard_runtime
+    if not r or r.instance~=inst or r.phase~=g.phase then
+        r={instance=inst,phase=g.phase};Bot.exit_guard_runtime=r
+        Move.release_all();Move.reset();Act.close_panels(ctx.now)
+    end
+    if elapsed>=65 then
+        Move.release_all();Move.reset(); Act.close_panels(ctx.now)
+        if g.phase=="final" then
+            g.phase="blocked";Bot.exit_guard_save(g)
+            Bot.stop("failed map: still in same instance after expiry wait; manual exit required")
+        else
+            -- StartGame cannot request a new map instance. Let the empty
+            -- server instance expire once rather than keeping it alive by relogging.
+            g.phase="expiry";g.wait_until=os.time()+20*60;Bot.exit_guard_save(g)
+            Bot.relogging={at=ctx.now,name=g.name,map_exit=true,hold_until=g.wait_until}
+            Bot.event("failed map: alternate exits exhausted; logging out for one 20-minute instance expiry wait")
+        end
+        return true
+    end
+    -- Do not drag the player into hazards while trying to leave, but the
+    -- wall-clock deadline above still advances even when dodging.
+    if dodge(ctx) then return true end
+    if Bot.pilot.interrupt_channel then Bot.pilot.interrupt_channel("failed map exit") end
+    local portal=Act.own_portal(ctx.me,180)
+    if portal and portal:is_targetable()==true and (elapsed<15 or elapsed>=45) then
+        Act.interact(ctx,portal,"failed_map_portal",{retry_ms=1200,force=true})
+        Bot.status="failed map: taking own return portal"
+        return true
+    end
+    if elapsed<15 or elapsed>=45 then
+        if Act.every("failed_map_hideout",8000,ctx.now) then
+            local ok,why=core.chat.command("hideout",nil,{direct=true})
+            core.log("Bot: failed map /hideout -> "..tostring(ok).." "..tostring(why))
+        end
+        if stat(ctx.me,"disable_player_portals")<1 then Act.open_portal(ctx.now,ctx.cfg.movement.portal_key) end
+        for _,e in ipairs(core.object_manager.get_entities({has_type="area_transition",max_distance=180}) or {}) do
+            local dest=e:get_target_area()
+            if type(dest)=="string" and dest:lower():find("hideout",1,true) and e:is_targetable()==true then
+                Act.interact(ctx,e,"failed_map_exit:"..tostring(e:get_id()),{retry_ms=1200,force=true})
+                break
+            end
+        end
+        Bot.status="failed map: attempting return portal or hideout exit"
+        return true
+    end
+    -- Move out of the sealed arena via a known non-boss checkpoint, then
+    -- try the portal again from its position. Never guess an unknown ID.
+    local nearest,nd,other,od=nil,math.huge,nil,math.huge
+    for _,cp in ipairs(core.checkpoints.get_known() or {}) do
+        if cp.id and not cp.is_boss then
+            local d=Move.dist(ctx.pos,cp)
+            if d<nd then nearest,nd=cp,d end
+            if d>45 and d<od then other,od=cp,d end
+        end
+    end
+    if other and not r.travelled and core.checkpoints.is_panel_open()==true then
+        Bot.wall_panel_until=ctx.now+3000
+        if Act.every("failed_map_checkpoint_travel",1500,ctx.now) then
+            local ok,why=core.checkpoints.travel(other.id,{require_panel=true})
+            if ok and ok.sent~=false then r.travelled=true end
+            core.log("Bot: failed map checkpoint travel -> "..tostring(ok).." "..tostring(why))
+        end
+    elseif nearest and not r.travelled then
+        if nd>12 then
+            Move.to(ctx,{x=nearest.x,y=nearest.y},"failed_map_checkpoint:"..tostring(nearest.id),{near=8,urgent=true})
+        else
+            for _,e in ipairs(core.object_manager.get_entities({has_type="checkpoint",max_distance=25}) or {}) do
+                if e:is_targetable()==true then
+                    Bot.wall_panel_until=ctx.now+3000
+                    Act.interact(ctx,e,"failed_map_checkpoint_open",{force=true,retry_ms=1500})
+                    break
+                end
+            end
+            if not other then r.travelled=true end
+        end
+    else r.travelled=true end
+    if r.travelled then
+        Act.close_panels(ctx.now)
+        if stat(ctx.me,"disable_player_portals")<1 then Act.open_portal(ctx.now,ctx.cfg.movement.portal_key) end
+    end
+    Bot.status="failed map: alternate checkpoint exit"
+    return true
+end
+
 function Bot.tick(now)
     log_status(now)
     Store.flush()
@@ -2451,6 +2625,13 @@ function Bot.tick(now)
         core.movement.set_dodge_roll_state(false)
     end
     if not Bot.running then return end
+    local recovery=Bot.exit_guard_get()
+    if recovery and recovery.phase=="expiry" and (core.get_stage()==core.stage.CHARACTER_SELECT or core.get_stage()==core.stage.LOGIN) then
+        if os.time()<(recovery.wait_until or 0) then
+            if not Bot.relogging then Bot.relogging={at=now,name=recovery.name,map_exit=true,hold_until=recovery.wait_until} end
+            if poll_relog(now) then return end
+        end
+    end
     if poll_login(now) then return end
     if not Bot.relogging and core.get_stage() == core.stage.CHARACTER_SELECT and not Bot.relog_failed then
         local okN, name = pcall(core.storage.get, "bot_char")
@@ -2532,6 +2713,7 @@ function Bot.tick(now)
     end
     local ctx = make_ctx(now, me, area)
     if not ctx.pos then return end
+    if Bot.exit_recovery_tick(ctx) then return end
     Bot.interaction_guard_id=nil
     if Bot.phase == "map" then
         local ok, err = pcall(require("bot.crystals").update, ctx.now, ctx.pos)
@@ -2747,6 +2929,11 @@ local RESTART_MS = 180000
 
 local function keep_running(now)
     local stage = core.get_stage()
+    local g=Bot.exit_guard_get()
+    if g and g.phase=="blocked" then
+        local area=core.object_manager.get_current_area()
+        if not area or not area:get_instance_id() or area:get_instance_id()==g.instance then return end
+    end
     local ready = stage == core.stage.IN_GAME or Bot.stopped_at ~= nil and (stage == core.stage.CHARACTER_SELECT or stage == core.stage.LOGIN)
     if Bot.running or not Store.cfg().movement.continuous or not ready then
         remote.idle_at = nil
