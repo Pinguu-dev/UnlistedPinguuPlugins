@@ -71,14 +71,14 @@ end
 function R.ensure(config, guide, new_uid, again)
     local made = 0
     for _, stage in ipairs(guide.stages) do
-        local tag = guide.name .. ":" .. stage.from
+        local tag = (guide.rotations or guide.name) .. ":" .. stage.from
         local there = false
         for _, r in ipairs(config.rotations) do
             if r.guide == tag then there = true end
         end
-        config.guide_made = config.guide_made or {}
-        if not there and (again or not config.guide_made[tag]) and #(stage.rotation or {}) > 0 then
-            config.guide_made[tag] = true
+        config.guide_done = config.guide_done or {}
+        if not there and (again or not config.guide_done[tag]) and #(stage.rotation or {}) > 0 then
+            config.guide_done[tag] = true
             local rot = { uid = new_uid(), name = "Leveling " .. stage.from .. " - " .. stage.to, auto = 0, skills = {}, level_from = stage.from, level_to = stage.to, guide = tag }
             local by = {}
             for _, s in ipairs(stage.rotation) do

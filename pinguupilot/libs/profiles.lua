@@ -4,7 +4,7 @@ local P = { MAX = 20 }
 
 local KEY = "profile_sets"
 local OLD_KEY = "character_rotations"
-local PILOT_KEYS = { "rotations", "combos", "active_rotation" }
+local PILOT_KEYS = { "rotations", "combos", "active_rotation", "guide_done" }
 local CAPTURE_MS = 5000
 local TRASH_MAX = 5
 
@@ -108,6 +108,7 @@ function P.duplicate(from, name, stay)
     capture()
     Store.copy_to(from, name)
     data.sets[name] = copy(data.sets[from] or live())
+    data.sets[name].pilot.guide_done = nil
     save()
     Store.flush()
     if not stay then P.select(name) end

@@ -11,7 +11,7 @@ local kit = require("kit")
 local ROW, SHOWN, BEFORE = 26, 12, 3
 local LAST_ACT = 6
 local MOST_LETTERS = 24
-local GEAR_WORDS = { worn = "On", bag = "In your bag", stash = "In your stash", missing = "Not found", empty = "Empty, two-handed weapon", later = "Later" }
+local GEAR_WORDS = { worn = "On", bag = "In your bag", stash = "In your stash", wait_bag = "In your bag, has to wait", wait_stash = "In your stash, has to wait", missing = "Not found", empty = "Empty, two-handed weapon", later = "Later" }
 local GEM_WORDS = { placed = "In", bag = "In your bag", stash = "In your stash", missing = "Not found", later = "Later", ["no socket"] = "Needs a free socket" }
 local import_note = nil
 
@@ -209,11 +209,7 @@ local function guide_card(mc)
             local guide = Leveling.guide()
             kit.field("Guide", function()
                 local ch, i = kit.dropdown("guide_name", names, table.find(names, guide.name) or 1)
-                if ch then
-                    mc.guide_name = names[i]
-                    Leveling.reread()
-                    Store.touch()
-                end
+                if ch then Leveling.choose(names[i]) end
             end)
             kit.space(6)
             Parts.switches({

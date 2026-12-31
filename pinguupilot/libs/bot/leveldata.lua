@@ -143,4 +143,44 @@ local Data = {
     },
 }
 
+local sorcerer = Data[1]
+
+local function with_passives(k, passives)
+    local stage = table.clone(sorcerer.stages[k])
+    stage.passives = passives
+    return stage
+end
+
+Data[2] = {
+    name = "Duelist Speed Alt Leveling",
+    author = sorcerer.author,
+    class = "Duelist",
+    rotations = sorcerer.name,
+    gear = sorcerer.gear,
+    stages = {
+        with_passives(1, {
+        "projectiles18", "attack_speed2_", "attack_speed14", "attack_speed1", "projectiles21_", "duelist_mercenary_notable2",
+        "dexterity28", "strength43", "dexterity33", "attributes67", "dexterity66", "attack7", "attack10", "attack11", "dexterity65_",
+        "immobilisation1", "immobilisation4", "immobilisation5", "immobilisation6", "strength87", "dexterity64", "attributes19",
+        "attributes20-", "attributes37", "dexterity75", "dexterity76", "attributes8_", "dexterity77", "attack_speed42", "attack_speed45",
+        "attack_speed43", "attack_speed35", "companions58", "companions59", "companions54", "attack_speed9", "attack_speed22",
+        "attack_speed24", "attack_speed20", "dexterity80", "attributes9", "dexterity81", "dexterity82_", "movement_speed5",
+        "movement_speed4", "movement_speed9",
+        }),
+        with_passives(2, {
+        "projectiles18", "attack_speed2_", "attack_speed1", "attack_speed14", "projectiles21_", "duelist_mercenary_notable2",
+        "dexterity28", "strength43", "dexterity33", "attributes67", "dexterity66", "attack7", "attack10", "attack11", "dexterity65_",
+        "immobilisation1", "immobilisation4", "immobilisation5", "immobilisation6", "strength87", "dexterity64", "attributes19",
+        "attributes20-", "attributes37", "companions58", "companions59", "companions54", "dexterity75", "dexterity76", "attributes8_",
+        "dexterity77", "attack_speed42", "attack_speed45", "attack_speed43", "attack_speed35", "attack_speed9", "attack_speed22",
+        "attack_speed24", "attack_speed20", "azmerianimals32", "azmerianimals37", "azmerianimals68", "dexterity80", "azmerianimals61",
+        "azmerianimals67", "attributes9", "dexterity81", "dexterity82_", "movement_speed5", "movement_speed4", "movement_speed9",
+        "attributes47", "bleed54", "bleed56", "bleed57", "bleed58", "attributes43", "azmerianimals28", "azmerianimals29",
+        "azmerianimals30", "dexterity55", "dexterity54", "attack6", "attack2", "attack5", "dexterity12_", "elemental_attacks6",
+        "elemental_attacks8", "attributes36", "dexterity34", "elemental28", "elemental25", "elemental18", "elemental32", "elemental16",
+        "elemental26", "elemental27", "dexterity40", "frenzy_charges2", "frenzy_charges1", "frenzy_charges7_",
+        }),
+    },
+}
+
 return Data

@@ -17,6 +17,7 @@ local ARRIVE_MS = 3000
 local ROWS_MS = 1500
 local BUSY_MS, IDLE_MS = 250, 1000
 local LEARN_MS = 10000
+local CLASS_MS = 1000
 local IMPORT_KEY, INDEX_KEY = "leveling_builds", "leveling_stash"
 local TWO_HANDED = { ["Two Hand Sword"] = true, ["Two Hand Axe"] = true, ["Two Hand Mace"] = true, Staff = true, Warstaff = true, Bow = true, Crossbow = true }
 local PARTNER = { Weapon1 = "Offhand1", Weapon2 = "Offhand2" }
@@ -51,6 +52,7 @@ local index = nil
 local run = nil
 local view = { at = -math.huge }
 local told = {}
+local mine = { at = -math.huge, class = nil }
 
 local function fresh()
     return { blocked = {}, tries = {}, refused = {}, wait = nil, plan_at = -math.huge, passive_at = -math.huge, safe_at = -math.huge, area = nil, visit = nil, town_level = nil }
@@ -82,14 +84,45 @@ function L.names()
     return out
 end
 
-function L.guide()
-    local want = cfg().guide_name
-    for _, list in ipairs({ Data, builds() }) do
-        for _, g in ipairs(list) do
-            if g.name == want then return g end
-        end
+local function my_class()
+    local now = core.get_update_time()
+    if now - mine.at >= CLASS_MS or now < mine.at then
+        local ok, c = pcall(core.passives.get_class)
+        mine.at, mine.class = now, ok and type(c) == "table" and c.class or nil
     end
-    return Data[1]
+    return mine.class
+end
+
+local function for_class(named)
+    local class = my_class()
+    if not class or named.class == class then return named end
+    for _, g in ipairs(Data) do
+        if g.class == class then return g end
+    end
+    if Tree.same_start(class, named.class) then return named end
+    for _, g in ipairs(Data) do
+        if Tree.same_start(class, g.class) then return g end
+    end
+    return named
+end
+
+function L.guide()
+    local c = cfg()
+    for _, g in ipairs(builds()) do
+        if g.name == c.guide_name then return g end
+    end
+    local named = Data[1]
+    for _, g in ipairs(Data) do
+        if g.name == c.guide_name then named = g end
+    end
+    return c.guide_picked and named or for_class(named)
+end
+
+function L.choose(name)
+    local c = cfg()
+    c.guide_name, c.guide_picked = name, true
+    L.reread()
+    Store.touch()
 end
 
 function L.is_imported(g)
@@ -338,6 +371,7 @@ function L.plan_gear(guide, stats, bag, stash)
                                     local why = missing(requirement(row, pool[1]), stats)
                                     if why then
                                         note.why = note.why or ((g.class and row.name or g.name) .. " needs " .. why)
+                                        if g.name == note.want then note.waits = note.waits or "wait_" .. pool[1] end
                                     else
                                         best = score
                                         found = { kind = "equip", slot = slot.id, row = row, where = pool[1], name = g.class and row.name or g.name }
@@ -361,7 +395,7 @@ function L.plan_gear(guide, stats, bag, stash)
                     end
                 end
             end
-            note.state = note.state or (note.want and "missing" or "later")
+            note.state = note.state or note.waits or (note.want and "missing" or "later")
         end
     end
     return ops, notes
@@ -1182,7 +1216,7 @@ local function step(ctx)
     local stats = stats_of(ctx.me)
     local bag = core.inventory.get_items("main") or {}
     local okC, class = pcall(core.passives.get_class)
-    if c.guide_passives then
+    if c.guide_passives and okC and class and class.class == mine.class then
         local note = do_passive(ctx, guide, stats, bag, okC and class and class.class)
         if note then return note end
     end
@@ -1376,7 +1410,7 @@ function L.remove(guide)
     if not k then return end
     table.remove(builds(), k)
     core.storage.set(IMPORT_KEY, builds())
-    cfg().guide_name = Data[1].name
+    cfg().guide_name, cfg().guide_picked = Data[1].name, nil
     Store.touch()
     view.at = -math.huge
 end
