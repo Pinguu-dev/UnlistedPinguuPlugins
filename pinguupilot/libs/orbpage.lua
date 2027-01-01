@@ -113,6 +113,13 @@ function O.draw(theme, ctx)
             kit.space(4)
             local changed, stop = kit.slider("Stop before the mouse", s.orb_stop:get(), 0, STOP_MAX, { default = s.orb_stop:default() })
             if changed then s.orb_stop:set(math.floor(stop + 0.5)) end
+            W.setting_toggle(s.orb_shroud, "Travel with Shroud", ctx.has_shroud and not ctx.has_shroud() and "This character does not have Shroud" or "Dashes whenever Shroud is ready, walks in between")
+            kit.reveal("orb_shroud_to", s.orb_shroud:get() == true, function()
+                kit.field("Dash towards", function()
+                    local ch, i = kit.segmented("orb_shroud_to", { "My mouse", "Nearest enemy" }, s.orb_shroud_to:get() + 1)
+                    if ch then s.orb_shroud_to:set(i - 1) end
+                end, { detail = s.orb_shroud_to:get() == 1 and "To the mouse when no enemy is around" or nil })
+            end)
             W.setting_toggle(s.orb_roll, "Keep dodge rolling", "Rolls whenever a roll is ready")
             kit.reveal("orb_roll_to", s.orb_roll:get() == true, function()
                 kit.field("Roll towards", function()

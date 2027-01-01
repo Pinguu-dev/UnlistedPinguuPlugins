@@ -57,6 +57,7 @@ K.WEIGHTS = {
 
 local LINE_MS, RETRY_MS, UNREAD_MS = 5000, 500, 10000
 local EMPTY_MS = 3000
+local MAX_TRIES = 3
 
 local line = { at = -math.huge, nodes = {}, wait = LINE_MS }
 
@@ -95,8 +96,23 @@ function K.line(now)
     return line.nodes, line.read == true or now - line.first > UNREAD_MS
 end
 
+local tries = {}
+
 function K.reread()
-    line.at = -math.huge
+    line.at, line.empty, tries = -math.huge, nil, {}
+end
+
+function K.known()
+    return line.read == true
+end
+
+function K.tried(node)
+    local key = node.x .. "," .. node.y
+    tries[key] = (tries[key] or 0) + 1
+end
+
+function K.again(node)
+    return (tries[node.x .. "," .. node.y] or 0) < MAX_TRIES
 end
 
 function K.over(now)
@@ -106,10 +122,11 @@ function K.over(now)
         return not ready and "wait" or false
     end
     if not line.empty then
-        line.empty = now
-        K.reread()
+        line.at, line.empty = -math.huge, now
     end
-    return now - line.empty < EMPTY_MS and "wait" or true
+    if now - line.empty < EMPTY_MS then return "wait" end
+    tries = {}
+    return true
 end
 
 local MAP_KEY = "king_map"

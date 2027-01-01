@@ -1,6 +1,7 @@
 local Rules = require("bot.rules")
 local Items = require("bot.items")
 local Store = require("bot.store")
+local King = require("bot.king")
 local Stash = require("bot.modules.stash")
 
 local M = {
@@ -156,7 +157,7 @@ local function matching_rules(mc, row)
 end
 
 local function listing_config(mc, row, stash_tab_name)
-    if stackable(row) then return nil end
+    if stackable(row) or King.keeps(row) then return nil end
     local m = matching_rules(mc, row)
     if not m then return nil end
     return select_config(m, function(rule)

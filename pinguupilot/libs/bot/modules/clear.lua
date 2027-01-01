@@ -25,7 +25,7 @@ local BASE = 100
 local TILE = 23
 local EXPLORE_RADIUS = 6
 local REQUEST_MS = 300
-local NEARBY_MS = 500
+local NEARBY_MS = 250
 local ENTITY_SCAN_MS = 1000
 local GONE_RADIUS = 25
 local ICON_IGNORE_RADIUS = 20
@@ -40,6 +40,20 @@ local PARK_RANGE = 80
 local TILE_RADIUS = {
     ["Metadata/Terrain/Maps/Backwash/Tiles/BackWashBossPool_01.tdt"] = 1,
 }
+
+local SUB_ARENA = "/expedition/subarea_"
+
+function M.side_arena(area_id, path)
+    return tostring(area_id):find("ExpeditionSubArea_", 1, true) ~= 1 and tostring(path or ""):lower():find(SUB_ARENA, 1, true) ~= nil
+end
+
+local function boss_spots(ctx, spots)
+    local out = {}
+    for _, s in ipairs(spots or {}) do
+        if not M.side_arena(ctx.area:get_id(), s.room) then out[#out + 1] = s end
+    end
+    return out
+end
 
 local BOSS_HINT_TILES = {
     MapCanyon = "Metadata/Terrain/Interlude/Part2/Gates/AreaTransitions/GatesEnd_01.tdt",
@@ -144,7 +158,7 @@ local function tile_rows(ctx)
                     if path == hint_path then st.hint_tiles[#st.hint_tiles + 1] = i end
                 else
                     local low = path:lower()
-                    if low:find("arena", 1, true) or low:find("boss", 1, true) then st.hint_tiles[#st.hint_tiles + 1] = i end
+                    if (low:find("arena", 1, true) or low:find("boss", 1, true)) and not M.side_arena(ctx.area:get_id(), path) then st.hint_tiles[#st.hint_tiles + 1] = i end
                 end
             end
         end
@@ -340,7 +354,7 @@ local function scan_boss(ctx)
         Trace.log("clear get_boss")
         info = ctx.area:get_boss()
         if info then
-            st.boss = { spots = info.spots or {}, ids = {}, names = {}, dead = false }
+            st.boss = { spots = boss_spots(ctx, info.spots), ids = {}, names = {}, dead = false }
             for _, m in ipairs(info.monsters or {}) do st.boss.names[#st.boss.names + 1] = m.name end
         end
     end
@@ -520,6 +534,52 @@ local function request_nearby(ctx, c)
     end
     st.req.nearby = out
     return out
+end
+
+local BACK_HIT_MS, BACK_HIT_RANGE, BACK_RANGE = 4000, 40, 22
+local BACK_CLOSE, BACK_CROWD = 15, 3
+local BACK_STUCK_MS, BACK_REST_MS = 15000, 6000
+local BACK_WORTH = 100
+
+local function in_boss_fight(ctx)
+    local cur = ctx.tasks.current
+    if not cur or not cur.boss or cur.kind ~= "fight" then return false end
+    return cur.cell == nil or Move.dist(ctx.pos, cur.cell) < 60
+end
+
+local function fight_back(ctx, c)
+    local back = st.back or { seen = {} }
+    st.back = back
+    local ritual = ctx.bot.by_id and ctx.bot.by_id.ritual
+    if c.fight_back == false or c.kill_nearby or in_boss_fight(ctx) or ritual and ritual.engaged() or ctx.now < (back.rest or 0) then
+        back.on = nil
+        return {}
+    end
+    local hit = ctx.now - ctx.bot.hit_at() < BACK_HIT_MS
+    local rows = request_nearby(ctx, { nearby_distance = (hit or back.on) and BACK_HIT_RANGE or BACK_RANGE, mob_limit = c.mob_limit })
+    local close, seen = 0, {}
+    for _, r in ipairs(rows) do
+        seen[r.id] = true
+        if Move.dist(ctx.pos, r.cell) <= BACK_CLOSE then close += 1 end
+    end
+    for id in pairs(back.seen) do
+        if not seen[id] then back.moved = ctx.now end
+    end
+    back.seen = seen
+    if #rows == 0 then
+        back.on = nil
+        return rows
+    end
+    if not back.on then
+        if not hit and close < BACK_CROWD then return {} end
+        back.on, back.moved = ctx.now, ctx.now
+        core.log("Bot: " .. (hit and "attacked" or "surrounded") .. " on the way, fighting " .. #rows .. " enemies first")
+    elseif ctx.now - back.moved > BACK_STUCK_MS then
+        back.on, back.rest = nil, ctx.now + BACK_REST_MS
+        core.log("Bot: nothing dies here, going on")
+        return {}
+    end
+    return rows
 end
 
 local EXPLORE_KEEP_MS = 45000
@@ -824,7 +884,7 @@ function M.debug(ctx)
 end
 
 local BOSS_WAIT_CELLS = 60
-local BEFORE_BOSS = { "ritual", "abyss" }
+local BEFORE_BOSS = { "ritual", "abyss", "specials" }
 local BOSS_LANE = 1e8
 local LANE_CELLS = 40
 local AIDS = { doors = true, transitions = true, loot = true, specials = true }
@@ -917,7 +977,8 @@ function M.propose(ctx, out)
     st.boss_first = ritual ~= nil and ritual.waits_for_boss(ctx)
     local hunting = st.boss_first and not ritual.engaged()
     local lane = hunting and BOSS_LANE or 1
-    if c.kill_nearby then request_nearby(ctx, c) else st.req.nearby = {} end
+    local back = fight_back(ctx, c)
+    if c.kill_nearby then request_nearby(ctx, c) else st.req.nearby = back end
     local reached = st.req.explore and st.tiles_done and st.tiles_done[st.req.explore.id]
     if reached or ctx.now - st.req_at >= REQUEST_MS then
         st.req_at = ctx.now
@@ -961,6 +1022,11 @@ function M.propose(ctx, out)
     end
     for _, r in ipairs(st.req.completion) do
         if not (boss_waits and r.boss and r.cell and Move.dist(ctx.pos, r.cell) > BOSS_WAIT_CELLS) then add(r, "clear_boss", lane) end
+    end
+    for _, r in ipairs(bar_fight and {} or back) do
+        local n = #out
+        add(r, "clear_nearby", lane * BACK_WORTH)
+        if #out > n then out[#out].interrupt = true end
     end
     if hunting then
         for _, r in ipairs(st.req.nearby) do

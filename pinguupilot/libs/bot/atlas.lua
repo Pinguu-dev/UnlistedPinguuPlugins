@@ -144,6 +144,7 @@ local function startable(mc, n, tier, blacklist, is_dest)
 end
 
 local function search(nodes, mc, tier, blacklist, is_dest)
+    local function shut(n, s) return s.completed or s.failed and not (mc.again and mc.again(n)) end
     local by_id = {}
     for _, n in ipairs(nodes) do by_id[n.id] = n end
     local attempted_cost = mc.attempted_cost or 1.5
@@ -166,11 +167,11 @@ local function search(nodes, mc, tier, blacklist, is_dest)
             done[id] = true
             local n = by_id[id]
             local s = n and n.state or {}
-            if n and not s.completed and not s.failed and s.unlock_met ~= false and passable(mc, n, is_dest) then
+            if n and not shut(n, s) and s.unlock_met ~= false and passable(mc, n, is_dest) then
                 for _, c in ipairs(n.connections or {}) do
                     local m = by_id[c]
                     local ms = m and m.state or {}
-                    if m and not done[c] and not ms.completed and not ms.failed and not blacklist[c] and (A.allowed(mc, m) or is_dest(m)) then
+                    if m and not done[c] and not shut(m, ms) and not blacklist[c] and (A.allowed(mc, m) or is_dest(m)) then
                         local nd = dist[id] + cost(m)
                         if nd < (dist[c] or math.huge) then
                             dist[c] = nd
@@ -756,20 +757,39 @@ local function king_load(nodes, missing, lost, now)
         end
         if asked then return true end
     end
-    return (lost or #missing > 0) and sweep(nodes, now)
+    if #lost > 0 and now - hunt.start < limits.load_ms then
+        if load_pending(count, now) then return true end
+        local have = {}
+        for _, n in ipairs(nodes) do have[math.floor(n.x / BLOCK) .. "," .. math.floor(n.y / BLOCK)] = true end
+        for _, e in ipairs(lost) do
+            for dx = -1, 1 do
+                for dy = -1, 1 do
+                    local x, y = math.floor(e.x / BLOCK) + dx, math.floor(e.y / BLOCK) + dy
+                    local key = "block " .. x .. "," .. y
+                    if not have[x .. "," .. y] and not hunt.tries[key] then
+                        hunt.tries[key] = 1
+                        if request_tile(x * BLOCK + BLOCK / 2, y * BLOCK + BLOCK / 2, count, now) then return true end
+                    end
+                end
+            end
+        end
+    end
+    return (#lost > 0 or #missing > 0) and sweep(nodes, now)
 end
 
 local function king_blocked(line, here, tier, blacklist)
-    local open, over = nil, true
+    local open, over, dead = nil, true, false
     for i in ipairs(line) do
         local n = here[i]
         local s = n and n.state or {}
-        if not s.completed and not s.failed and not (n and blacklist[n.id]) then over = false end
+        dead = dead or n ~= nil and not s.completed and (blacklist[n.id] == true or s.failed and not King.again(n))
+        local waits = s.in_progress or n and (n.required_tier or 0) > tier
+        if not s.completed and (waits or not dead and not s.failed) then over = false end
     end
     for i in ipairs(line) do
         local n = here[i]
         local s = n and n.state or {}
-        if not s.completed and not s.failed then
+        if not s.completed and not (s.failed and not King.again(n)) then
             local name = n and (n.area_name or n.area) or ("map " .. i)
             if s.in_progress then
                 open = name .. " is open right now"
@@ -794,7 +814,7 @@ local function king_line(mc, nodes, tier, blacklist, now)
     tiles.king.seen = now
     local line, ready = King.line(now)
     if #line == 0 and not ready then return nil, "reading the path of the Head of the King", "wait" end
-    if #line == 0 then return nil, KING_DONE, King.auto() and "attach" or nil end
+    if #line == 0 then return nil, KING_DONE, King.auto() and King.known() and "attach" or nil end
     local place, here, at = {}, {}, {}
     for i, e in ipairs(line) do
         place[e.x] = place[e.x] or {}
@@ -806,9 +826,9 @@ local function king_line(mc, nodes, tier, blacklist, now)
     end
     local function dest(n)
         local s = n.state or {}
-        return at[n.id] ~= nil and not s.completed and not s.failed and not s.in_progress and not blacklist[n.id] and (n.required_tier or 0) <= tier
+        return at[n.id] ~= nil and not s.completed and (not s.failed or King.again(n)) and not s.in_progress and not blacklist[n.id] and (n.required_tier or 0) <= tier
     end
-    local dist, origin, by_id = search(nodes, setmetatable({ dest_start = true }, { __index = mc }), tier, blacklist, dest)
+    local dist, origin, by_id = search(nodes, setmetatable({ dest_start = true, again = King.again }, { __index = mc }), tier, blacklist, dest)
     local function best_of(attempted)
         local best, weight, steps = nil, -1, math.huge
         for i, e in ipairs(line) do
@@ -823,14 +843,14 @@ local function king_line(mc, nodes, tier, blacklist, now)
         return best, weight
     end
     local best, weight = best_of(false)
-    local missing, lost = {}, false
+    local missing, lost = {}, {}
     for i, e in ipairs(line) do
         if King.weight(e) > weight then
             local n = here[i]
             if not n then
                 missing[#missing + 1] = e
             elseif dest(n) and not dist[n.id] then
-                lost = true
+                lost[#lost + 1] = e
             end
         end
     end
@@ -838,7 +858,19 @@ local function king_line(mc, nodes, tier, blacklist, now)
     best = best or best_of(true)
     if not best then
         local why, mode = king_blocked(line, here, tier, blacklist)
-        return nil, why, mode
+        if mode or not King.auto() then return nil, why, mode end
+        core.log("Bot: " .. why)
+        local near, nd = nil, math.huge
+        for _, n in ipairs(nodes) do
+            if runnable(mc, n, tier, blacklist) and not at[n.id] and not (n.state or {}).attempted then
+                for i, e in ipairs(line) do
+                    local d = (here[i] == nil or dest(here[i])) and (n.x - e.x) ^ 2 + (n.y - e.y) ^ 2 or math.huge
+                    if d < nd then near, nd = n, d end
+                end
+            end
+        end
+        if near then return near, King.NAME .. ": going closer to the path, " .. why, A.is_ritual(near) and "ritual" or "transit" end
+        return nil, why
     end
     local function title(i)
         local n = here[i]
@@ -860,6 +892,7 @@ end
 
 local function king(mc, nodes, tier, blacklist, now)
     local node, why, mode = king_line(mc, nodes, tier, blacklist, now)
+    A.king_note = not node and mode == nil and why ~= KING_DONE and why or nil
     if node or mode then return node, why, mode end
     if King.settings().only_path == true and not King.auto() then return nil, why, "stop" end
     return ritual_maps(mc, nodes, tier, blacklist, now, King.NAME, King.NAME .. ", Ritual map")

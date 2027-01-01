@@ -30,6 +30,7 @@ local KEEP_COST = 0.06
 local IMMINENT_S = 0.25
 local AHEAD = 60
 local TOL, TOL_MIN, TOL_WAIT, TOL_WAIT_MAX = 0.08, 0.025, 0.12, 0.6
+local TOL_SETUP = 0.3
 local ROLL_WORTH, ROLL_WORTH_LOW = 0.1, 0.04
 local BLINK_JUMP, BLINK_WORTH = 0.35, 0.16
 local MIN_SLACK = 0.12
@@ -149,11 +150,13 @@ end
 local function monsters(ctx, cfg, list)
     local share = E.share or 1
     local crowd = {}
+    local melee = ctx.pilot.melee ~= nil and ctx.pilot.melee()
+    if melee and (cfg.white or cfg.magic or cfg.rare or cfg.unique) then once("melee", "Bot: your skills hit in melee only, not keeping a distance from the monsters") end
     for _, m in ipairs(require("snapshot").threats({ range = 60, limit = 40 }) or {}) do
         if m.x and m.y and (m.health_percent == nil or m.health_percent > 0) then
             local r = m.boss and "unique" or RARITY[m.rarity or ""] or "white"
             local far = cfg[r] == true and (tonumber(cfg["distance_" .. r]) or tonumber(cfg.distance) or 25) or 0
-            if far > 0 then
+            if far > 0 and not melee then
                 crowd[#crowd + 1] = { x = m.x, y = m.y, near = far, weight = 0.1, keep = true }
             else
                 crowd[#crowd + 1] = { x = m.x, y = m.y, near = 16, weight = share < LOW_LIFE and 0.05 or 0.012 }
@@ -485,6 +488,9 @@ function E.tick(ctx, v)
         waiting_since = waiting_since or ctx.now
         local over = (ctx.now - waiting_since) / 1000 - (tonumber(cfg.strike_every) or 2)
         if over > 0 then tol += math.min(TOL_WAIT_MAX, TOL_WAIT * (1 + over)) * E.share end
+    end
+    if ctx.pilot.setup ~= nil and ctx.pilot.setup() then
+        tol += TOL_SETUP * E.share
     end
     E.view = { at = ctx.now, w = w, threats = threats, tol = tol }
     if not (goal and goal.target) then waiting_since = nil end

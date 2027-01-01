@@ -228,7 +228,7 @@ local function frontier(ctx)
     return st.frontier
 end
 
-local CUT_OFF_MS = 4000
+local CUT_OFF_MS = 15000
 local PENDING_MS = 5000
 local BOSS_TIME_MS = 120000
 
@@ -423,6 +423,19 @@ local function propose(ctx, out)
         end
     end
 
+    if nothing_left and total and total > (completed or 0) and not st.second_look then
+        st.second_look, st.cut_off_at, nothing_left = true, nil, false
+        st.ignored, st.given_up, st.reach = {}, {}, {}
+        Tasks.reopen()
+        for k in pairs(ctx.tasks.blacklist) do
+            if tostring(k):find("^ritual:") then
+                ctx.tasks.blacklist[k] = nil
+                if ctx.tasks.failed then ctx.tasks.failed[k] = nil end
+            end
+        end
+        st.pending_at = ctx.now
+        core.log("Bot: " .. (total - (completed or 0)) .. " Ritual altar(s) left, trying them once more before leaving")
+    end
     st.all_tried = nothing_left
     if nothing_left and (total or 0) > 0 and not st.shopped then
         local shop = M.spendable_altar(ctx.pos)
@@ -468,6 +481,30 @@ function M.propose(ctx, out)
     update_summary(ctx)
 end
 
+local function near_only(e)
+    local ok, mods = pcall(e.get_mods, e)
+    for _, m in ipairs(ok and type(mods) == "table" and mods or {}) do
+        if m.id == "MonsterProximalTangibility1" or m.name == "MonsterProximalTangibility1" then return true end
+    end
+    return false
+end
+
+function M.hittable(ctx, r)
+    local e = r.entity or core.object_manager.get_entity(r.id)
+    if not e then return true end
+    local ok, immune = pcall(e.cannot_be_damaged, e)
+    if not ok or immune ~= true then return true end
+    st.near_only = st.near_only or {}
+    if st.near_only[r.id] == nil then
+        st.near_only[r.id] = near_only(e)
+        if not st.near_only[r.id] then
+            local path = tostring(e:get_path() or "")
+            ctx.log_once("ritual immune " .. path, "Bot: ritual: " .. path .. " cannot be damaged right now, going for the others")
+        end
+    end
+    return st.near_only[r.id]
+end
+
 local function threats_near(ctx, loc, radius)
     local range = Move.dist(ctx.pos, loc) + radius + 10
     local list = require("snapshot").threats({ range = math.min(range, 250), limit = 60 }) or {}
@@ -482,7 +519,7 @@ local function threats_near(ctx, loc, radius)
                 local path = r.entity and tostring(r.entity:get_path() or "") or ""
                 ok = path:find("RatTornado", 1, true) == nil and r.minion ~= true
             end
-            if ok then out[#out + 1] = { id = r.id, x = r.x, y = r.y, d = r.distance or Move.dist(ctx.pos, p) } end
+            if ok and M.hittable(ctx, r) then out[#out + 1] = { id = r.id, x = r.x, y = r.y, d = r.distance or Move.dist(ctx.pos, p) } end
         end
     end
     return out
@@ -508,6 +545,8 @@ local function aoife()
     end
     return nil
 end
+
+local AT_ALTAR, UNKNOWN_MS = 20, 5000
 
 local function clear_ritual(task, ctx)
     local s = task.state
@@ -581,7 +620,15 @@ local function clear_ritual(task, ctx)
         return "running", "clearing mobs around Ritual altar"
     end
     if held and not s.hold_until then s.hold_until = ctx.now + AOIFE_HOLD_MS end
+    if not rec and Move.dist(ctx.pos, loc) > AT_ALTAR then
+        s.unknown_at = nil
+        local res, why = Move.to(ctx, loc, task.key .. ":near", { near = AT_ALTAR - 5 })
+        if res == "fail" then return "fail", why end
+        return "running", "moving to Ritual altar"
+    end
     if not rec and (not held or ctx.now > (s.hold_until or 0)) then
+        s.unknown_at = s.unknown_at or ctx.now
+        if ctx.now - s.unknown_at < UNKNOWN_MS then return "running", "waiting for the Ritual altar" end
         local k = loc_key(loc)
         if not st.ignored[k] then
             core.log("Bot: ignoring unactivatable Ritual altar " .. k)
@@ -1004,6 +1051,28 @@ local function finish_shop(ctx, note)
     return "done", note
 end
 
+local SHOP_CLEAR_MS = 20000
+
+function M.shop_guard(ctx, s, p)
+    if s.cleared then return nil end
+    for _, r in ipairs(require("snapshot").threats({ range = 150, limit = 30 }) or {}) do
+        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) and ctx.bot.filter(r) and Move.dist({ x = r.x, y = r.y }, p) < 100 then
+            local m = core.object_manager.get_entity(r.id)
+            local okD, immune = false, nil
+            if m then okD, immune = pcall(m.cannot_be_damaged, m) end
+            local okR, ray = pcall(core.nav.raycast, { x = r.x, y = r.y }, p, { layer = "sight" })
+            if not (okD and immune == true) and not (okR and type(ray) == "table" and ray.blocked == true) then
+                s.clear_at = s.clear_at or ctx.now
+                if ctx.now - s.clear_at < SHOP_CLEAR_MS then return r end
+                s.cleared = true
+                core.log("Bot: ritual: enemies near the altar do not die, buying the favours anyway")
+                return nil
+            end
+        end
+    end
+    return nil
+end
+
 local function shop(task, ctx)
     local mc = ctx.mcfg(M.id)
     local s = task.state
@@ -1021,15 +1090,11 @@ local function shop(task, ctx)
     if not e then return "fail", "altar gone" end
     local p = e:get_position()
     if p then
-        for _, r in ipairs(require("snapshot").threats({ range = 150, limit = 30 }) or {}) do
-            if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not ctx.bot.is_ignored(r.id) and Move.dist({ x = r.x, y = r.y }, p) < 100 then
-                local okR, ray = pcall(core.nav.raycast, { x = r.x, y = r.y }, p, { layer = "sight" })
-                if not (okR and type(ray) == "table" and ray.blocked == true) then
-                    ctx.act.close_panels(ctx.now)
-                    Move.to(ctx, { x = r.x, y = r.y }, task.key .. ":clear:" .. tostring(r.id), { near = math.max(4, ctx.pilot.reach() * 0.6) })
-                    return "running", "clearing mobs around the altar"
-                end
-            end
+        local r = M.shop_guard(ctx, s, p)
+        if r then
+            ctx.act.close_panels(ctx.now)
+            Move.to(ctx, { x = r.x, y = r.y }, task.key .. ":clear:" .. tostring(r.id), { near = math.max(4, ctx.pilot.reach() * 0.6) })
+            return "running", "clearing mobs around the altar"
         end
     end
     local okF, fav = pcall(core.league.ritual.get_favours)

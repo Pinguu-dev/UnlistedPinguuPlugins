@@ -211,7 +211,7 @@ end
 local function give_up(why)
     local found = #(st.best.have or {})
     if R.auto and not st.settle and found > 0 and King.settings().rite_best ~= false then
-        st.settle, st.tried, st.seen, st.again, R.rounds = found, {}, {}, nil, 0
+        st.settle, st.tried, st.seen, st.again, st.passed, R.rounds = found, {}, {}, nil, nil, 0
         core.log("Rite: " .. why .. ", now taking a path with " .. found .. " of the bonuses")
         go("close", core.get_update_time())
         return
@@ -230,8 +230,9 @@ function PHASES.start(now)
     local node = next_start(sel)
     if not node then
         if next(st.tried) == nil then return R.stop("No map can be picked") end
+        if (st.passed or 0) == R.rounds then return R.stop("No map can be picked: " .. tostring(st.refused)) end
         core.log("Rite: every start map was tried, starting over")
-        st.tried, st.again = {}, true
+        st.tried, st.again, st.passed = {}, true, R.rounds
         return
     end
     st.node, st.texts, st.route = node, {}, { { x = node.x, y = node.y, name = node.name } }
@@ -320,9 +321,10 @@ function PHASES.confirm(now)
         if now - st.since < SHOW_MS then return end
         local old = core.endgame.get_ritual_line()
         st.before = signature(old and old.nodes or {})
+        local had = heads()
         local r, why = core.endgame.pick_selection_node(st.last)
         if r and r.sent then
-            st.sent, st.since, st.heads, st.opcode = true, now, heads(), r.opcode
+            st.sent, st.since, st.heads, st.opcode = true, now, had, r.opcode
             say("Sent the path, waiting for the game")
         elseif now - st.since > SHOW_MS + PRESS_MS then
             R.stop("Found " .. st.have .. ", but the last map was refused: " .. tostring(why) .. ". Click it yourself")
@@ -343,8 +345,12 @@ function PHASES.confirm(now)
         return R.stop("Your path is set after " .. R.rounds .. " tries: " .. st.have)
     end
     if now - st.since > WAIT_MS then
-        local left = heads()
-        return R.stop("The path was sent, but the game shows none. " .. (left < st.heads and "The head is used" or "The head is still in your bag"))
+        if heads() < st.heads then
+            King.reread()
+            R.result = true
+            return R.stop("The path was sent and the head is used")
+        end
+        return R.stop("The path was sent, but the game shows none. The head is still in your bag")
     end
     if now - (st.pressed or st.since) < PRESS_MS then return end
     if not st.full then

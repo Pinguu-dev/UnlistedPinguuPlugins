@@ -77,6 +77,24 @@ local STORY_TOWN_MS = 60000
 local GUIDE_TOWN_MS = 180000
 local FROZEN_MS = 45000
 local WAKE_KEY = 0x20
+local WAKE_TRIES, WAKE_SHOW_MS = 3, 700
+
+local function wake_unfocused(now)
+    local wake = Bot.wake
+    if wake.tries >= WAKE_TRIES or core.get_stage() ~= core.stage.IN_GAME then return end
+    if wake.tries == 0 then
+        local dialog, open = core.npc.get_dialog(), {}
+        for _, panel in ipairs({ "dialog", "confirmation", "reward", "world_map", "social", "options", "chat" }) do
+            local ok, shown = pcall(core.game_ui.is_open, panel)
+            if ok and shown == true then open[#open + 1] = panel end
+        end
+        core.log("Bot: paused without a window: talking to " .. tostring(dialog and dialog.name) .. ", open " .. table.concat(open, ", "))
+    end
+    wake.tries += 1
+    local ok, sent, why = pcall(core.game_ui.open, "inventory", { direct = true })
+    core.log("Bot: the game is in the background, waking it with the inventory: " .. (ok and sent and "sent" or tostring(ok and why or sent)))
+    if ok and sent then wake.shown_at = now end
+end
 local STORY_RELOGS = 5
 local AREA_CLOSE_MS = 960000
 local PLAYER_PANELS = { "inventory", "passive_tree", "character", "skill_panel", "skill_gem_craft", "support_gem_craft", "spirit_gem_craft" }
@@ -97,7 +115,7 @@ Store.register("", {
     clearing = {
         time_limit = 10, require_completed = true, explore_pct = 0, kill_bosses = true, kill_rares = true,
         kill_nearby = true, nearby_distance = 35, mob_limit = 0, max_deaths = 3, leave_when_full = true, town_when_full = true, wake_radius = 30,
-        fight_distance = 10, fight_max = 60, circle = true, objectives_only = false,
+        fight_distance = 10, fight_max = 60, circle = true, objectives_only = false, fight_back = true,
     },
     overlay = { enabled = true, style = "full", way = true, dangers = true, dodge = true, compass = true },
     evade = {
@@ -107,7 +125,7 @@ Store.register("", {
         attacks = true, delayed = true, react = 1, attack_white = false, attack_magic = false, attack_rare = true, attack_unique = true,
         boss_patterns = true, effect_patterns = true, sanctum_patterns = true, ultimatum_patterns = true,
         void_fog = true, void_fog_high = false, void_fog_radius = 50,
-        strike = true, strike_every = 2, dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, roll_travel = false,
+        strike = true, strike_every = 2, dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, shroud_travel = true,
         sprint_travel = false, sprint_range = 80, hard_hits = true, siphon = true,
     },
     ignore = { timer = 10, threshold = 0, white = true, magic = true, rare = false, unique = false },
@@ -442,6 +460,8 @@ function survive.record(ctx, v)
             if okK and kind ~= "item" and kind ~= "player" then
                 local ok, path = pcall(e.get_path, e)
                 local name = ok and tostring(path):match("([^/]+)$") or "?"
+                local at = name:find("marker", 1, true) and select(2, pcall(e.get_position, e))
+                if type(at) == "table" then name = string.format("%s at %.0f cells", name, Move.dist(at, ctx.pos)) end
                 near[name] = (near[name] or 0) + 1
             end
         end
@@ -480,6 +500,8 @@ local RETREAT_CELLS = 28
 local RETREAT_WAYS = 12
 local PUSH_STUCK_MS = 250
 local PUSH_HOLD_MS = 250
+local BOXED_CELLS = 8
+local BOXED_MS = 400
 local FLEE_HOLD_MS = 3000
 
 local function crowd(rows, x, y)
@@ -512,7 +534,22 @@ local function retreat_cell(ctx)
 end
 
 function survive.push(ctx, cell, hold)
-    if hold then Bot.retreat_until = ctx.now + PUSH_HOLD_MS end
+    local b = survive.boxed
+    if not b or ctx.now - b.seen > 500 or Move.dist(b, ctx.pos) > BOXED_CELLS then
+        b = { x = ctx.pos.x, y = ctx.pos.y, at = ctx.now }
+        survive.boxed = b
+    end
+    b.seen = ctx.now
+    if hold and ctx.now - b.at < BOXED_MS then
+        Bot.retreat_until = ctx.now + PUSH_HOLD_MS
+    elseif hold then
+        Bot.retreat_until = nil
+        if not b.told then
+            b.told = true
+            core.log("Bot: boxed in while getting away, fighting the way free")
+        end
+    end
+    if Bot.pilot.dash_along and Store.cfg().evade.shroud_travel ~= false and Engine.clear_way(cell) then Bot.pilot.dash_along({ cell }, ctx.now) end
     local p = survive.pushed
     if not p or ctx.now - p.seen > 500 or Move.dist(p, ctx.pos) > 2 then
         survive.pushed = { x = ctx.pos.x, y = ctx.pos.y, at = ctx.now, seen = ctx.now }
@@ -1309,7 +1346,7 @@ local function exit_map(ctx, reason)
     end
     if portal then
         exit_state.blocked_since = nil
-        local st = Act.interact(ctx, portal, "exit_portal")
+        local st = Act.interact(ctx, portal, "exit_portal", { retry_ms = Act.PORTAL_RETRY_MS })
         Bot.status = "leaving: " .. reason .. " (" .. st .. ")"
         return
     end
@@ -1420,7 +1457,7 @@ local function map_tick(ctx)
     end
     if loot_waiting then
         Bot.map.waiting_at = ctx.now
-    elseif reason == "map done" and Bot.map.waiting_at and ctx.now - Bot.map.waiting_at < 2500 then
+    elseif reason == "map done" and Bot.map.waiting_at and ctx.now - Bot.map.waiting_at < 1000 then
         reason = nil
     end
     local hostile = reason ~= nil and reason ~= Bot.by_id.story.STUCK_REASON and reason ~= "too many deaths" and reason ~= "time limit (emergency)" and (enemies_near(CLEAR_BEFORE_PORTAL) > 0 or ritual_running())
@@ -1707,7 +1744,12 @@ function Bot.stop(reason, over)
 end
 
 function Bot.toggle()
-    if Bot.running then Bot.stop("hotkey") else Bot.start() end
+    if Bot.running then
+        Bot.stop("hotkey")
+    else
+        Bot.start()
+        require("bot.leveling").started()
+    end
 end
 
 local key_prev = false
@@ -1758,7 +1800,20 @@ function Bot.tick(now)
         Bot.status = "Head of the King: " .. tostring(Rite.note)
         return
     end
-    if not input.game_paused then Bot.paused_since = nil end
+    if not input.game_paused then
+        Bot.paused_since = nil
+        if Bot.wake and Bot.wake.tries > 0 and not Bot.wake.shown_at then
+            core.log("Bot: the game goes on")
+            Bot.wake = nil
+        end
+    end
+    if Bot.wake and Bot.wake.shown_at then
+        Bot.status = "waking the game"
+        if now - Bot.wake.shown_at > WAKE_SHOW_MS and Act.every("wake_close", 500, now) then
+            if core.game_ui.is_open("inventory") == true then core.game_ui.close_panels() else Bot.wake.shown_at = nil end
+        end
+        return
+    end
     if input.game_paused then Bot.paused_since = Bot.paused_since or now end
     local ph = Bot.by_id.playerhideout
     local story = Bot.story_on() and Bot.by_id.story
@@ -1798,6 +1853,10 @@ function Bot.tick(now)
                 if r and #(r.shown or {}) == 0 then
                     local ok, whyK = core.input.press_key(WAKE_KEY)
                     core.log("Bot: no window is open, waking the game with a key: " .. (ok and "sent" or tostring(whyK)))
+                    if whyK == "not_focused" then
+                        Bot.wake = Bot.wake or { tries = 0 }
+                        wake_unfocused(now)
+                    end
                 end
             end
         end
@@ -2016,7 +2075,7 @@ function Bot.poll_remote(now)
             end
         end
     end
-    local ok, cmd = pcall(core.get_setting, "lua.claude.bot_cmd")
+    local ok, cmd = pcall(core.get_setting, "lua.pinguuremote.bot_cmd")
     cmd = ok and type(cmd) == "string" and cmd or nil
     if cmd and cmd ~= remote.seen then
         local first = remote.seen == nil
@@ -2024,6 +2083,10 @@ function Bot.poll_remote(now)
         if not first then
             local action = cmd:match("^(%a+)")
             if action == "start" then
+                Bot.start()
+                remote.arm = false
+                Bot.stop_after_map = false
+            elseif action == "once" then
                 Bot.start()
                 remote.arm = true
             elseif action == "run" then

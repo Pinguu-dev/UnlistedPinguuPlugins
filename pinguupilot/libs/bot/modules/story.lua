@@ -1797,7 +1797,7 @@ function M.takeover(ctx)
     local step = M.current(ctx.now)
     if not step then
         if act_now.index < #ACTS then return "running", "waiting for Act " .. ACTS[act_now.index + 1].act end
-        bot.stop(act().finish)
+        bot.stop(act().finish, true)
         return "done", "finished"
     end
     local gift = take_gift(ctx, step)
@@ -2136,28 +2136,50 @@ local function run_hop(task, ctx)
     return "running", "using the checkpoint"
 end
 
+local function pocket_used(ctx, p)
+    for _, u in ipairs(st.pocket_used or {}) do
+        if ctx.now < u.till and (Move.dist(p, u.from) <= POCKET_JUMP or Move.dist(p, u.to) <= POCKET_JUMP) then return u end
+    end
+    return nil
+end
+
 local function leave_pocket(ctx, out)
     local pocket = st.pocket
     if pocket and Move.dist(ctx.pos, pocket) > POCKET_JUMP and ctx.now - pocket.at < POCKET_STEP_MS then
-        st.pocket, st.pocket_until, st.pocket_rest = nil, nil, ctx.now + POCKET_REST_MS
+        local till = ctx.now + POCKET_REST_MS
+        local used, again = st.pocket_used or {}, pocket_used(ctx, pocket.door)
+        if again then
+            again.back, again.till = true, till
+        else
+            used[#used + 1] = { from = { x = pocket.door.x, y = pocket.door.y }, to = { x = ctx.pos.x, y = ctx.pos.y }, till = till }
+        end
+        st.pocket, st.pocket_until, st.pocket_used, st.pocket_calm = nil, nil, used, till
         ctx.event("story: back out of the dead end")
         ctx.bot.by_id.clear.reset_explored()
         return false
     end
     if ctx.now < (st.pocket_rest or 0) then return false end
+    if ctx.now < (st.pocket_calm or 0) and not st.pocket_until and not ctx.bot.by_id.clear.explore_exhausted() then return false end
     if st.pocket_until and ctx.now >= st.pocket_until then
         st.pocket_until, st.pocket_rest = nil, ctx.now + POCKET_RETRY_MS
         return false
     end
-    local best, bd = nil, POCKET_CELLS
+    local best, bd, door = nil, POCKET_CELLS, nil
+    local back, back_d, back_door = nil, POCKET_CELLS, nil
     for _, e in ipairs(listed("doors out", { kind = "transition", max_distance = POCKET_CELLS })) do
         local t = e:is_targetable() == true and e:get_area_transition()
         local p = t and t.disabled ~= true and t.ready ~= false and (t["local"] or t.kind == "local" or t.kind == "teleport") and ctx.act.position(e)
         local d = p and spot(p, 15) and Move.dist(ctx.pos, p) or math.huge
-        if d < bd then best, bd = e, d end
+        local used = p and pocket_used(ctx, p)
+        if not used then
+            if d < bd then best, bd, door = e, d, p end
+        elseif not used.back and d < back_d then
+            back, back_d, back_door = e, d, p
+        end
     end
+    if not best then best, door = back, back_door end
     if not best or not add_use(ctx, out, best, "Leave the dead end") then return false end
-    st.pocket = { x = ctx.pos.x, y = ctx.pos.y, at = ctx.now }
+    st.pocket = { x = ctx.pos.x, y = ctx.pos.y, at = ctx.now, door = door }
     st.pocket_until = st.pocket_until or ctx.now + POCKET_LEAVE_MS
     return true
 end

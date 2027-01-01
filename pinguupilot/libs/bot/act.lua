@@ -9,7 +9,9 @@ local ENTITY_SHIFT = 3
 local DIRECT_RANGE = 25
 local NO_PROGRESS_MS = 5000
 local SETTLE_MS = 1000
+Act.PORTAL_RETRY_MS = 400
 local CLOSE_AFTER_SENDS = 2
+local EXACT_SHIFT = 4
 local INTERACT_MS = 250
 local CAST_MS = 700
 
@@ -118,12 +120,12 @@ function Act.approach(ctx, entity, key, opts)
     opts = opts or {}
     local p = Act.position(entity)
     if not p then return "fail", "gone" end
-    local d = Move.dist(ctx.pos, p)
     local id = entity:get_id()
+    local d = Move.dist(ctx.pos, approach.key == key and approach.id == id and approach.exact or p)
     if approach.key ~= key or approach.id ~= id or ctx.now - approach.seen > 3000 or d < approach.best - 1 then
         local same = approach.key == key and approach.id == id and Move.dist(approach.at_cell, p) <= ENTITY_SHIFT
         approach = {
-            key = key, id = id, best = d, at = ctx.now, nav = same and approach.nav or nil, at_cell = same and approach.at_cell or { x = p.x, y = p.y },
+            key = key, id = id, best = d, at = ctx.now, nav = same and approach.nav or nil, exact = same and approach.exact or nil, at_cell = same and approach.at_cell or { x = p.x, y = p.y },
             sends = same and approach.sends or 0, sent_at = same and approach.sent_at or nil, spot = same and approach.spot or nil,
         }
     end
@@ -136,7 +138,7 @@ function Act.approach(ctx, entity, key, opts)
     end
     if approach.sends >= (opts.close_after or CLOSE_AFTER_SENDS) and entity:get_kind() ~= "portal" then
         if not approach.spot then
-            approach.spot = Move.spot(p.x, p.y, 20) or p
+            approach.spot = approach.exact or Move.spot(p.x, p.y, 20) or p
             local okI, ip = pcall(entity.get_interaction_point, entity, { radius = 12 })
             ip = okI and type(ip) == "table" and ip or {}
             core.log(string.format("Bot: %s ignores the click from %.0f cells (%s, in range %s, sight %s), walking up to %d,%d", tostring(entity:get_path()), d, tostring(ip.status),
@@ -155,6 +157,12 @@ function Act.approach(ctx, entity, key, opts)
     end
     local okP, ip = pcall(entity.get_interaction_point, entity, { radius = 12 })
     local usable = okP and type(ip) == "table" and ip.nav and ip.status ~= "unreachable" and ip.status ~= "no_grid"
+    if usable and ip.status == "exact" and not approach.exact and Move.dist(ip.nav, p) > (ip.range or 0) + EXACT_SHIFT then
+        approach.nav, approach.exact = ip.nav, ip.nav
+        d = Move.dist(ctx.pos, ip.nav)
+        approach.best, approach.at = d, ctx.now
+        core.log(string.format("Bot: %s is clicked from %d,%d, %.0f cells from its body", tostring(entity:get_path()), ip.nav.x, ip.nav.y, Move.dist(ip.nav, p)))
+    end
     if usable or approach.nav then
         if not (usable and ip.in_range) then
             approach.nav = approach.nav or ip.nav
@@ -274,7 +282,7 @@ end
 
 function Act.interact(ctx, entity, key, opts)
     opts = opts or {}
-    if approach.sent_at and approach.key == key and approach.id == entity:get_id() and ctx.now - approach.sent_at < SETTLE_MS then
+    if approach.sent_at and approach.key == key and approach.id == entity:get_id() and ctx.now - approach.sent_at < math.min(SETTLE_MS, opts.retry_ms or SETTLE_MS) then
         approach.seen = ctx.now
         return "waiting"
     end

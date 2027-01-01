@@ -336,7 +336,7 @@ function Tasks.choose(list)
             end
             cur.unreachable = fresh.unreachable
         end
-        local held = now - (cur.chosen_at or 0) < MIN_HOLD_MS
+        local held = not cur.idle and now - (cur.chosen_at or 0) < MIN_HOLD_MS
         if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt and not holding(cur, best, now)) or (not held and not holding(cur, best, now) and best.score > cur.score * SWITCH_MARGIN and not staying(cur, best, now))) then return switch(cur, best, now) end
         return cur
     end

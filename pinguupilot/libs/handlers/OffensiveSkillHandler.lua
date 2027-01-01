@@ -11,20 +11,28 @@ OffensiveSkillHandler.settings = {
     corpseRange = 60,
     canFly = true,
     castOnTarget = true,
+    trueReach = true,
 }
+
+OffensiveSkillHandler.settingLabels = { trueReach = "Melee: not from further away than it hits" }
+
+function OffensiveSkillHandler:castRange()
+    local melee = self.settings.trueReach ~= false and self:meleeReach()
+    return melee and math.min(self.settings.range, melee) or self.settings.range
+end
 
 function OffensiveSkillHandler:canUse(target)
     if target == nil then return false, "no target" end
     local ok, why = self:baseCanUse(target)
     if not ok then return false, why end
-    if not self:isInRange(target, self.settings.range, true, self.settings.canFly) then
+    if not self:isInRange(target, self:castRange(), true, self.settings.canFly) then
         return false, "target out of range"
     end
     return true, nil
 end
 
 function OffensiveSkillHandler:getCurrentMaxSkillDistance()
-    return self.settings.range or 0, self.settings.canFly == true
+    return self:castRange() or 0, self.settings.canFly == true
 end
 
 function OffensiveSkillHandler:use(target, location)

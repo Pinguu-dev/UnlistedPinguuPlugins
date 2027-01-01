@@ -267,6 +267,13 @@ function SkillHandler:isInRange(target, range, checkLineOfSight, isFlyable)
     return true
 end
 
+function SkillHandler:meleeReach()
+    if not self:hasActiveSkillType("Melee") then return nil end
+    local far = self:getStat("main_hand_maximum_attack_distance")
+    if far <= 0 then return nil end
+    return far + self:getStat("melee_conditional_step_distance") * 0.4
+end
+
 function SkillHandler:getCurrentMaxSkillDistance()
     return 0, false
 end

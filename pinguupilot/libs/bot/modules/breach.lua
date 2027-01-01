@@ -30,7 +30,7 @@ local URGENT = 100000
 local STABLE_IDLE_MS = 25000
 local CLOSING_MS = 15000
 local REWARD_MS = 3500
-local REWARD_NEAR = 25
+local LAST_RESORT = 1e-6
 local WATCH_MS = 500
 
 local function fresh()
@@ -197,7 +197,7 @@ function M.propose(ctx, out)
             elseif closing(ctx, b) then
                 out[#out + 1] = {
                     key = key, kind = "breach", label = "Wait for the breach reward", cell = { x = ctx.pos.x, y = ctx.pos.y }, data = { x = b.x, y = b.y },
-                    collect = true, repeatable = true, score = ctx.score(20, ctx.priority("breach_mob"), 0),
+                    collect = true, repeatable = true, idle = true, score = LAST_RESORT,
                 }
             end
         end
@@ -340,8 +340,7 @@ local function run_breach(task, ctx)
     local center = { x = cur.x, y = cur.y }
     if cur.status == "collapsing" or cur.status == "finished" then
         if not closing(ctx, cur) then return "done", "breach is over" end
-        if cur.radius and Move.dist(ctx.pos, center) > math.max(REWARD_NEAR, cur.radius) then Move.to(ctx, center, task.key .. ":reward", { near = REWARD_NEAR }) end
-        return "running", "the breach is closing"
+        return "running", "nothing else to do, the reward appears here"
     end
     if cur.status == "not_started" then
         local d = Move.dist(ctx.pos, center)

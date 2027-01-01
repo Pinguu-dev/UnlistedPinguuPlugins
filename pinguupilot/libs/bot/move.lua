@@ -12,6 +12,8 @@ local STUCK_CELLS = 3
 local IDLE_REISSUE_MS = 400
 local SIDESTEP = 12
 local ROLL_AFTER_MS = 700
+local RECOVERY_ROLL_MS = 120
+local resting_since = nil
 local ROLL_GAP_MS = 1200
 local WALL_MARGIN = 5
 local ROUTE_MARGIN, ROUTE_REST_MS = 8, 15000
@@ -553,6 +555,8 @@ local function goal_spot(to)
 end
 
 local no_route_until = -math.huge
+local no_hop_until = -math.huge
+local HOP_SEARCH_MS, HOP_REST_MS = 3000, 15000
 local tally = { asked = {}, turned = 0, kept = 0 }
 
 local function same_ground(a, b)
@@ -570,7 +574,8 @@ local function request_path(from, to, key, plain, reason)
     local old = goal and path and dist(goal, to) <= KEEP_NEAR and path or nil
     from = core.nav.find_walkable_cell(from.x, from.y, 10) or from
     local dest = goal_spot(to)
-    local okH, hop = pcall(Stairs.next, from, dest, dead_links())
+    local okH, hop = true, nil
+    if started >= no_hop_until then okH, hop = pcall(Stairs.next, from, dest, dead_links()) end
     if not okH then
         core.log("Bot: stairs not readable: " .. tostring(hop))
         hop = nil
@@ -763,6 +768,9 @@ function Move.report()
     end
     tally = { asked = {}, turned = 0, kept = 0 }
 end
+
+local SYNC_NEAR, SYNC_NEAR_MS, SYNC_FAR_MS = 200, 120, 350
+local WALK_ON_MS = 100
 
 local function sync_path(from)
     if not goal or not goal.dest or goal.sync_tried or goal.around then return false end
@@ -1207,7 +1215,6 @@ local function blink_along(ctx, pos, stuck_now)
 end
 
 local function wants_blink(ctx, ev)
-    if ev.roll_travel then return true end
     return ctx.pilot ~= nil and ctx.pilot.blink_travel ~= nil and ctx.pilot.blink_travel() == true
 end
 
@@ -1449,7 +1456,7 @@ function Move.to(ctx, cell, key, opts)
             Move.status = "path refused: " .. tostring(why)
             if why == "busy" or tostring(why):find("^loading") then
                 Move.wait_since = Move.wait_since or now
-                if now - Move.wait_since > 1500 and now - issued_at > IDLE_REISSUE_MS and clear_line(pos, cell) then
+                if now - Move.wait_since > WALK_ON_MS and now - issued_at > IDLE_REISSUE_MS and clear_line(pos, cell) then
                     Move.issue(cell)
                     issued_at = now
                     Move.status = "walking directly (" .. tostring(why) .. ")"
@@ -1483,6 +1490,15 @@ function Move.to(ctx, cell, key, opts)
             Move.wait_since = now
             return "moving"
         end
+        if goal and goal.hop and now - goal.asked_at > HOP_SEARCH_MS then
+            core.log(string.format("Bot: the search from %.0f,%.0f to the stairs at %.0f,%.0f takes too long (%s), searching the whole way", pos.x, pos.y, goal.hop.x, goal.hop.y, tostring(Move.job_why)))
+            no_hop_until = now + HOP_REST_MS
+            local from, to = Move.wait_since, goal
+            if request_path(pos, to, to.key, nil, to.reason) then
+                Move.wait_since = from
+                return "moving"
+            end
+        end
         if now - Move.wait_since > 8000 then
             Move.reset()
             Move.wait_since = nil
@@ -1490,11 +1506,11 @@ function Move.to(ctx, cell, key, opts)
         end
         Move.status = "searching a path"
         if sprint.on and now - Move.wait_since < SPRINT_SEARCH_MS then sprint.wanted_at = now end
-        if now - Move.wait_since > 1500 and sync_path(pos) then
+        if now - Move.wait_since > (dist(pos, cell) <= SYNC_NEAR and SYNC_NEAR_MS or SYNC_FAR_MS) and sync_path(pos) then
             Move.wait_since = nil
             return "moving"
         end
-        if now - Move.wait_since > 1500 and not (goal and goal.around) and now - issued_at > IDLE_REISSUE_MS and clear_line(pos, cell) then
+        if now - Move.wait_since > WALK_ON_MS and not (goal and goal.around) and now - issued_at > IDLE_REISSUE_MS and clear_line(pos, cell) then
             Move.issue(cell)
             issued_at = now
             Move.status = "walking directly while the path search runs"
@@ -1590,10 +1606,10 @@ function Move.to(ctx, cell, key, opts)
         Move.status = "blinking"
         return "moving"
     end
-    if ev and not sprinting and ev.roll_travel and dist(pos, target) > 12 and dist(pos, cell) > 15 and not (ctx.pilot and ctx.pilot.casting and ctx.pilot.casting()) then
-        local okD, dr = pcall(core.movement.get_dodge_roll)
-        if okD and type(dr) == "table" and dr.ready and clear_line(pos, target) and Move.roll(ctx, target, 350, true) then
-            Move.status = "dodge rolling"
+    if ev and not sprinting and ev.shroud_travel ~= false and ctx.pilot and ctx.pilot.dash_along and not (tostring(key):find("^fight") and ctx.pilot.in_reach()) and dist(pos, cell) > 20 then
+        ctx.pilot.dash_along(Move.ahead(pos, 60), ctx.now)
+        if ctx.pilot.dashing() then
+            Move.status = "travelling with Shroud"
             return "moving"
         end
     end
@@ -1606,6 +1622,13 @@ function Move.to(ctx, cell, key, opts)
     if to_goal < rolls.best - 6 then
         rolls.best = to_goal
         rolls.n = 0
+    end
+    local resting = ctx.pilot and ctx.pilot.recovering and ctx.pilot.recovering()
+    resting_since = resting and (resting_since or now) or nil
+    local cut = resting and now - resting_since >= RECOVERY_ROLL_MS and not ctx.pilot.in_reach() and Move.roll(ctx, target, nil, true)
+    if cut then
+        Move.status = "rolling out of the last attack"
+        return "moving"
     end
     if anchor and dist(pos, anchor) < STUCK_CELLS and now - anchor.at >= ROLL_AFTER_MS and dist(pos, target) > 4 then
         if rolls.n >= 2 and to_goal < CREEP_FAR then

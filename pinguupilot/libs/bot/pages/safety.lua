@@ -85,7 +85,7 @@ end
 
 local function travel_card(e)
     kit.card("Get around faster", function()
-        W.toggle(e, "roll_travel", "Roll to walk faster", "Whenever the way ahead is clear")
+        W.toggle(e, "shroud_travel", "Travel with Shroud", "Dashes along the way whenever Shroud is ready, walks in between")
         W.toggle(e, "sprint_travel", "Sprint when no enemy is near")
         kit.reveal("sprint", e.sprint_travel == true, function()
             W.number(e, "sprint_range", "Stop when one is within", { min = 30, max = 200, unit = "cells" })

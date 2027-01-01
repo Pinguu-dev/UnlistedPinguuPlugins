@@ -11,7 +11,7 @@ local faded, fit = D.faded, D.fit
 
 local LIST_H = 46
 local AGAINST = { "Only when I pick it", "Bosses", "Unique enemies", "Rare or better", "Magic or better", "Normal enemies" }
-local SETS = { "I", "II" }
+local SETS = { "I", "II", "III" }
 local RARITY = { "normal", "magic", "rare", "unique" }
 
 local ORDER = { "One after the other", "Top skill first" }
@@ -224,7 +224,7 @@ local function rotation_settings(ctx, cur)
         end, { detail = "When no other rotation fits" })
         level_settings(ctx, cur)
         kit.field("Weapon set", function()
-            local c, v = kit.segmented("rot_set" .. cur.uid, { "Keep", "I", "II" }, (tonumber(cur.set) or 0) + 1)
+            local c, v = kit.segmented("rot_set" .. cur.uid, (ctx.three_sets() or cur.set == 3) and { "Keep", "I", "II", "III" } or { "Keep", "I", "II" }, (tonumber(cur.set) or 0) + 1)
             if c then
                 cur.set = v - 1
                 ctx.touch()

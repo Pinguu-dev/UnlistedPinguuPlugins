@@ -51,6 +51,8 @@ local s = {
     orb_key = ui.keybind{ id = "orb_key", label = "Orbwalker (hold: walk to the cursor)", panel = P_ORB, default = 0,
         tooltip = "While held the character keeps walking to the cursor; your rotation keeps casting when the combat key is on" },
     orb_roll = ui.checkbox{ id = "orb_roll", label = "Orbwalker: keep dodge rolling", panel = P_ORB, default = false },
+    orb_shroud = ui.checkbox{ id = "orb_shroud", label = "Orbwalker: travel with Shroud", panel = P_ORB, default = false },
+    orb_shroud_to = ui.dropdown{ id = "orb_shroud_to", label = "Orbwalker: Shroud towards", panel = P_ORB, options = { "Cursor", "Nearest attackable enemy" }, default = 0 },
     orb_roll_to = ui.dropdown{ id = "orb_roll_to", label = "Orbwalker: roll towards", panel = P_ORB, options = { "Cursor", "Nearest attackable enemy" }, default = 0 },
     orb_stop = ui.slider_int{ id = "orb_stop", label = "Orbwalker: stop within (cells of the cursor)", panel = P_ORB, default = 4, min = 0, max = 30 },
     travel_mode = ui.dropdown{ id = "travel_mode", label = "Travel mode", panel = P_KEYS, options = MODES, default = 0 },
@@ -584,6 +586,7 @@ local function orbwalk(now, focused)
     local vk = s.orb_key:get()
     local down = focused and vk ~= 0 and core.input.is_key_down(vk)
     if not down then
+        orb.cell, orb.shroud_next, orb.chaining = nil, nil, false
         if orb.held then
             orb.held = false
             OrbMove.stop_roll()
@@ -605,7 +608,9 @@ local function orbwalk(now, focused)
     local cell = cur and cur.grid
     if not pos or not cell then return true end
     local ctx = { now = now, pos = pos }
-    if s.orb_roll:get() then
+    orb.cell = cell
+    if orb.dashing(me, now) then return true end
+    if s.orb_roll:get() and not orb.shroud_next and not orb.chaining then
         if OrbMove.can_roll() and now - orb.roll_at > 60 then
             local to = cell
             if s.orb_roll_to:get() == 1 then to = orb_enemy(me) or cell end
@@ -706,7 +711,7 @@ local catalog = { by_id = {}, choices = {}, bar = {}, at = -math.huge }
 local info_cache = {}
 
 local bar = { keys = {}, set = nil, parity_set = nil, text = nil }
-local SET_NAMES = { "I", "II" }
+local SET_NAMES = { "I", "II", "III" }
 
 local function set_name(set)
     return SET_NAMES[set or 0]
@@ -714,13 +719,15 @@ end
 
 local function key_set(key)
     if type(key) ~= "number" then return nil end
+    if bar.count == 3 then return SET_NAMES[key % 4 + 1] and key % 4 + 1 or nil end
     return key % 2 == 0 and 1 or 2
 end
 
 local function refresh_bar()
     local keys, names = {}, {}
-    local votes = { 0, 0 }
+    local votes = { 0, 0, 0 }
     catalog.bar = {}
+    bar.count = core.weapon_sets.get_count and core.weapon_sets.get_count() or 2
     for _, row in ipairs(core.skill_book.get_bar() or {}) do
         if not row.empty and row.instance_id then
             keys[row.instance_id] = true
@@ -733,10 +740,9 @@ local function refresh_bar()
     end
     bar.keys = keys
     bar.set = Poe.rawWeaponSet()
-    if votes[1] > votes[2] then
-        bar.parity_set = 1
-    elseif votes[2] > votes[1] then
-        bar.parity_set = 2
+    local most = math.max(votes[1], votes[2], votes[3])
+    for set, n in ipairs(votes) do
+        if n == most and n * 2 > votes[1] + votes[2] + votes[3] then bar.parity_set = set end
     end
 
     local text = table.concat(names, ", ")
@@ -1050,7 +1056,12 @@ local function current_action(me)
     if not action then return nil, nil, false end
     local sk = action.skill
     local name = sk and (sk.active_skill_id or sk.granted_effect or sk.display_name) or action.action
-    return action.sequence, name, action.busy
+    local busy = action.busy
+    if busy == true and require("recovery").over(me, name) then
+        busy = false
+        state.recovering_at = core.get_update_time()
+    end
+    return action.sequence, name, busy
 end
 
 local function action_is(action_name, id, name)
@@ -1058,6 +1069,13 @@ local function action_is(action_name, id, name)
     local a = clean(action_name)
     local i, n = clean(id), clean(name)
     return (i ~= "" and (a == i or a:find(i, 1, true) ~= nil)) or (n ~= "" and a == n)
+end
+
+orb.dashing = function(me, now)
+    if not s.orb_shroud:get() and not orb.way then return false end
+    if cast.waiting and cast.waiting.id == "shroud" and now - (cast.waiting.at or 0) < 600 then return true end
+    local _, name, busy = current_action(me)
+    return busy == true and action_is(name, "shroud", "Shroud")
 end
 
 local tick = { seq = nil, action_name = nil, target_row = nil, cond_ctx = nil }
@@ -1184,15 +1202,15 @@ local function swap_pending()
     return true
 end
 
-local function swap_to(want, uid)
+local function swap_to(want, uid, walking)
     if swap_pending() or not Bot.may_act(100) then return false end
     if swap_failed[want] and core.get_update_time() - swap_failed[want] < 3000 then return false end
     swap_failed[want] = nil
-    if tick.busy == true then
+    if (tick.busy == true or state.recovering_at and core.get_update_time() - state.recovering_at < 60) and not walking then
         state.status = "Waiting for the current action before swapping"
         return false
     end
-    local r, why = core.weapon_sets.swap(nil, { queued = true })
+    local r, why = core.weapon_sets.swap(bar.count == 3 and want or nil, { queued = true })
     if not r and tostring(why):find("bad_arg", 1, true) then
         local ctx, cwhy = core.combat.get_context({ unattended = true })
         if ctx then
@@ -1224,6 +1242,19 @@ function runner.set_ok(h)
     return true, nil
 end
 
+function runner.set_is_for_rest(want)
+    local any = false
+    for _, item in ipairs(SK()) do
+        local row = item.enabled and item.id and row_of(item.id, item.set)
+        if row then
+            any = true
+            local set = key_set(row_key(row))
+            if set == nil or set == want or item.set == want then return false end
+        end
+    end
+    return any and bar.count == 3
+end
+
 function runner.ready(h)
     return skill_ready(h.item.id, h.skillId)
 end
@@ -1241,7 +1272,9 @@ function runner.may(h, opts)
     if opts and opts.instant or h.shortName == "Aura" or h.shortName == "Elemental Invocation" or h:getStat("skill_is_instant") ~= 0 then return Bot.may_act(0) end
     local ok, ms = pcall(h.calculateAnimationDuration, h)
     ms = ok and tonumber(ms) or 0
-    return Bot.may_act(ms > 0 and ms or 700)
+    ms = ms > 0 and ms or 700
+    if h:getStat("can_perform_skill_while_moving") ~= 0 then ms = math.min(ms, 350) end
+    return Bot.may_act(ms)
 end
 
 function runner.pause(me, now)
@@ -1509,6 +1542,7 @@ local readied = require("readied").new({
     skills = function() return SK() end,
     now = function() return core.get_update_time() end,
     release = function(key) release_key(key) end,
+    note = function(why) trace("holding brings no hit (" .. why .. "), using the skills one by one for a while") end,
     stance = function()
         local me = Poe.getLocalPlayer()
         return me ~= nil and (me.e:has_buff("readied_stance") == true or me.e:has_buff("blood_stance") == true)
@@ -1520,13 +1554,14 @@ local readied = require("readied").new({
     end,
     use = function(item, target)
         local inst = instance_for(item)
-        if not inst or rejected[item.id] then return false end
+        if not inst then return false, "not on this character" end
+        if rejected[item.id] then return false, "ignored by the server" end
         local ok, why = safe(inst, "canUse", target)
         if ok and not runner.may(inst) then ok, why = false, "no time before the next hit" end
         inst.lastReason = ok and "ready" or tostring(why)
-        if not ok then return false end
+        if not ok then return false, inst.lastReason end
         safe(inst, "use", target, nil)
-        return cast.waiting ~= nil
+        return cast.waiting ~= nil, "not sent"
     end,
 })
 
@@ -1622,6 +1657,38 @@ local function update_waiting(seq, action_name)
     cast.waiting = nil
     return "retry", w.id
 end
+
+runner.chain = require("glorychain").new({
+    skills = function() return SK() end,
+    instance = function(item) return instance_for(item) end,
+    may = function(inst) return runner.may(inst) end,
+    now = function() return core.get_update_time() end,
+    here = function() return Poe.getLocalPlayer():getLocation() end,
+    note = function(text) core.log("Co-Pilot: " .. text) end,
+    enemy_within = function(range) return require("handlers.custom.shared").enemyInRange(runner.chain.current.disk.inst, range) end,
+    cry_range = function(inst)
+        local radius = inst:getStat("active_skill_area_of_effect_radius")
+        return radius > 0 and math.max(12, math.floor(radius * 0.92)) or 25
+    end,
+    walk_left = function(inst)
+        local need = inst:getStat("skill_unusable_until_moved_X_distance") * 0.92
+        if need <= 0 or not runner.cried then return 0 end
+        return math.max(0, need - runner.walked)
+    end,
+    buff_left = function(name)
+        local me = Poe.getLocalPlayer()
+        if not me or not me:hasBuff(name) then return 0 end
+        local left = me:getBuffTimeLeft(name)
+        return type(left) == "number" and left > 0 and left or 0
+    end,
+    glory = function(inst)
+        local g = core.skill_book.get_glory(inst.skillId)
+        local need = g and g.required or 0
+        if need <= 0 then need = inst:getStat("virtual_amount_of_glory_required") end
+        if need <= 0 then need = inst:getStat("active_skill_requires_X_glory") end
+        return g and g.amount or 0, need
+    end,
+})
 
 local last_seq = nil
 
@@ -1780,6 +1847,13 @@ local function rotation_tick(tw)
         state.status = "Swapping weapon set"
         return
     end
+    local chained, chain_note = runner.chain:tick(tw)
+    if chained then
+        rotation_hold = false
+        if swap.from == nil then swap.for_uid = nil end
+        state.status = chain_note
+        return
+    end
     if tick.cond_ctx then tick.cond_ctx.close = tw ~= nil and core.get_update_time() - close.at < CLOSE_MS and tw:getDistanceToPlayer() - tw:getObjectSize() <= CLOSE_CELLS end
     if swap.for_uid and active_set() == swap.want then
         local uid = swap.for_uid
@@ -1824,7 +1898,7 @@ local function rotation_tick(tw)
         local item = SK()[index]
         local holder = readied:holder_of(item)
         if holder and instances[item.uid] then instances[item.uid].inst.lastReason = "waits for " .. (holder.name or holder.id) .. " to be held" end
-        if item.enabled and item.id and not holder then
+        if item.enabled and item.id and not holder and not runner.chain:owns(item) then
             local inst = instance_for(item)
             if inst then
                 local ok, why = safe(inst, "canUse", tw)
@@ -1884,6 +1958,8 @@ local function rotation_tick(tw)
 end
 
 local function on_started(id)
+    if id == "infernal_cry" then runner.cried, runner.walked = true, 0 end
+    runner.chain:started(id)
     if not run.combo then return end
     local combo = find_combo(run.combo)
     local step = combo and combo.steps[run.step]
@@ -1921,6 +1997,54 @@ local function do_travel(now)
     return false
 end
 
+orb.item = { uid = "orb:shroud", id = "shroud", name = "Shroud", enabled = true, target = 1, count = 1, conditions = {}, handlerName = "ShroudSkillHandler", settings = { dodgeEnabled = false } }
+orb.tries = 0
+
+orb.plan = function(now)
+    local way = not orb.held and orb.way and now - orb.way.at < 250 and orb.way.points or nil
+    if not way and (not orb.held or not orb.cell or not s.orb_shroud:get()) or not catalog.by_id.shroud then return nil end
+    if orb.tries >= 2 and now - orb.shroud_at < 800 then return nil end
+    local me, inst = Poe.getLocalPlayer(), instance_for(orb.item)
+    if not me or not inst then return nil end
+    inst.skillId = key_of("shroud")
+    safe(inst, "onPulse")
+    if not safe(inst, "baseCanUse", nil) then return nil end
+    local from = tick.busy == true and orb.landing and action_is(tick.action_name, "shroud", "Shroud") and orb.landing or me:getLocation()
+    if way then
+        local points = {}
+        for k, c in ipairs(way) do points[k] = Poe.Loc(c.x, c.y) end
+        local engine = require("bot.evade.engine")
+        return require("orbdash").along(from, points, inst.settings.range or 0, function(a, b)
+            local cell = { x = b.X, y = b.Y }
+            return Poe.hasLineOfSight(a, b, false) and not OrbMove.fenced(cell) and engine.clear_way(cell)
+        end)
+    end
+    local enemy = s.orb_shroud_to:get() == 1 and orb_enemy(me.e) or nil
+    local dest = Poe.Loc((enemy or orb.cell).x, (enemy or orb.cell).y)
+    return require("orbdash").spot(from, dest, inst.settings.range or 0, function(from, to) return Poe.hasLineOfSight(from, to, false) end, function()
+        if not path.locs or now - path.at > PATH_REFRESH_MS or path.dest:getDistanceXY(dest) > 5 or path.from:getDistanceXY(me:getLocation()) > 10 then
+            path.locs, path.costs = Travel.buildPath(dest)
+            path.at, path.dest, path.from = now, dest, me:getLocation()
+        end
+        return path.locs or {}
+    end, enemy and require("orbdash").ENEMY_NEAR)
+end
+
+orb.shroud = function(now)
+    if not orb.shroud_next or runner.chain.run then return false end
+    if now - orb.roll_at < 250 then
+        state.status = "Orbwalker: Shroud after the roll"
+        return true
+    end
+    local inst = instance_for(orb.item)
+    safe(inst, "castAt", orb.shroud_next)
+    if not cast.waiting then return false end
+    orb.tries += 1
+    orb.shroud_at, orb.landing = now, orb.shroud_next
+    state.status = "Orbwalker: Shroud"
+    return true
+end
+
 local was = { combat = false, travel = false }
 
 local function stop_all(method)
@@ -1942,20 +2066,29 @@ local function do_skills(me, now)
     if not from then return end
     read_cds(me)
     Poe.begin_tick(me, now)
+    local step = runner.at and math.sqrt((from.x - runner.at.x) ^ 2 + (from.y - runner.at.y) ^ 2) or 0
+    if step < 80 then runner.walked = (runner.walked or 0) + step end
+    runner.at = { x = from.x, y = from.y }
     local target = nil
     if combat_key.on then
         local keep = run.combo and run.target_id or (s.sticky:get() and state.target_id or nil)
-        local reach, mains = 0, {}
+        local reach, mains, melees = 0, {}, {}
         each_instance(active_items(), function(inst, item)
             local ok, r = pcall(inst.getCurrentMaxSkillDistance, inst)
             if ok and type(r) == "number" and r > 0 then
                 reach = math.max(reach, r)
-                if item.enabled and inst.shortName ~= "Blink" then mains[#mains + 1] = r end
+                if item.enabled and inst.shortName ~= "Blink" and not runner.chain:owns(item) then
+                    mains[#mains + 1] = r
+                    local okM, near = pcall(inst.meleeReach, inst)
+                    if okM and near then melees[#melees + 1] = near end
+                end
             end
         end)
         local range = s.range:get()
         if reach > 0 then range = math.min(range, reach) end
         state.reach = #mains > 0 and math.min(range, require("bot.distance").common(mains)) or range
+        state.melee = #melees > 0 and #melees * 2 >= #mains
+        if state.melee then state.reach = math.min(state.reach, unpack(melees)) end
         target = pick_target(from, range, keep)
     end
     if target then
@@ -1980,7 +2113,8 @@ local function do_skills(me, now)
     local want_set = tonumber(eff.set) or 0
     if not (combat_key.on and target) and swap.from == nil then swap.for_uid = nil end
     local for_skill = type(swap.for_uid) == "number" and active_set() == swap.want
-    if want_set > 0 and target and not for_skill and not cast.waiting and active_set() ~= nil and active_set() ~= want_set and not swap_pending() then
+    local rest_set = want_set > 0 and runner.set_is_for_rest(want_set)
+    if want_set > 0 and target and not rest_set and not for_skill and not cast.waiting and active_set() ~= nil and active_set() ~= want_set and not swap_pending() then
         swap_to(want_set, "rotation:" .. tostring(eff.uid))
     end
     tick.cond_ctx = make_context(me, target, me:get_vitals())
@@ -1992,9 +2126,13 @@ local function do_skills(me, now)
         inst.skillId = key_of(inst.item.id, item.set)
         safe(inst, "onPulse")
     end)
+    if seq ~= orb.act_seq then orb.act_seq, orb.act_at = seq, now end
+    orb.shroud_next = orb.plan(now)
+    orb.chaining = runner.chain.run ~= nil or orb.held and s.orb_shroud:get() and catalog.by_id.shroud ~= nil and orb_enemy(me) ~= nil
     detect_execute(items)
     local result, id, started_item = update_waiting(seq, action_name)
     if result == "started" then
+        if id == "shroud" then orb.tries = 0 end
         on_started(id)
         if started_item and rotation.last_item == started_item then
             rotation.done = (rotation.done or 0) + 1
@@ -2012,6 +2150,11 @@ local function do_skills(me, now)
         tick.rejected_seq = seq
         if result ~= "retry" then rejected = {} end
     end
+    local resting = (state.recovering_at or -math.huge) >= now and action_name or nil
+    for _, item in ipairs(resting and SK() or {}) do
+        if action_is(action_name, item.id, item.name) then rejected[item.id], state.rested = true, item.id end
+    end
+    if not resting and state.rested then rejected[state.rested], state.rested = nil, nil end
 
     if combat_key.on then
         each_instance(items, function(inst) safe(inst, "updateTarget", tw) end)
@@ -2019,7 +2162,7 @@ local function do_skills(me, now)
     if result == "waiting" then return end
 
     local moving = action_name ~= nil and tostring(action_name):lower():find("move", 1, true) ~= nil
-    if readied:holding() and not Bot.may_act(100) then readied:drop() end
+    if readied:holding() and not Bot.may_act(100) then readied:drop("no time before the next hit") end
     local holding, hold_note = readied:tick(combat_key.on and tw or nil, busy == true and not moving)
     if holding then
         state.status = hold_note
@@ -2033,6 +2176,10 @@ local function do_skills(me, now)
         return
     end
 
+    if busy == true and orb.shroud_next and not runner.chain.run then
+        local kind = action_is(action_name, "shroud", "Shroud") and "shroud" or tostring(action_name):lower():find("dodge", 1, true) and "dodge_roll"
+        if kind and require("orbdash").can_follow(kind, now - (orb.act_at or now)) and orb.shroud(now) then return end
+    end
     if busy == true and action_name and not tostring(action_name):lower():find("move", 1, true) then
         state.status = "Waiting for " .. tostring(action_name) .. " to finish"
         return
@@ -2045,7 +2192,12 @@ local function do_skills(me, now)
     if travel_key.on and (not combat_key.on or not tw) then
         if do_travel(now) then return end
     end
-    if combat_key.on then rotation_tick(tw) end
+    if not (combat_key.on and orb.shroud_next and runner.chain:due(tw)) and orb.shroud(now) then return end
+    if not combat_key.on then return end
+    rotation_tick(tw)
+    if rest_set and not cast.waiting and not runner.chain.run and (tick.busy ~= true or moving) and active_set() ~= nil and active_set() ~= want_set and not swap_pending() and (not target or runner.chain:disk_up()) then
+        swap_to(want_set, "rotation:" .. tostring(eff.uid), moving)
+    end
 end
 
 Bot.pilot.casting = function()
@@ -2056,7 +2208,18 @@ Bot.pilot.casting = function()
     if inst and safe(inst, "shouldPreventMovement", nil) then return true end
     return false
 end
+Bot.pilot.dash_along = function(points, now)
+    orb.way = points and #points > 0 and { points = points, at = now } or nil
+end
+Bot.pilot.dashing = function()
+    local me = core.object_manager.get_local_player()
+    return me ~= nil and orb.dashing(me, core.get_update_time())
+end
 Bot.pilot.target_id = function() return state.target_id end
+Bot.pilot.recovering = function() return state.recovering_at ~= nil and core.get_update_time() - state.recovering_at < 120 end
+Bot.pilot.setup = function() return combat_key.on and runner.chain.run ~= nil end
+Bot.pilot.melee = function() return state.melee == true end
+Bot.pilot.in_reach = function() return state.target_id ~= nil and tick.target_row ~= nil and (tick.target_row.distance or math.huge) <= (state.reach or 0) + 6 end
 Bot.pilot.drop = function()
     local w = cast.waiting
     cast.waiting = nil
@@ -2227,6 +2390,7 @@ function on_tick(stage)
     if why then
         reset_target()
         reset_run()
+        runner.chain:stop(nil)
         if cast.waiting then
             release_key(cast.waiting.key)
             cast.waiting = nil
@@ -2238,6 +2402,7 @@ function on_tick(stage)
     if not me or not me:is_valid() or not me:is_alive() then
         reset_target()
         reset_run()
+        runner.chain:stop(nil)
         state.status = "No character"
         return
     end
@@ -2277,9 +2442,14 @@ function on_tick(stage)
         stop_all("stopTravel")
     end
     was.combat, was.travel = combat_key.on, travel_key.on
-    if combat_key.on or travel_key.on then
+    if combat_key.on or travel_key.on or orb.held and s.orb_shroud:get() then
         do_skills(me, now)
+        if not combat_key.on and not travel_key.on then state.status = "Combat off" end
     else
+        if cast.waiting then
+            release_all_held()
+            cast.waiting = nil
+        end
         reset_target()
         state.status = "Combat off"
     end
@@ -2723,7 +2893,7 @@ local function draw_cast_options(prefix, item, in_rotation)
         kit.tooltip(in_rotation and "Then the rotation moves on" or "How often the game must start it before the next step")
     end)
     kit.field("Weapon set", function()
-        local changed, index = kit.segmented(prefix .. "ws", { "Any", "I", "II" }, (item.set or 0) + 1)
+        local changed, index = kit.segmented(prefix .. "ws", (bar.count == 3 or item.set == 3) and { "Any", "I", "II", "III" } or { "Any", "I", "II" }, (item.set or 0) + 1)
         if changed then
             item.set = index > 1 and (index - 1) or nil
             dirty = true
@@ -2785,6 +2955,8 @@ local function handler_badge(item)
 end
 
 local page_ctx = {
+    three_sets = function() return bar.count == 3 end,
+    has_shroud = function() return catalog.by_id.shroud ~= nil end,
     config = config,
     catalog = catalog,
     edited = edited_rotation,

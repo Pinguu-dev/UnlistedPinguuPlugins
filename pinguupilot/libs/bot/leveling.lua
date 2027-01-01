@@ -829,7 +829,10 @@ local function place_held(ctx, guide, stats, gems, raw)
         if op.row == held then
             if op.kind == "gem" then
                 local cell = free_gem_cell()
-                if cell and send(ctx, "place " .. g.id, "socketed " .. g.name, function() return core.inventory.place("SkillSlots1", cell, 0) end, function() return has_gem(g.id) end) then return "socketing " .. g.name end
+                if cell and send(ctx, "place " .. g.id, "socketed " .. g.name, function() return core.inventory.place("SkillSlots1", cell, 0) end, function()
+                    run.placed = has_gem(g.id)
+                    return run.placed
+                end) then return "socketing " .. g.name end
             elseif op.kind == "support" then
                 if send(ctx, "socket " .. op.into.base_id .. g.id, "put " .. g.name .. " into " .. tostring(op.into.name), function()
                     return core.inventory.socket_gem("SkillSlots1", op.into.item_id, op.socket)
@@ -1011,6 +1014,20 @@ local function compact(guide, rows)
     return out
 end
 
+local function attack_missing(guide, stats, bag, stash, gems, raw)
+    if not gems or not cfg().guide_gems then return nil end
+    local first = select(2, L.plan_gems(guide, stats, bag, stash, gems, raw))[1]
+    if not first or first.state ~= "missing" then return nil end
+    local i = info(guide)
+    local g, top = i.gem[first.id], nil
+    for tier = g.tier, 20 do
+        if not missing(gem_requirement(i, g.id, tier), stats) then top = tier end
+    end
+    local text = first.name .. " is missing"
+    if not top then return text .. ", your attributes are too low for it" end
+    return text .. ", it needs an uncut " .. g.kind .. " gem of level " .. g.tier .. (top > g.tier and " to " .. top or "")
+end
+
 local learned_at = -math.huge
 
 local function learn(guide, now)
@@ -1065,7 +1082,7 @@ local function visit_stash(ctx, guide, stats, bag, gems, raw)
     end
     if v.done then return nil end
     local function finish(why)
-        v.done, run.town_level = true, stats.level
+        v.done, run.town_level, run.search = true, stats.level, nil
         if why then ctx.event("guide: " .. why) end
         if core.game_ui.is_open("stash") == true then ctx.act.close_panels(ctx.now) end
         return nil
@@ -1090,7 +1107,10 @@ local function visit_stash(ctx, guide, stats, bag, gems, raw)
         local all = Stash.stash_tabs()
         if not all or #all == 0 then return "reading the stash" end
         local tabs = chosen_tabs(Stash, all)
-        if #tabs == 0 then return finish("no stash tab called " .. tostring(cfg().guide_tabs)) end
+        if #tabs == 0 then
+            if (cfg().guide_tabs or ""):gsub("[%s,]", "") == "" then return "reading the stash" end
+            return finish("no stash tab called " .. cfg().guide_tabs)
+        end
         v.only_orbs = v.only_orbs or {}
         if cfg().guide_orbs ~= false and Stash.currency_tabs then
             for _, t in ipairs(Stash.currency_tabs(all)) do
@@ -1131,7 +1151,8 @@ local function visit_stash(ctx, guide, stats, bag, gems, raw)
     if not wish then
         index = { rows = compact(guide, pool), char = ctx.me:get_name(), at = os.time() }
         pcall(core.storage.set, INDEX_KEY, index)
-        return finish(nil)
+        run.short = attack_missing(guide, stats, bag, pool, gems, raw)
+        return finish(run.short and run.short .. ", the stash has none")
     end
     if wish.kind == "orb" then return use_orb(ctx, wish) or "opening a support socket" end
     if not ctx.act.has_room(wish.row.w or 1, wish.row.h or 1) then
@@ -1182,6 +1203,12 @@ function L.wants_town(ctx)
             return true
         end
     end
+    local short = run.search and attack_missing(guide, stats, core.inventory.get_items("main") or {}, idx.rows, gems, raw)
+    if short then
+        run.trip_level = level
+        ctx.event("guide: going to town to search the stash: " .. short)
+        return true
+    end
     return false
 end
 
@@ -1196,7 +1223,7 @@ function L.wants_room()
 end
 
 function L.skip_trip()
-    run.no_trip = run.trip_level
+    run.no_trip, run.search = run.trip_level, nil
 end
 
 local function step(ctx)
@@ -1204,6 +1231,7 @@ local function step(ctx)
     local area = ctx.area:get_id()
     if run.area ~= area then
         run.area, run.visit, run.wait = area, nil, nil
+        if run.short and ctx.area:is_town() then run.town_level, run.short = nil, nil end
         for key in pairs(run.blocked) do
             if (run.refused[key] or 0) < 2 and key:sub(1, 5) ~= "node " then run.blocked[key] = nil end
         end
@@ -1243,6 +1271,12 @@ local function step(ctx)
             if note then return note end
         end
     end
+    if run.placed and ctx.area:is_town() and run.town_level == stats.level then
+        run.placed = nil
+        for _, op in ipairs(wished(guide, stats, bag, read_index().rows or {}, gems, gems and raw)) do
+            if op.kind == "support" then run.visit, run.town_level = nil, nil end
+        end
+    end
     if c.guide_stash and ctx.area:is_town() and run.town_level ~= stats.level then return visit_stash(ctx, guide, stats, bag, gems, raw) end
     return nil
 end
@@ -1277,6 +1311,11 @@ end
 function L.reset()
     run = fresh()
     view.at = -math.huge
+end
+
+function L.started()
+    L.reread()
+    run.trip_level, run.no_trip, run.search = nil, nil, true
 end
 
 function L.reread()

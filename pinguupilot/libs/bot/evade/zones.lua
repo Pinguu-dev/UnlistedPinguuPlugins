@@ -5,6 +5,7 @@ local OBJECTS = {
     { path = "TornadoShotTornado", radius = 6, name = "tornado", foe = true },
     { path = "BloomPod", radius = 8, name = "spore vines" },
     { path = "HighbornSpore", radius = 8, name = "spores" },
+    { path = "volcano_markers", radius = 11, name = "volcano" },
 }
 local DEBUFFS = {
     generic_monster_flame_wall_dot = "flame wall", tornado_shot_damaging_debuff = "tornado", rain_of_spores_vines_aura = "spore vines",

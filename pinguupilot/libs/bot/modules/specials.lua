@@ -55,6 +55,7 @@ local SIM_SHARDS = {
 
 local AREAS = {
     MapVaalCity = "VaalCity",
+    MapMortuary = "Mortuary",
     MapVaalFoundry = "VaalFoundry",
     MapWetlands = "Wetlands",
     MapSandspit = "Sandspit",
@@ -694,6 +695,47 @@ function MAP.Wetlands(ctx, out)
             return
         end
     end
+end
+
+local MORTUARY_SWITCH = "Maps/Mortuary/Objects/LightSwitch"
+local MORTUARY_ROOM = "ControlRoom"
+local POWER_LIMIT_MS = 240000
+
+local function room_centre(ctx, name)
+    local ok, rooms = pcall(ctx.area.get_rooms, ctx.area)
+    for _, r in ipairs(ok and type(rooms) == "table" and rooms or {}) do
+        if tostring(r.path or ""):find(name, 1, true) and r.x and r.y then return { x = r.x, y = r.y } end
+    end
+    return nil
+end
+
+function MAP.Mortuary(ctx, out)
+    st.power = st.power or { since = ctx.now }
+    local w = st.power
+    if w.on then return end
+    for _, e in ipairs(by_path(MORTUARY_SWITCH)) do
+        w.id, w.at = e:get_id(), e:get_position() or w.at
+        if state_of(e, "switch_on") == 2 then
+            w.on = true
+            core.log("Bot: Mortuary: the power is on, the way to the boss is open")
+            return
+        end
+        if targetable(e) then
+            safe_lever(ctx, out, e, "Switch the power on for the boss")
+            return
+        end
+    end
+    if map_complete() then return end
+    w.at = w.at or room_centre(ctx, MORTUARY_ROOM)
+    if w.at then live(out, "mortuary_power", w.at, "Going to the control room", 8) end
+end
+
+function M.before_boss(ctx)
+    local w = st.power
+    if not w or w.on or ctx.now - w.since > POWER_LIMIT_MS then return false end
+    if w.id and st.used[w.id] then return false end
+    local black = ctx.tasks and ctx.tasks.blacklist or {}
+    return not (black["special:mortuary_power"] or w.id and black["special:" .. tostring(w.id)])
 end
 
 function MAP.VaalFoundry(ctx, out)
