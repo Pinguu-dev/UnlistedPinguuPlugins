@@ -2,6 +2,7 @@ local SkillHandler = require("handler")
 local Poe = SkillHandler.Poe
 local ERarity = SkillHandler.ERarity
 local S = require("handlers.custom.shared")
+local State = require("handlers.custom.evistate")
 
 local MIN_STEP = 8
 local EXTRACT_NEAR = 25
@@ -51,6 +52,7 @@ H.settings = {
     stealthCanFly = false,
     needEngulfed = false,
     minShades = 1,
+    stealthFillBelow = -1,
     orbit = 22,
     castRange = 15,
     spinMs = 150,
@@ -60,7 +62,7 @@ H.settingLabels = {
     stealthRange = "Range in stealth", minRarity = "Min rarity", stealthMinRarity = "Min rarity in stealth",
     impaleStacks = "Need impale stacks", stealthImpaleStacks = "Need impale stacks in stealth",
     impaleCap = "Impale until (0 = off)", stealthImpaleCap = "Impale until in stealth", stealthCanFly = "Can fly in stealth",
-    needEngulfed = "Need Engulfed (Extraction)", minShades = "Min shades (Nightmare)", orbit = "Orbit radius (Whirl)",
+    needEngulfed = "Need Engulfed (Extraction)", minShades = "Min shades (Nightmare)", stealthFillBelow = "Fill shades below in stealth (Assault, -1 = shade limit, 0 = off)", orbit = "Orbit radius (Whirl)",
     castRange = "Spin step (Whirl)", spinMs = "Spin lock ms (Whirl)",
 }
 
@@ -127,6 +129,20 @@ function H:enemyInRange()
     if range <= 0 then return true end
     for _, c in ipairs(self:combat()) do
         if c.d <= range and self:isInRange(c.a, range, true, true) then return true end
+    end
+    return false
+end
+
+function H:stealthFillAny()
+    if self:sid() ~= "shadow_assault" or not S.inStealth(self) then return false end
+    local below = self.settings.stealthFillBelow
+    if below == nil or below < 0 then below = S.shadeLimit(self) end
+    return below > 0 and S.shades(self) < below
+end
+
+function H:assaultReady(target)
+    for _, row in ipairs(State.rows()) do
+        if row ~= self and row.item.enabled ~= false and row.item.id == "shadow_assault" and row:canUse(target) then return true end
     end
     return false
 end
@@ -281,12 +297,9 @@ function H:attackTarget(target)
     end
     local focus = self:focus(target, range, fly)
     if self:sid() ~= "shadow_extraction" then return focus end
-    if focus and focus:getRarity() >= ERarity.Unique then focus = nil end
-    if not self.settings.needEngulfed then
-        return focus or self:closestMatching(range, fly, function(c) return c.r < ERarity.Unique end)
-    end
-    if focus and focus:hasBuff(ENGULFED) then return focus end
-    return self:closestMatching(range, fly, function(c) return c.r < ERarity.Unique and c.a:hasBuff(ENGULFED) end)
+    if not self.settings.needEngulfed then return focus end
+    if focus and focus:hasBuff(ENGULFED) and self:isInRange(focus, range, true, fly) then return focus end
+    return self:closestMatching(range, fly, function(c) return c.a:hasBuff(ENGULFED) end)
 end
 
 function H:extractionSpot(actor)
@@ -313,6 +326,19 @@ function H:getActionFlag()
     return 0x0401
 end
 
+function H:updateTarget(target)
+    if self:sid() == "shadow_extraction" and self.thisActionInitiatedByThis and self:isCurrentAction() and self:isChannelingSkill()
+        and Poe.now() - self.lastExecuteTick >= self:calculateAnimationDuration() then
+        local t = self:attackTarget(target)
+        local spot = t and t:isAlive() and self:extractionSpot(t)
+        if spot then
+            self:updateActionLocation(nil, spot)
+            return
+        end
+    end
+    self:super():updateTarget(target)
+end
+
 function H:shouldPreventMovement(target)
     if (self.spinUntil or 0) > Poe.now() then return true end
     return SkillHandler.shouldPreventMovement(self, target)
@@ -337,7 +363,10 @@ function H:canUse(target)
     local stealth = S.inStealth(self)
     local range, fly = self:currentRange(), self:currentFly()
     local t = self:attackTarget(target)
-    if not t or not t:isAlive() then return false, "no target" end
+    if not t or not t:isAlive() then
+        if self:sid() == "shadow_extraction" and self.settings.needEngulfed and self:focus(nil, range, fly) then return false, "not engulfed" end
+        return false, "no target"
+    end
     if self:usesCap() then
         if not self:isInRange(t, range, true, fly) then return false, "target out of range" end
         local minR = stealth and self.settings.stealthMinRarity or self.settings.minRarity
@@ -349,25 +378,18 @@ function H:canUse(target)
     if not ok then return false, why end
     if self:usesCap() then
         if self:isKnives() and S.oneEnemy() and S.playerBuff("eclipse") then return false, "single" end
+        if self:isKnives() and self:assaultReady(target) then return false, "Shadow Assault first" end
         return true, nil
     end
     if not self:isInRange(t, range, true, fly) then return false, "target out of range" end
     local need = stealth and self.settings.stealthImpaleStacks or self.settings.impaleStacks
     local minR = stealth and self.settings.stealthMinRarity or self.settings.minRarity
     local id = self:sid()
-    local eclipse = S.playerBuff("eclipse")
-    if id == "blade_of_night" and S.oneEnemy() and eclipse and t:hasBuff(ENGULFED) then return false, "darkness" end
+    if id == "blade_of_night" and S.oneEnemy() and S.playerBuff("eclipse") and t:hasBuff(ENGULFED) then return false, "darkness" end
     if id == "shadow_assault" then
-        if eclipse and t:getRarity() >= ERarity.Unique then
-            minR, need = 0, 0
-        elseif S.oneEnemy() and eclipse then
-            if not t:hasBuff(ENGULFED) then return false, "darkness" end
-            minR, need = 0, 0
-        elseif t:getRarity() >= ERarity.Unique and not stealth then
-            return false, "stealth"
-        elseif S.oneEnemy() then
-            minR = 0
-        end
+        local single = S.oneEnemy()
+        if not stealth and not single then return false, "stealth" end
+        if single and not S.playerBuff("eclipse") or self:stealthFillAny() then minR = 0 end
     end
     if (minR or 0) > 0 and t:getRarity() < minR then return false, "target rarity too low" end
     if (need or 0) > 0 and S.impaleStacks(t) < need then return false, "impale stacks" end

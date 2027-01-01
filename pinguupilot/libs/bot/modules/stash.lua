@@ -659,6 +659,7 @@ function M.identify_one(mc)
         return false
     end
     local r = core.inventory.apply("main", scroll, "main", row, { queued = true })
+    require("bot.act").keep(r)
     if not r then st.id_failed[k] = true end
     return true
 end

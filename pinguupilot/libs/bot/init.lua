@@ -503,6 +503,7 @@ local PUSH_HOLD_MS = 250
 local BOXED_CELLS = 8
 local BOXED_MS = 400
 local FLEE_HOLD_MS = 3000
+local BOXED_ROLL_MS = 1200
 
 local function crowd(rows, x, y)
     local n = 0
@@ -533,6 +534,11 @@ local function retreat_cell(ctx)
     return nil
 end
 
+function survive.boxed_in(ctx)
+    local b = survive.boxed
+    return b ~= nil and b.told == true and ctx.now - b.seen <= 500 and Move.dist(b, ctx.pos) <= BOXED_CELLS
+end
+
 function survive.push(ctx, cell, hold)
     local b = survive.boxed
     if not b or ctx.now - b.seen > 500 or Move.dist(b, ctx.pos) > BOXED_CELLS then
@@ -556,7 +562,7 @@ function survive.push(ctx, cell, hold)
         return
     end
     p.seen = ctx.now
-    if ctx.now - p.at > PUSH_STUCK_MS and Move.roll(ctx, cell, nil, true) then
+    if ctx.now - p.at > (survive.boxed_in(ctx) and BOXED_ROLL_MS or PUSH_STUCK_MS) and Move.roll(ctx, cell, nil, true) then
         p.at = ctx.now
         core.log("Bot: surrounded, rolling out")
     end
@@ -598,7 +604,7 @@ function survive.flee(ctx, v)
         survive.flee_cell, survive.flee_at = retreat_cell(ctx), nil
     end
     if not survive.flee_cell then return false end
-    if not survive.flee_at or ctx.now - survive.flee_at > 300 then
+    if (not survive.flee_at or ctx.now - survive.flee_at > 300) and not survive.boxed_in(ctx) then
         Move.issue(survive.flee_cell)
         survive.flee_at = ctx.now
     end
@@ -681,7 +687,7 @@ function Bot.survive_watch(ctx)
     end
     if survive.dest and not Engine.clear_way(survive.dest) then survive.dest = nil end
     if survive.dest and now - survive.dest_at < 2500 and Move.dist(ctx.pos, survive.dest) > 5 then
-        if now - survive.issued_at > 300 then
+        if now - survive.issued_at > 300 and not survive.boxed_in(ctx) then
             Move.issue(survive.dest)
             survive.issued_at = now
         end
@@ -813,6 +819,7 @@ local function finish_map(reason)
     Bot.map.finished = true
     Bot.map.exit_reason = reason
     if Bot.map.story then return end
+    if Bot.by_id.device then Bot.by_id.device.ended(reason) end
     Stats.add_map(Bot.map)
     Bot.session.maps = Bot.session.maps + 1
 end
@@ -1778,6 +1785,7 @@ function Bot.tick(now)
     Move.poll_tracked()
     Move.poll_sprint(now)
     Act.release_due(now)
+    Act.collect()
     if not Bot.running then return end
     if poll_login(now) then return end
     if not Bot.relogging and core.get_stage() == core.stage.CHARACTER_SELECT and not Bot.relog_failed then

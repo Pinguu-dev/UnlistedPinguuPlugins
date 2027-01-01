@@ -98,7 +98,8 @@ function RampageSkillHandler:travel(destination, locations, costs)
     if not nextLoc then return false end
     if self:baseCanUse(nil) then
         self.lastUseType = "travel"
-        if self:startAction(nil, nextLoc) then self:onUse() end
+        if not self:startAction(nil, nextLoc) then return false end
+        self:onUse()
         return true
     end
     return false

@@ -213,6 +213,24 @@ local function block_refused(nodes)
         if at and os.time() - (tonumber(at) or 0) <= REFUSED_KEEP_S then blacklist[n.id] = true end
     end
 end
+local running = nil
+local unfinished = {}
+local MAX_UNFINISHED = 2
+
+function M.ended(reason)
+    local node = running
+    running = nil
+    if not node or King.active() then return end
+    local place = place_of(node)
+    if reason == "map done" then unfinished[place] = nil end
+    if reason ~= "nothing left" then return end
+    unfinished[place] = (unfinished[place] or 0) + 1
+    if unfinished[place] < MAX_UNFINISHED then return end
+    unfinished[place] = nil
+    refuse_node(node)
+    core.log("Bot: " .. tostring(node.name) .. " could not be finished " .. MAX_UNFINISHED .. " times, leaving it out for " .. REFUSED_KEEP_S / 3600 .. " hours")
+end
+
 local sends = {}
 local stuck = {}
 local omen_toggled = {}
@@ -230,7 +248,10 @@ function M.on_area(area)
                 core.log("Bot: " .. tostring(st.node.name) .. " opened as " .. tostring(area:get_name()) .. ": your Atlas tree makes corrupted waystones open a random map, it still counts as " .. tostring(st.node.name))
             end
         end
-        if st.node then node_fails[place_of(st.node)] = nil end
+        if st.node then
+            node_fails[place_of(st.node)] = nil
+            running = { id = st.node.id, x = st.node.x, y = st.node.y, name = st.node.name }
+        end
     end
     st = fresh(st.pins)
     sends = {}
@@ -511,9 +532,23 @@ local function ensure_tab(ctx, tab, what)
     return "running", "loading " .. what .. " stash tab " .. label
 end
 
+local function request_pages(ctx, tabs)
+    for _, tab in ipairs(tabs) do
+        local state = core.stash.get_tab_state(tab)
+        if state and state.hidden and state.parent and not state.loaded and state.layout ~= "breach" then
+            local okP, parent = pcall(core.stash.get_tab_state, { record = state.parent })
+            if okP and type(parent) == "table" and parent.shown and ctx.act.every("device_load_" .. tab_label(tab), 2500, ctx.now) then
+                core.stash.load_tab(tab)
+            end
+        end
+    end
+end
+
 local function ensure_tabs(ctx, tabs, what)
     st.tab_tries = st.tab_tries or {}
-    for _, tab in ipairs(expand_tabs(tabs)) do
+    tabs = expand_tabs(tabs)
+    request_pages(ctx, tabs)
+    for _, tab in ipairs(tabs) do
         local key = what .. "|" .. tab_label(tab)
         st.tab_tries[key] = st.tab_tries[key] or ctx.now
         if ctx.now - st.tab_tries[key] < TAB_WAIT_MS then
@@ -612,6 +647,7 @@ local function apply_actions(ctx, mc, row, target_inv, actions, sig)
                             ctx.log_once("stuck " .. key, "Bot: " .. tostring(a.name) .. " did not change " .. tostring(row.name) .. ", giving up on it")
                         else
                             local r, w = core.inventory.apply(src, cur, target_inv, row, { queued = true })
+                            ctx.act.keep(r)
                             if not r then
                                 core.log("Bot: using " .. tostring(a.name) .. " refused: " .. tostring(w))
                             else
@@ -1113,6 +1149,7 @@ local function reset_node_state()
     st.tablet_plan = nil
     st.usable = nil
     st.tablet_stash_done = nil
+    st.tablet_tabs_read = nil
     st.prefetch_at, st.prefetch_done, st.prefetched = nil, nil, nil
     st.tablet_needed = nil
     st.tablets_rechecked = nil
@@ -1436,9 +1473,23 @@ local function tablet_stash(ctx, mc)
     if not open then return "running", note end
     local slots = tablet_slots_cfg(mc)
     local tabs = tablet_tab_names(mc)
-    local r, n = ensure_tabs(ctx, tabs, "tablet")
-    if r then return r, n end
-    local choices = tablet_choices(ctx, mc, slots, true)
+    local choices = nil
+    if st.tablet_tabs_read then
+        local found, _, closed = tablet_choices(ctx, mc, slots, true)
+        choices = found
+        for index, slot in ipairs(slots) do
+            if slot.enabled and found[index] == nil and not closed[index] then
+                choices = nil
+                break
+            end
+        end
+    end
+    if not choices then
+        local r, n = ensure_tabs(ctx, tabs, "tablet")
+        if r then return r, n end
+        st.tablet_tabs_read = true
+        choices = tablet_choices(ctx, mc, slots, true)
+    end
     if next(choices) == nil then
         local rows, unloaded = loaded_rows(tabs)
         local seen = 0

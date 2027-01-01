@@ -34,6 +34,7 @@ local NEARBY_CAP = 30
 local IDLE_GIVE_UP_MS = 6000
 local WAKE_FAR_MS = 4000
 local PARK_AFTER_MS = 20000
+local PARK_BEGUN_MS = 60000
 local PARK_MS = 90000
 local PARK_RANGE = 80
 
@@ -1130,6 +1131,32 @@ local function stand_for(path, p)
     return nil
 end
 
+local function trail(ctx, own, e, p)
+    if ctx.now - (own.trail_at or -math.huge) < 1500 then return end
+    own.trail_at = ctx.now
+    local okM, machine = pcall(e.get_state_machine, e)
+    local now, was, changed = {}, own.trail or {}, {}
+    for k, v in pairs(okM and type(machine) == "table" and machine or {}) do
+        now[k] = v
+        if was[k] ~= v then changed[#changed + 1] = tostring(k) .. "=" .. tostring(v) end
+    end
+    table.sort(changed)
+    own.trail = now
+    core.log(string.format("Bot: boss trail: me %d,%d boss %d,%d life %.0f immune %s tried %.0f s %s", ctx.pos.x, ctx.pos.y, p.x, p.y, own.life or -1,
+        tostring(e:cannot_be_damaged()), (own.tried or 0) / 1000, table.concat(changed, " ")))
+    if not own.points then
+        local okP, points = pcall(ctx.area.get_room_points, ctx.area)
+        if okP and type(points) == "table" then
+            own.points = true
+            local near = {}
+            for _, r in ipairs(points) do
+                if Move.dist(r, p) < 700 and #near < 40 then near[#near + 1] = string.format("%s@%d,%d", tostring(r.name), r.x, r.y) end
+            end
+            core.log("Bot: boss trail points: " .. table.concat(near, " "))
+        end
+    end
+end
+
 local function run_fight(task, ctx)
     local id = task.entity_id
     local e = core.object_manager.get_entity(id)
@@ -1222,12 +1249,13 @@ local function run_fight(task, ctx)
     if own and d < PARK_RANGE then
         local okL, life = pcall(e.get_health, e)
         life = okL and tonumber(life) or nil
-        if life and own.life and life < own.life then own.tried = 0 end
+        if life and own.life and life < own.life then own.tried, own.begun = 0, true end
         own.life = life or own.life
         if own.tried_at and ctx.now - own.tried_at < 1000 then own.tried = (own.tried or 0) + ctx.now - own.tried_at end
         own.tried_at = ctx.now
+        if own.begun and bossish and e:cannot_be_damaged() == true then trail(ctx, own, e, p) end
     end
-    if bossish and own and (own.tried or 0) > PARK_AFTER_MS then
+    if bossish and own and (own.tried or 0) > (own.begun and PARK_BEGUN_MS or PARK_AFTER_MS) then
         local name, parked = own.name, 0
         local okM, machine = pcall(e.get_state_machine, e)
         local states = {}

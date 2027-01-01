@@ -54,7 +54,8 @@ function WhirlingSlashTravelSkillHandler:travel(destination, locations, costs)
         return true
     end
     if self:baseCanUse(nil) then
-        if self:startAction(nil, nextLoc) then self:onUse() end
+        if not self:startAction(nil, nextLoc) then return false end
+        self:onUse()
         return true
     end
     return false

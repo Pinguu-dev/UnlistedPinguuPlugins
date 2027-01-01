@@ -74,12 +74,14 @@ function H:canUse(target)
 end
 
 function H:use(target, location)
+    if not self:baseCanUse(target) then return end
     local loc = self:tornadoNear(target, location)
     if loc then
         self:super():use(nil, loc)
         return
     end
     if self:onlyVortex() or not self:meetsFallbackRarity(target) then return end
+    if not self:isInRange(target, self.settings.range, true, self.settings.canFly ~= false) then return end
     self:super():use(target, location)
 end
 

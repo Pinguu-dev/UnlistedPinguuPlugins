@@ -26,6 +26,23 @@ H.settings = {
     improvedTargeting = true,
 }
 
+H.settingLabels = {
+    useLimit = "Stop at the rod limit",
+    rareLimit = "Rod limit on a Rare",
+    uniqueLimitMultiplier = "Unique multiplier (times the Rare limit)",
+    radius = "Count rods this close to the target",
+    improvedTargeting = "Scan all Rare+ enemies, not only the target",
+}
+
+function H:weaponSetActive()
+    local row = self:getSkillObject()
+    if not row then return false, "skill not on this character" end
+    local ok, why = self.runner.set_ok(self)
+    if not ok then return false, why end
+    if self.item.set == nil and row.weapon_ok == false then return false, "not on the active weapon set" end
+    return true, nil
+end
+
 function H:rods()
     return Poe.cached("stormblast_rods", function()
         local out = {}
@@ -76,6 +93,8 @@ function H:improvedTarget(target)
 end
 
 function H:canUse(target)
+    local active, off = self:weaponSetActive()
+    if not active then return false, off end
     local ok, why = self:baseCanUse(target)
     if not ok then return false, why end
     if self.settings.improvedTargeting then
@@ -97,10 +116,12 @@ function H:use(target, location)
 end
 
 function H:getCurrentMaxSkillDistance()
+    if not self:weaponSetActive() then return 0, false end
     return self.settings.range or 0, self.settings.canFly == true
 end
 
 function H:prefire(location)
+    if not self:weaponSetActive() then return false end
     if not self:baseCanUse(nil) then return false end
     if not self:isInRange(location, self.settings.range, true, self.settings.canFly) then return false end
     local limit = self:rodLimit(ERarity.Rare)

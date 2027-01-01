@@ -17,14 +17,16 @@ H.settings = {
     range = 100,
 }
 
+H.settingLabels = { minDarkness = "Min Darkness", range = "Enemy within (0 = always)" }
+
 function H:darkness()
-    return S.rawPlayerStat("current_darkness")
+    return S.rawPlayerStat("current_darkness") or 0
 end
 
 function H:canUse(target)
     if S.playerBuff("eclipse") then return false, "eclipse up" end
     local d = self:darkness()
-    if d ~= nil and d < (self.settings.minDarkness or 0) then return false, "darkness " .. d end
+    if d < (self.settings.minDarkness or 0) then return false, "darkness " .. d end
     if not S.enemyInRange(self, self.settings.range) then return false, "no enemy in range" end
     local ok, why = self:baseCanUse(nil)
     if not ok then return false, why end
@@ -32,6 +34,7 @@ function H:canUse(target)
 end
 
 function H:use(target, location)
+    if not self:canUse(target) then return end
     self:useOnSelf()
 end
 
@@ -40,7 +43,7 @@ function H:getActionFlag()
 end
 
 function H:debugText()
-    return ("Glory %d | Darkness %s | Eclipse %s"):format(self:getGlory(), tostring(self:darkness() or "?"), S.playerBuff("eclipse") and "up" or "down")
+    return ("Glory %d | Darkness %s | Eclipse %s"):format(self:getGlory(), tostring(self:darkness()), S.playerBuff("eclipse") and "up" or "down")
 end
 
 return H

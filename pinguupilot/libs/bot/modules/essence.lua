@@ -38,6 +38,7 @@ local function corrupt_step(e, m, task, ctx)
     if ctx.act.every("vaal:" .. task.key, 700, ctx.now) then
         task.state.orb_sends += 1
         local r, w = core.inventory.use_on_entity("main", orb, e, { queued = true })
+        ctx.act.keep(r)
         if r and r.ticket then
             task.state.orb_ticket = r.ticket
         elseif r then

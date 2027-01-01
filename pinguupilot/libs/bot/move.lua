@@ -1606,6 +1606,14 @@ function Move.to(ctx, cell, key, opts)
         Move.status = "blinking"
         return "moving"
     end
+    if not sprinting and ctx.pilot and ctx.pilot.can_travel and dist(pos, cell) > 20 and not (tostring(key):find("^fight") and ctx.pilot.in_reach()) and ctx.pilot.can_travel() then
+        ctx.pilot.travel_along(Move.ahead(pos, 120), ctx.now)
+        local with = ctx.pilot.traveling()
+        if with then
+            Move.status = "travelling with " .. tostring(with)
+            return "moving"
+        end
+    end
     if ev and not sprinting and ev.shroud_travel ~= false and ctx.pilot and ctx.pilot.dash_along and not (tostring(key):find("^fight") and ctx.pilot.in_reach()) and dist(pos, cell) > 20 then
         ctx.pilot.dash_along(Move.ahead(pos, 60), ctx.now)
         if ctx.pilot.dashing() then

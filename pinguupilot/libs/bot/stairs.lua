@@ -1,6 +1,6 @@
 local Stairs = {}
 
-local SAME_PAD = 12
+local SAME_PAD = 40
 local CROSS_COST = 5
 local GUESS_COST = 200
 local GOAL_RADIUS = 3

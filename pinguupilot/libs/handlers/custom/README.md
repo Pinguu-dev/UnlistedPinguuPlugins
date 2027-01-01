@@ -41,7 +41,7 @@ Settings get a UI automatically: number -> number field, boolean -> switch, a ke
 | `canUse(target)` -> `ok, reason` | rotation and combos, top to bottom |
 | `use(target, location)` | after `canUse` said yes |
 | `shouldPreventMovement(target)` | true while your action must not be interrupted |
-| `needsPathfinding()` / `travel(dest, locations, costs)` | travel key held; `dest` = cursor cell, `locations`/`costs` = path to it |
+| `travel(dest, locations, costs)` | travel key held, orbwalker, or the bot walking (the last two only when the handler was picked in the dropdown, not with Auto); `locations`/`costs` = path to `dest`. Return true while the skill moves you, false to walk |
 | `stopAttacking()` / `stopTravel()` | the combat / travel key was let go |
 | `debugText()` | optional, shown live in the skill's panel |
 

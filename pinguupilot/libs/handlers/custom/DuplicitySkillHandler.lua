@@ -5,12 +5,54 @@ local S = require("handlers.custom.shared")
 local RESTOP_MS = 500
 local STARTUP_MS = 200
 local IDLE_STARTUP_MS = 120
+local LATE_START_MS = 1500
+local STEER_MS = 75
 local HEAVY_SCAN = 40
+local SWING_RANGE = 32
+
+local function near(range)
+    return Poe.cached("dup_near:" .. range, function()
+        local out = {}
+        for _, row in ipairs(require("snapshot").threats({ range = range, limit = 60 }) or {}) do
+            if row.entity then out[#out + 1] = Poe.wrap(row.entity, row) end
+        end
+        return out
+    end)
+end
+
+local function cone_hits(a, to, foot)
+    local ok, pat = pcall(a.e.get_damage_pattern, a.e)
+    if not ok or not pat or pat.shape_ordinal ~= 0 or (pat.length or 0) <= 0 then return false end
+    local okf, face = pcall(a.e.get_facing, a.e)
+    local from = a:getWorld()
+    if not okf or not face or not from then return false end
+    local dx, dy = to.x - from.x, to.y - from.y
+    local rotation = face.radians + (pat.rotation or 0)
+    local fx, fy = math.sin(rotation), -math.cos(rotation)
+    local forward = fx * dx + fy * dy
+    if forward < -foot or forward > pat.length + a:getObjectSize() * Poe.CELL + foot then return false end
+    local half = (pat.angle or 0) / 2
+    if half <= 0 then half = 0.35 end
+    return math.abs(fx * dy - fy * dx) <= math.abs(forward) * math.tan(math.min(half, 1.4)) + foot
+end
+
+local function in_cone()
+    return Poe.cached("dup_cone", function()
+        local me = Poe.getLocalPlayer()
+        local to = me and me:getWorld()
+        if not to then return false end
+        local foot = me:getObjectSize() * Poe.CELL
+        for _, a in ipairs(near(HEAVY_SCAN)) do
+            if a:isCurrentlyLiveObject() and cone_hits(a, to, foot) then return true end
+        end
+        return false
+    end) == true
+end
 
 local H = SkillHandler:extend()
 
 H.shortName = "[S] Duplicity"
-H.description = "Baits an incoming swing or projectile aimed at you, holds the bait, then releases so your other attacks can hit. Never baits cone attacks."
+H.description = "Baits an incoming swing or projectile aimed at you, holds the bait, then releases so your other attacks can hit. Never baits a cone attack that is about to hit you."
 H.manualOnly = true
 
 H:setCanHandle(function(info)
@@ -18,7 +60,8 @@ H:setCanHandle(function(info)
 end)
 
 H.settings = {
-    swingRange = 32,
+    meleeRange = 20,
+    swingRange = SWING_RANGE,
     projectileRange = 30,
     maxHoldMs = 1000,
     yieldMs = 250,
@@ -27,7 +70,7 @@ H.settings = {
     skipInStealth = true,
 }
 
-H.settingLabels = { swingRange = "Swing range", projectileRange = "Projectile block", maxHoldMs = "Hold ms", yieldMs = "Yield ms", skipPrimedStun = "Skip on stagger bar", stunBarPercent = "Stagger bar %" }
+H.settingLabels = { meleeRange = "Walk up to (melee block)", swingRange = "Swing range", projectileRange = "Projectile block", maxHoldMs = "Hold ms", yieldMs = "Yield ms", skipPrimedStun = "Skip on stagger bar", stunBarPercent = "Stagger bar %", skipInStealth = "Skip in stealth" }
 
 function H:setup()
     self.holdTick = 0
@@ -77,8 +120,9 @@ end
 function H:otherSkillPlaying()
     local me = Poe.getLocalPlayer()
     local st = me and S.actionState(me.e)
-    if not st or not st.busy or st.moving then return false end
-    return st.skill_instance_id ~= nil and st.skill_instance_id ~= self.skillId and not self:isCurrentAction()
+    if not st or self:isCurrentAction() then return false end
+    if st.moving then return true end
+    return st.busy == true and st.skill_instance_id ~= nil and st.skill_instance_id ~= self.skillId
 end
 
 function H:swinging(a)
@@ -99,45 +143,110 @@ function H:token(kind, id, st)
     return "s:" .. tostring(st and st.sequence or 0)
 end
 
+local function in_high_danger()
+    return Poe.cached("dup_high", function()
+        local me = Poe.getLocalPlayer()
+        return me ~= nil and S.highDanger(me:getLocation())
+    end) == true
+end
+
+function H:swingRange()
+    local range = self.settings.swingRange or 0
+    return range > 0 and range or SWING_RANGE
+end
+
+function H:swingThreat(a)
+    local yes, st = self:swinging(a)
+    if not yes then return false end
+    local d = a:getDistanceToPlayer()
+    if d <= HEAVY_SCAN and in_high_danger() then return true, st end
+    local range = self:swingRange()
+    return d <= range and self:aimedAtMe(st) and self:isInRange(a, range, true, false), st
+end
+
+function H:projectileThreat(a)
+    local range = self.settings.projectileRange or 0
+    return range > 0 and a.e:is_valid() == true and self:isInRange(a, range, true, true)
+end
+
+function H:threats()
+    return Poe.cached("dup_threats:" .. tostring(self.item.uid), function()
+        local out = {}
+        local open, any = math.huge, math.huge
+        local function consider(a, tok)
+            local d = a:getDistanceToPlayer()
+            local t = { id = a:getActorId(), loc = a:getLocation(), tok = tok }
+            if d < any then out.any, any = t, d end
+            if d < open and self.baited[t.id] ~= tok then out.open, open = t, d end
+        end
+        for _, a in ipairs(near(math.max(HEAVY_SCAN, self:swingRange()))) do
+            local yes, st = self:swingThreat(a)
+            if yes then consider(a, self:token("s", nil, st)) end
+        end
+        local range = self.settings.projectileRange or 0
+        if range > 0 then
+            for _, p in ipairs(core.combat.get_projectiles({ max_distance = range + 5, hostile_only = true, at_player_only = true }) or {}) do
+                local a = p.entity and p.position and Poe.wrap(p.entity, { x = p.position.x, y = p.position.y, distance = p.distance })
+                if a and a.id and self:projectileThreat(a) then consider(a, self:token("p", a.id)) end
+            end
+        end
+        return out
+    end)
+end
+
 function H:findThreat(allowSpent)
-    local me = Poe.getLocalPlayer()
-    if not me then return nil end
-    local high = S.highDanger(me:getLocation())
-    local open, od, any, ad = nil, math.huge, nil, math.huge
-    local function consider(t)
-        if t.d < ad then any, ad = t, t.d end
-        if self.baited[t.id] ~= t.tok and t.d < od then open, od = t, t.d end
-    end
-    local reach = math.max(HEAVY_SCAN, self.settings.swingRange or 32)
-    for _, a in ipairs(S.targets(reach + 10)) do
-        local d = a:getDistanceToPlayer()
-        if d <= reach then
-            local yes, st = self:swinging(a)
-            if yes then
-                local ok = (high and d <= HEAVY_SCAN) or (self:aimedAtMe(st) and d <= (self.settings.swingRange or 32) and self:isInRange(a, self.settings.swingRange, true, false))
-                if ok then consider({ id = a:getActorId(), d = d, loc = a:getLocation(), tok = self:token("s", nil, st), kind = "s" }) end
-            end
-        end
-    end
-    if (self.settings.projectileRange or 0) > 0 then
-        for _, p in ipairs(core.combat.get_projectiles({ max_distance = self.settings.projectileRange + 5, hostile_only = true, at_player_only = true }) or {}) do
-            if p.id and p.position then
-                consider({ id = p.id, d = p.distance or 0, loc = Poe.Loc(p.position.x, p.position.y), tok = self:token("p", p.id), kind = "p" })
-            end
-        end
-    end
-    if allowSpent then return any end
-    return open
+    if not Poe.getLocalPlayer() then return nil end
+    local found = self:threats()
+    if allowSpent then return found.any end
+    return found.open
 end
 
 function H:swingEnded()
-    local id = self.swingId ~= 0 and self.swingId or self.pendingId
-    if id == 0 then return false end
-    local e = core.object_manager.get_entity(id)
+    if self.swingId == 0 then return false end
+    local e = core.object_manager.get_entity(self.swingId)
     if not e then return true end
-    if self.swingToken and self.swingToken:sub(1, 2) == "p:" then return false end
-    local st = S.actionState(e)
-    return not (st and st.attacking == true)
+    local a = Poe.wrap(e)
+    if self.swingToken and self.swingToken:sub(1, 2) == "p:" then return not self:projectileThreat(a) end
+    return not self:swingThreat(a)
+end
+
+function H:channelSkillId()
+    local me = Poe.getLocalPlayer()
+    local st = me and S.actionState(me.e)
+    return st and st.skill_instance_id or self.skillId
+end
+
+function H:withLiveKey(fn, ...)
+    local key = self.skillId
+    self.skillId = self:channelSkillId()
+    fn(self, ...)
+    self.skillId = key
+end
+
+function H:sendStop()
+    if self:isCurrentAction() then self:withLiveKey(self.stopAction) end
+end
+
+function H:steerChannel(loc)
+    if Poe.now() - (self.steerTick or 0) <= STEER_MS then return end
+    self.steerTick = Poe.now()
+    local origin = Poe.getLocalPlayer():getLocation()
+    if origin:getDistanceXY(loc) > 120 then loc = origin:towards(loc, 115) end
+    self:withLiveKey(self.updateActionLocation, nil, loc)
+end
+
+function H:confirmSwing()
+    local late = self.started
+    if self.holdTick <= 0 and not self.stopSent and late and Poe.now() - late.at < LATE_START_MS then
+        self.holdTick = Poe.now()
+        self.pendingId, self.pendingToken = late.id, late.tok
+        self.staggerAtStart, self.heldStealth = late.stagger, late.stealth
+    end
+    if self.pendingId == 0 or self.swingId ~= 0 then return end
+    self.swingId, self.swingToken = self.pendingId, self.pendingToken
+    self.baited[self.pendingId] = self.pendingToken
+    self.pendingId = 0
+    self.started = nil
 end
 
 function H:releaseReason()
@@ -155,7 +264,7 @@ function H:release(reason)
     if self.stopSent then
         if now - self.releaseTick > RESTOP_MS then
             self.releaseTick = now
-            self:stopAction()
+            self:sendStop()
         end
         return
     end
@@ -164,7 +273,7 @@ function H:release(reason)
     if map[reason] then self:mark(map[reason]) end
     self.releaseTick = now
     self:clearHold()
-    self:stopAction()
+    self:sendStop()
 end
 
 function H:onPulse()
@@ -180,16 +289,13 @@ function H:onPulse()
         end
     end
     if self:isCurrentAction() then
-        if self.pendingId ~= 0 and self.swingId == 0 then
-            self.swingId = self.pendingId
-            self.swingToken = self.pendingToken
-            if self.pendingToken then self.baited[self.pendingId] = self.pendingToken end
-            self.pendingId = 0
-        end
+        self:confirmSwing()
         return
     end
     self.stopSent = false
-    if self.holdTick > 0 then
+    if self.holdTick > 0 and in_cone() then
+        self:clearHold()
+    elseif self.holdTick > 0 then
         local age = Poe.now() - self.holdTick
         if age > (self:otherSkillPlaying() and STARTUP_MS or IDLE_STARTUP_MS) then
             self:mark("nostart")
@@ -200,9 +306,9 @@ function H:onPulse()
 end
 
 function H:canUse(target)
-    if S.coneAt() then return false, "cone" end
+    if in_cone() then return false, "cone" end
     local now = Poe.now()
-    if self.holdTick > 0 and not self:isCurrentAction() and now - self.holdTick < STARTUP_MS then return false, "baiting" end
+    if self.holdTick > 0 and not self:isCurrentAction() and now - self.holdTick < STARTUP_MS then return true, "baiting" end
     if self:isCurrentAction() or self.holdTick > 0 then return false, "baiting" end
     if now - self.releaseTick < self:yieldLimit() then return false, "recent" end
     if self.settings.skipInStealth and S.realStealth(self) then return false, "stealth" end
@@ -221,6 +327,9 @@ function H:use(target, location)
     if self.holdTick > 0 or self:isCurrentAction() then return end
     local t = self:findThreat(false)
     if not t then return end
+    if not self:startAction(nil, t.loc) then return end
+    self:onUse()
+    self:mark("cast")
     self.holdTick = Poe.now()
     self.stopSent = false
     self.heldStealth = S.realStealth(self)
@@ -229,8 +338,7 @@ function H:use(target, location)
     self.swingToken = nil
     self.pendingId = t.id
     self.pendingToken = t.tok
-    self:mark("cast")
-    if self:startAction(nil, t.loc) then self:onUse() end
+    self.started = { at = self.holdTick, id = t.id, tok = t.tok, stagger = self.staggerAtStart, stealth = self.heldStealth }
 end
 
 function H:updateTarget(target)
@@ -238,7 +346,7 @@ function H:updateTarget(target)
         if self.holdTick > 0 and self:isCurrentAction() then self:release("disabled") end
         return
     end
-    if S.coneAt() and self.holdTick > 0 and self:isCurrentAction() then
+    if in_cone() and self.holdTick > 0 and self:isCurrentAction() then
         self:release("cone")
         return
     end
@@ -246,7 +354,7 @@ function H:updateTarget(target)
         local now = Poe.now()
         if now - self.releaseTick > RESTOP_MS then
             self.releaseTick = now
-            self:stopAction()
+            self:sendStop()
         end
         return
     end
@@ -260,10 +368,7 @@ function H:updateTarget(target)
     local id = self.swingId ~= 0 and self.swingId or self.pendingId
     local e = id ~= 0 and core.object_manager.get_entity(id) or nil
     local p = e and e:get_position()
-    if p and Poe.now() - (self.steerTick or 0) > 75 then
-        self.steerTick = Poe.now()
-        self:updateActionLocation(nil, Poe.Loc(p.x, p.y))
-    end
+    if p then self:steerChannel(Poe.Loc(p.x, p.y)) end
 end
 
 function H:stopAttacking()
@@ -271,12 +376,12 @@ function H:stopAttacking()
 end
 
 function H:shouldPreventMovement(target)
-    if S.coneAt() then return false end
+    if in_cone() then return false end
     return self.holdTick > 0 and Poe.now() - self.holdTick <= self:holdLimit()
 end
 
 function H:getCurrentMaxSkillDistance()
-    return 0, false
+    return self.settings.meleeRange or 0, false
 end
 
 function H:getActionFlag()

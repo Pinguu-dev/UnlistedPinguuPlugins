@@ -25,6 +25,23 @@ function Act.every(key, ms, now)
     return true
 end
 
+local tickets = {}
+
+function Act.keep(r)
+    if type(r) == "table" and r.ticket then tickets[#tickets + 1] = r.ticket end
+    return r
+end
+
+function Act.collect()
+    for i = #tickets, 1, -1 do
+        local r, why = core.inventory.poll_message(tickets[i])
+        if r ~= nil or why ~= "pending" then
+            table.remove(tickets, i)
+            if r == nil then core.log("Bot: an item action was not done: " .. tostring(why)) end
+        end
+    end
+end
+
 function Act.reset()
     last = {}
     approach = {}

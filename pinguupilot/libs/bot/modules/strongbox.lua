@@ -144,11 +144,11 @@ local function ventor_cost(c)
     return 200
 end
 
-local function guards(p)
+local function guards(ctx, p)
     local best, bd = nil, math.huge
     for _, r in ipairs(require("snapshot").threats({ range = GUARD_RANGE + 60, limit = 30 }) or {}) do
         local immune = r.entity and r.entity:cannot_be_damaged() == true
-        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not immune then
+        if (r.health_percent == nil or r.health_percent > 0) and r.targetable ~= false and not immune and not ctx.bot.is_ignored(r.id) then
             local dx, dy = r.x - p.x, r.y - p.y
             if dx * dx + dy * dy <= GUARD_RANGE * GUARD_RANGE and r.distance < bd then best, bd = r, r.distance end
         end
@@ -250,7 +250,7 @@ return Pickup.module({
         if not p then return "fail", "gone" end
         s.last_action = s.last_action or ctx.now
         if c.locked then
-            local g = guards(p)
+            local g = guards(ctx, p)
             if g then
                 s.last_action = ctx.now
                 local res = Move.to(ctx, { x = g.x, y = g.y }, task.key .. ":guard:" .. tostring(g.id), { near = math.max(4, ctx.pilot.reach() * 0.6), circle = true })
@@ -277,7 +277,7 @@ return Pickup.module({
                 return "running", "walking to the box"
             end
             if ctx.act.every("craft:" .. task.key, 300, ctx.now) then
-                core.inventory.use_on_entity("main", item, e, { queued = true })
+                ctx.act.keep(core.inventory.use_on_entity("main", item, e, { queued = true }))
                 s.rolled_at, s.rolled_mods, s.rolled_id = ctx.now, nmods, c.identified
                 s.last_action = ctx.now
             end

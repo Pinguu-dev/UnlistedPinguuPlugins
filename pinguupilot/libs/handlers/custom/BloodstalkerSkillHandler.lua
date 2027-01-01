@@ -23,7 +23,7 @@ H.settingLabels = { range = "Clear range", maxRange = "Max range" }
 function H:nearestPrey()
     return Poe.cached("prey", function()
         local best, bd = nil, math.huge
-        for _, a in ipairs(S.targets(150)) do
+        for _, a in ipairs(S.targets(math.max(150, self.settings.maxRange or 0))) do
             if a:isAlive() and a:hasBuff("bloodstalker_designated") then
                 local d = a:getDistanceToPlayer()
                 if d < bd then best, bd = a, d end
@@ -46,12 +46,18 @@ function H:markTarget()
     return best
 end
 
+function H:mobsInside()
+    local me, range = Poe.getLocalPlayer(), self.settings.range or 0
+    if not me or range <= 0 then return false end
+    local loc = me:getLocation()
+    return (core.combat.count_enemies({ x = loc.X, y = loc.Y }, range, { los = true, flyable = true }) or 0) > 0
+end
+
 function H:canUse(target)
     local prey = self:nearestPrey()
     if (self.markTick or 0) > 0 and Poe.now() - self.markTick < 800 and not prey then return false, "marking" end
     if S.realStealth(self) then return false, "stealth" end
-    local me = Poe.getLocalPlayer()
-    if me and (self.settings.range or 0) > 0 and me:getCloseAttackableEnemyCount(self.settings.range) > 0 then return false, "too close" end
+    if self:mobsInside() then return false, "too close" end
     if prey and (S.playerBuff("eclipse") or prey:getDistanceToPlayer() <= (self.settings.maxRange or 0)) then return false, "prey up" end
     if not self:markTarget() then return false, "no mark" end
     local ok, why = self:baseCanUse(nil)
@@ -60,8 +66,9 @@ function H:canUse(target)
 end
 
 function H:use(target, location)
-    self.markTick = Poe.now()
+    local previous = self.lastUseTick
     self:useOnSelf()
+    if self.lastUseTick ~= previous then self.markTick = self.lastUseTick end
 end
 
 function H:getActionFlag()

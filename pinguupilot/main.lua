@@ -610,7 +610,7 @@ local function orbwalk(now, focused)
     if not pos or not cell then return true end
     local ctx = { now = now, pos = pos }
     orb.cell = cell
-    if orb.dashing(me, now) then return true end
+    if orb.dashing(me, now) or orb.traveling then return true end
     if s.orb_roll:get() and not orb.shroud_next and not orb.chaining then
         if OrbMove.can_roll() and now - orb.roll_at > 60 then
             local to = cell
@@ -1324,7 +1324,7 @@ function runner.cast(h, target, location, opts)
             local used_before = last_used[item.id]
             mark_used(item.id)
             local okc, chan = pcall(h.isChannelingSkill, h)
-            if not (okc and chan) then held[key] = true end
+            if not (okc and chan) then held[key] = h.holdsInput and "long" or true end
             cast.freed[key] = nil
             if location then
                 h.lastCastLoc = location
@@ -1500,6 +1500,17 @@ local function instance_for(item)
     return inst
 end
 
+require("handlers.custom.evistate").rows = function()
+    return Poe.cached("evistate:rows", function()
+        local out = {}
+        for _, item in ipairs(runner.items()) do
+            local inst = instance_for(item)
+            if inst then out[#out + 1] = inst end
+        end
+        return out
+    end)
+end
+
 local function safe(inst, method, ...)
     local f = inst[method]
     if type(f) ~= "function" then return nil end
@@ -1531,6 +1542,8 @@ local function active_items()
     end
     return out
 end
+
+runner.items = active_items
 
 local function each_instance(items, fn)
     for _, item in ipairs(items) do
@@ -1634,7 +1647,7 @@ local function update_waiting(seq, action_name)
             bad_count[tostring(w.key) .. "#" .. tostring(w.set)] = nil
         end
         aim_at_ground[w.id .. "#miss"] = 0
-        if w.key and held[w.key] and not readied:started(w.item, w.key) then release_key(w.key) end
+        if w.key and held[w.key] == true and not readied:started(w.item, w.key) then release_key(w.key) end
         cast.waiting = nil
         return "started", w.id, w.item
     end
@@ -1664,6 +1677,7 @@ runner.chain = require("glorychain").new({
     skills = function() return SK() end,
     instance = function(item) return instance_for(item) end,
     may = function(inst) return runner.may(inst) end,
+    held = function() return require("handlers.custom.evistate").busy() end,
     now = function() return core.get_update_time() end,
     here = function() return Poe.getLocalPlayer():getLocation() end,
     note = function(text) core.log("Co-Pilot: " .. text) end,
@@ -1976,27 +1990,80 @@ end
 
 local path = { at = -math.huge, dest = nil, from = nil, locs = nil, costs = nil }
 
-local function do_travel(now)
+orb.travelers = function(chosen)
+    local out = {}
+    for _, item in ipairs(SK()) do
+        if item.enabled and item.id and (item.handlerName or not chosen) then
+            local inst = instance_for(item)
+            if inst and inst.travel ~= require("handler").travel and not (chosen and (inst.castsBlink or inst.travelKeyOnly or inst.shortName == "[S] Shroud")) then out[#out + 1] = inst end
+        end
+    end
+    return out
+end
+
+orb.halt = function()
+    local t = orb.traveling
+    orb.traveling = nil
+    if t then safe(t.inst, "stopTravel") end
+end
+
+orb.stalled = function(inst, now)
+    local at, stay = Poe.getLocalPlayer():getLocation(), orb.stay
+    if orb.rest and orb.rest.uid == inst.item.uid and now < orb.rest.till then return true end
+    if not orb.traveling or not stay or stay.uid ~= inst.item.uid or at:getDistanceXY(stay.at) >= 3 then
+        orb.stay = { uid = inst.item.uid, at = at, since = now }
+        return false
+    end
+    if now - stay.since < 700 then return false end
+    orb.stay, orb.rest = nil, { uid = inst.item.uid, till = now + 1500 }
+    return true
+end
+
+orb.drive = function(now, dest, locs, costs, chosen)
+    for _, inst in ipairs(orb.travelers(chosen)) do
+        if not rejected[inst.item.id] and not orb.stalled(inst, now) and not (inst.travelReachedDestination and safe(inst, "travelReachedDestination", dest)) and safe(inst, "travel", dest, locs, costs) then
+            if orb.traveling and orb.traveling.inst ~= inst then orb.halt() end
+            orb.traveling = { inst = inst, at = now }
+            state.status = "Travel: " .. (inst.item.name or inst.item.id) .. " [" .. tostring(inst.shortName) .. "]"
+            return true
+        end
+    end
+    orb.halt()
+    return false
+end
+
+local function do_travel(now, chosen)
     local dest = Poe.getCursorLocation()
     local me = Poe.getLocalPlayer()
-    if not dest or not me then return false end
+    if not dest or not me or #orb.travelers(chosen) == 0 then
+        orb.halt()
+        return false
+    end
     local pLoc = me:getLocation()
     if not path.locs or now - path.at > PATH_REFRESH_MS or path.dest:getDistanceXY(dest) > 5 or path.from:getDistanceXY(pLoc) > 10 then
         path.locs, path.costs = Travel.buildPath(dest)
         path.at, path.dest, path.from = now, dest, pLoc
     end
-    for _, item in ipairs(SK()) do
-        if item.enabled and item.id then
-            local inst = instance_for(item)
-            if inst and safe(inst, "needsPathfinding") then
-                if safe(inst, "travel", dest, path.locs or { dest }, path.costs or { 0 }) then
-                    state.status = "Travel: " .. (item.name or item.id) .. " [" .. tostring(inst.shortName) .. "]"
-                    return true
-                end
-            end
-        end
+    return orb.drive(now, dest, path.locs or { dest }, path.costs or { 0 }, chosen)
+end
+
+orb.travel = function(now, tw)
+    if runner.chain.run then
+        orb.halt()
+        return false
     end
-    return false
+    if travel_key.on and (not combat_key.on or not tw) then return do_travel(now) end
+    local road = orb.road and now - orb.road.at < 250 and orb.road.points or nil
+    if orb.held and not tw and not road then return do_travel(now, true) end
+    if orb.held or not road or tw and Bot.pilot.in_reach() then
+        orb.halt()
+        return false
+    end
+    local locs, costs = {}, {}
+    for i, c in ipairs(road) do locs[i] = Poe.Loc(c.x, c.y) end
+    costs[#locs] = 0
+    for i = #locs - 1, 1, -1 do costs[i] = costs[i + 1] + locs[i]:getDistanceXY(locs[i + 1]) end
+    return orb.drive(now, locs[#locs], locs, costs, true)
 end
 
 orb.item = { uid = "orb:shroud", id = "shroud", name = "Shroud", enabled = true, target = 1, count = 1, conditions = {}, handlerName = "ShroudSkillHandler", settings = { dodgeEnabled = false } }
@@ -2163,6 +2230,7 @@ local function do_skills(me, now)
         each_instance(items, function(inst) safe(inst, "updateTarget", tw) end)
     end
     if result == "waiting" then return end
+    if orb.traveling and not (busy == true and orb.traveling.inst.castsBlink) and orb.travel(now, tw) then return end
 
     local moving = action_name ~= nil and tostring(action_name):lower():find("move", 1, true) ~= nil
     if readied:holding() and not Bot.may_act(100) then readied:drop("no time before the next hit") end
@@ -2192,9 +2260,7 @@ local function do_skills(me, now)
         if not run.combo then try_start_combo(tw, target) end
         if run.combo and combo_tick(tw, busy) then return end
     end
-    if travel_key.on and (not combat_key.on or not tw) then
-        if do_travel(now) then return end
-    end
+    if orb.travel(now, tw) then return end
     if not (combat_key.on and orb.shroud_next and runner.chain:due(tw)) and orb.shroud(now) then return end
     if not combat_key.on then return end
     rotation_tick(tw)
@@ -2205,14 +2271,31 @@ end
 
 Bot.pilot.casting = function()
     if state.area_block or Bot.phase ~= "map" or not combat_key.on then return false end
+    for _, row in ipairs(require("handlers.custom.evistate").rows()) do
+        if row.inAir and safe(row, "inAir") then return true end
+    end
+    if Bot.pilot.traveling() then return false end
     if cast.waiting and core.get_update_time() - (cast.waiting.at or 0) < 350 then return true end
     if readied:holding() then return true end
     local _, inst = channeling(active_items())
     if inst and safe(inst, "shouldPreventMovement", nil) then return true end
+    local evis = require("handlers.custom.evistate").find("[S] Eviscerate")
+    if evis and safe(evis, "shouldPreventMovement", nil) then return true end
     return false
 end
 Bot.pilot.dash_along = function(points, now)
     orb.way = points and #points > 0 and { points = points, at = now } or nil
+end
+Bot.pilot.can_travel = function() return #orb.travelers(true) > 0 end
+Bot.pilot.travel_along = function(points, now)
+    orb.road = points and #points > 0 and { points = points, at = now } or nil
+end
+Bot.pilot.traveling = function()
+    local t = orb.traveling
+    if not t then return nil end
+    local now = core.get_update_time()
+    local starting = cast.waiting and cast.waiting.item == t.inst.item and now - (cast.waiting.at or 0) < 600
+    return (starting or now - t.at < 250) and (t.inst.item.name or t.inst.item.id) or nil
 end
 Bot.pilot.dashing = function()
     local me = core.object_manager.get_local_player()
@@ -2325,6 +2408,7 @@ function on_tick(stage)
     local in_game = stage == core.stage.IN_GAME
     local input = core.input.get_state()
     local focused = in_game and input.game_focused
+    require("handlers.custom.evistate").combatTime(core.get_update_time())
     update_hotkey(combat_key, focused)
     update_hotkey(travel_key, focused)
     local okO, errO = pcall(orbwalk, core.get_update_time(), focused)
@@ -2391,6 +2475,7 @@ function on_tick(stage)
     end
     local why = blocked(input)
     if why then
+        orb.halt()
         reset_target()
         reset_run()
         runner.chain:stop(nil)
@@ -2403,6 +2488,7 @@ function on_tick(stage)
     end
     local me = core.object_manager.get_local_player()
     if not me or not me:is_valid() or not me:is_alive() then
+        orb.halt()
         reset_target()
         reset_run()
         runner.chain:stop(nil)
@@ -2431,6 +2517,7 @@ function on_tick(stage)
     if flask_key.on then do_flasks(me, now) end
     if Bot.evading() then
         runner.pause(me, now)
+        orb.halt()
         return
     end
     if was.combat and not combat_key.on then
@@ -2442,13 +2529,18 @@ function on_tick(stage)
     end
     if was.travel and not travel_key.on then
         Poe.begin_tick(me, now)
+        orb.halt()
         stop_all("stopTravel")
     end
     was.combat, was.travel = combat_key.on, travel_key.on
-    if combat_key.on or travel_key.on or orb.held and s.orb_shroud:get() then
+    if combat_key.on or travel_key.on or orb.held and (s.orb_shroud:get() or #orb.travelers(true) > 0) then
         do_skills(me, now)
-        if not combat_key.on and not travel_key.on then state.status = "Combat off" end
+        if not combat_key.on and not travel_key.on and not orb.traveling then state.status = "Combat off" end
     else
+        if orb.traveling then
+            Poe.begin_tick(me, now)
+            orb.halt()
+        end
         if cast.waiting then
             release_all_held()
             cast.waiting = nil
@@ -2466,6 +2558,7 @@ function on_area_change(area)
     reset_target()
     reset_run()
     cast.waiting = nil
+    orb.traveling, orb.road = nil, nil
     cds.now = {}
     last_used = {}
     aims = {}

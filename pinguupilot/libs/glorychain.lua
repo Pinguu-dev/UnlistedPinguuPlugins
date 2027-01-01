@@ -56,6 +56,7 @@ end
 function Chain:wait_reason(m, tw)
     local renew = tonumber(m.disk.inst.settings.renewBelow) or 3
     local left = self:left(DISK_BUFF)
+    if self.env.held and self.env.held() then return "Eviscerate is running" end
     if left > renew then return string.format("Sandblast is up for %.0f s", math.min(left, 999)) end
     local disk_full, disk_text = self:glory(m.disk)
     local shock_full, shock_text = true, nil
