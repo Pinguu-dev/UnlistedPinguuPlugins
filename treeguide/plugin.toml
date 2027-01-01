@@ -1,0 +1,10 @@
+id = "treeguide"
+name = "Tree Guide"
+version = "1.1.0"
+author = "Pinguu"
+description = "Paste a Path of Building code or an official build file. It compares your passive tree with the build and shows the next points right on the tree."
+icon = "compass"
+entry = "main.lua"
+sdk = "36"
+default_enabled = true
+tick_ms = 100
