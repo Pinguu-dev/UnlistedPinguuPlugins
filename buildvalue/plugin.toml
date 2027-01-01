@@ -1,0 +1,10 @@
+id = "buildvalue"
+name = "Build Value"
+version = "1.2.0"
+author = "Pinguu"
+description = "Finds out what everything you wear is worth. When nobody sells your exact item, it compares the closest ones mod by mod."
+icon = "gem"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 50

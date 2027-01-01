@@ -1,0 +1,10 @@
+id = "buildshopper"
+name = "Build Shopper"
+version = "1.0.0"
+author = "Pinguu"
+description = "Paste a Path of Building code. It finds every piece in the market, good and cheap, and keeps your resistances up. No exact item? It picks the closest one that fits."
+icon = "shopping-cart"
+entry = "main.lua"
+sdk = "25"
+default_enabled = true
+tick_ms = 50
