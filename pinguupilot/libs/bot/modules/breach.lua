@@ -1,4 +1,5 @@
 local Move = require("bot.move")
+local Immune = require("bot.immune")
 local Store = require("bot.store")
 
 local M = {
@@ -126,7 +127,7 @@ local function breach_mobs(ctx)
     local out = {}
     for _, e in ipairs(core.object_manager.get_entities({ kind = "monster", path_contains = "Metadata/Monsters/Breach", max_distance = 300 }) or {}) do
         local id = e:get_id()
-        if id and e:is_alive() and e:is_hostile() ~= false and e:is_targetable() == true and not ctx.bot.is_ignored(id) then
+        if id and e:is_alive() and e:is_hostile() ~= false and e:is_targetable() == true and not ctx.bot.is_ignored(id) and Immune.hittable(ctx, id, e, "breach") then
             local p = e:get_position()
             if p then out[#out + 1] = { id = id, x = p.x, y = p.y, entity = e } end
         end
@@ -261,6 +262,29 @@ local function edge_target(task, ctx, circles)
     return s.edge
 end
 
+local PACK_CELLS, PACK_WORTH, START_COST, CENTRE_PULL = 15, 0.5, 15, 0.3
+
+function M.best_mob(pos, mobs, circles, centric)
+    local inside = {}
+    for _, m in ipairs(mobs) do
+        if in_circle(m, circles) then inside[#inside + 1] = m end
+    end
+    local best, bs = nil, math.huge
+    for _, m in ipairs(inside) do
+        local pack, out = 0, 0
+        for _, o in ipairs(inside) do
+            if math.abs(o.x - m.x) <= PACK_CELLS and math.abs(o.y - m.y) <= PACK_CELLS then pack += 1 end
+        end
+        for _, c in ipairs(centric and circles or {}) do
+            local d = Move.dist(m, c)
+            if c.radius > 0 and d <= c.radius then out = math.max(out, d / c.radius) end
+        end
+        local s = (Move.dist(pos, m) + START_COST) / pack ^ PACK_WORTH * (1 + CENTRE_PULL * out)
+        if s < bs then best, bs = m, s end
+    end
+    return best
+end
+
 local function clear_unstable(task, ctx, circles)
     local mc = ctx.mcfg(M.id)
     local mode = mc.prioritize_clearing or "Loot At Feet"
@@ -286,20 +310,7 @@ local function clear_unstable(task, ctx, circles)
             end
         end
     end
-    local best, bs = nil, math.huge
-    for _, m in ipairs(breach_mobs(ctx)) do
-        if in_circle(m, circles) then
-            local mult = 1
-            if mc.centric ~= false then
-                for _, c in ipairs(circles) do
-                    local d = Move.dist(m, c)
-                    if c.radius > 0 and d <= c.radius then mult = math.min(mult, 1 - math.min(d / c.radius, 1)) end
-                end
-            end
-            local s = (Move.dist(ctx.pos, m) + 5) / math.max(0.15, mult)
-            if s < bs then best, bs = m, s end
-        end
-    end
+    local best = M.best_mob(ctx.pos, breach_mobs(ctx), circles, mc.centric ~= false)
     if best then
         task.state.edge = nil
         local res, why = Move.to(ctx, best, task.key .. ":mob:" .. best.id, { near = reach, circle = true })

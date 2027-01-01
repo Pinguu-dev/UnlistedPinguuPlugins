@@ -6,7 +6,7 @@ local SUSPECT_S = 4
 local UNHURT = 99.9
 
 local kinds, strikes, hurt = {}, {}, {}
-local by_id = {}
+local by_id, near_only = {}, {}
 
 for _, path in ipairs(KNOWN) do kinds[path] = true end
 
@@ -16,7 +16,7 @@ function Immune.kind(e)
 end
 
 function Immune.on_area()
-    by_id = {}
+    by_id, near_only = {}, {}
 end
 
 function Immune.was_hurt(path)
@@ -50,6 +50,28 @@ function Immune.has(id)
         by_id[id] = path
     end
     return path ~= nil and kinds[path] == true
+end
+
+local function needs_closeness(e)
+    local ok, mods = pcall(e.get_mods, e)
+    for _, m in ipairs(ok and type(mods) == "table" and mods or {}) do
+        if m.id == "MonsterProximalTangibility1" or m.name == "MonsterProximalTangibility1" then return true end
+    end
+    return false
+end
+
+function Immune.hittable(ctx, id, entity, where)
+    local e = entity or core.object_manager.get_entity(id)
+    if not e then return true end
+    local ok, immune = pcall(e.cannot_be_damaged, e)
+    if not ok or immune ~= true then return true end
+    local path = tostring(e:get_path() or "")
+    local key = id .. path
+    if near_only[key] == nil then
+        near_only[key] = needs_closeness(e)
+        if not near_only[key] and where ~= "breach" then ctx.log_once(where .. " immune " .. path, "Bot: " .. where .. ": " .. path .. " cannot be damaged right now, going for the others") end
+    end
+    return near_only[key]
 end
 
 function Immune.skip(row)

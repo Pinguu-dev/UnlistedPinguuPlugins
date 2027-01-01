@@ -1,3 +1,4 @@
+local Immune = require("bot.immune")
 local Move = require("bot.move")
 local Items = require("bot.items")
 local Rules = require("bot.rules")
@@ -481,30 +482,6 @@ function M.propose(ctx, out)
     update_summary(ctx)
 end
 
-local function near_only(e)
-    local ok, mods = pcall(e.get_mods, e)
-    for _, m in ipairs(ok and type(mods) == "table" and mods or {}) do
-        if m.id == "MonsterProximalTangibility1" or m.name == "MonsterProximalTangibility1" then return true end
-    end
-    return false
-end
-
-function M.hittable(ctx, r)
-    local e = r.entity or core.object_manager.get_entity(r.id)
-    if not e then return true end
-    local ok, immune = pcall(e.cannot_be_damaged, e)
-    if not ok or immune ~= true then return true end
-    st.near_only = st.near_only or {}
-    if st.near_only[r.id] == nil then
-        st.near_only[r.id] = near_only(e)
-        if not st.near_only[r.id] then
-            local path = tostring(e:get_path() or "")
-            ctx.log_once("ritual immune " .. path, "Bot: ritual: " .. path .. " cannot be damaged right now, going for the others")
-        end
-    end
-    return st.near_only[r.id]
-end
-
 local function threats_near(ctx, loc, radius)
     local range = Move.dist(ctx.pos, loc) + radius + 10
     local list = require("snapshot").threats({ range = math.min(range, 250), limit = 60 }) or {}
@@ -519,7 +496,7 @@ local function threats_near(ctx, loc, radius)
                 local path = r.entity and tostring(r.entity:get_path() or "") or ""
                 ok = path:find("RatTornado", 1, true) == nil and r.minion ~= true
             end
-            if ok and M.hittable(ctx, r) then out[#out + 1] = { id = r.id, x = r.x, y = r.y, d = r.distance or Move.dist(ctx.pos, p) } end
+            if ok and Immune.hittable(ctx, r.id, r.entity, "ritual") then out[#out + 1] = { id = r.id, x = r.x, y = r.y, d = r.distance or Move.dist(ctx.pos, p) } end
         end
     end
     return out

@@ -23,6 +23,7 @@ local FLASK_COOLDOWN_MS = 250
 local CATALOG_REFRESH_MS = 2000
 local PATH_REFRESH_MS = 200
 local SERVER_CONFIRM_TIMEOUT_MS = 600
+local SERVER_CONFIRM_LEAST_MS = 300
 local GRID_TO_WORLD = 250 / 23
 local RANK = { normal = 1, magic = 2, rare = 3, unique = 4 }
 local MODES = { "Hold", "Toggle", "Always on", "Off" }
@@ -1577,7 +1578,7 @@ local function update_waiting(seq, action_name)
             release_key(w.key)
         return "retry", w.id
         end
-        if core.get_update_time() - w.at < SERVER_CONFIRM_TIMEOUT_MS then return "waiting" end
+        if core.get_update_time() - w.at < math.clamp((cast.lag or SERVER_CONFIRM_TIMEOUT_MS) * 2, SERVER_CONFIRM_LEAST_MS, SERVER_CONFIRM_TIMEOUT_MS) then return "waiting" end
         trace("receipt " .. tostring(w.id) .. " never confirmed by the server (" .. tostring(w.receipt_text) .. ")")
         rejected[w.id] = true
         local parts = {}
@@ -1625,6 +1626,7 @@ local function update_waiting(seq, action_name)
         if not started and w.ticket then return "waiting" end
     end
     if started then
+        if w.at then cast.lag = math.max(core.get_update_time() - w.at, (cast.lag or SERVER_CONFIRM_TIMEOUT_MS) * 0.9) end
         if s.debug_log:get() then trace("started " .. tostring(w.id) .. " via " .. tostring(w.key)) end
         if w.key then
             good_key[w.id .. "#" .. tostring(w.set)] = w.key
@@ -2003,7 +2005,7 @@ orb.tries = 0
 orb.plan = function(now)
     local way = not orb.held and orb.way and now - orb.way.at < 250 and orb.way.points or nil
     if not way and (not orb.held or not orb.cell or not s.orb_shroud:get()) or not catalog.by_id.shroud then return nil end
-    if orb.tries >= 2 and now - orb.shroud_at < 800 then return nil end
+    if orb.tries >= 1 and now - orb.shroud_at < 1100 and not cast.waiting then return nil end
     local me, inst = Poe.getLocalPlayer(), instance_for(orb.item)
     if not me or not inst then return nil end
     inst.skillId = key_of("shroud")
@@ -2032,6 +2034,7 @@ end
 
 orb.shroud = function(now)
     if not orb.shroud_next or runner.chain.run then return false end
+    if orb.tries >= 1 and now - orb.shroud_at < 1100 then return false end
     if now - orb.roll_at < 250 then
         state.status = "Orbwalker: Shroud after the roll"
         return true
