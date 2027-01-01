@@ -7,6 +7,7 @@ local Objectives = require("bot.objectives")
 local King = require("bot.king")
 local Trip = require("bot.kingtrip")
 local Rite = require("bot.rite")
+local Scan = require("bot.ritescan")
 local Engine = require("bot.evade.engine")
 local Dangers = Engine.dangers
 
@@ -125,7 +126,7 @@ Store.register("", {
         attacks = true, delayed = true, react = 1, attack_white = false, attack_magic = false, attack_rare = true, attack_unique = true,
         boss_patterns = true, effect_patterns = true, sanctum_patterns = true, ultimatum_patterns = true,
         void_fog = true, void_fog_high = false, void_fog_radius = 50,
-        strike = true, strike_every = 2, dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, shroud_travel = true,
+        strike = true, strike_every = 2, dodge_low_near_boss = false, stay_in_range = false, ignore_fog_targets = true, shroud_travel = true, checkpoint_travel = true,
         sprint_travel = false, sprint_range = 80, hard_hits = true, siphon = true,
     },
     ignore = { timer = 10, threshold = 0, white = true, magic = true, rare = false, unique = false },
@@ -826,6 +827,7 @@ end
 
 Bot.patterns = Engine.patterns
 Bot.engine = Engine
+Bot.hop = require("bot.hop")
 
 local DEADLY_FOG = {
     ExpeditionSubArea_VoranaBoss = {
@@ -1517,6 +1519,12 @@ local function map_tick(ctx)
         end
         return
     end
+    Bot.hop.watch(ctx)
+    local hopping = not ritual_running() and Bot.hop.run(ctx, task, enemies_near)
+    if hopping then
+        Bot.status = hopping
+        return
+    end
     local st, note = Tasks.run(task, ctx)
     Bot.status = task.label .. (note and (": " .. note) or "") .. (st and (" [" .. st .. "]") or "")
 end
@@ -1803,9 +1811,10 @@ function Bot.tick(now)
         Bot.status = "paused: panic key"
         return
     end
-    if Rite.auto and Rite.active then
+    local comparing = Scan.auto and Scan.active
+    if comparing or Rite.auto and Rite.active then
         Bot.phase = "town"
-        Bot.status = "Head of the King: " .. tostring(Rite.note)
+        Bot.status = "Head of the King: " .. tostring(comparing and Scan.note or Rite.note)
         return
     end
     if not input.game_paused then
@@ -1964,6 +1973,7 @@ function Bot.area_change(area)
     end
     Trace.log("area move reset")
     Move.reset(true)
+    Bot.hop.reset()
     for _, m in ipairs(Bot.modules) do
         if m.on_area and not (keep and not sub_switch and m.keep_on_resume) then
             Trace.log("area " .. tostring(m.id))

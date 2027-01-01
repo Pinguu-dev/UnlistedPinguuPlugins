@@ -218,6 +218,7 @@ local unfinished = {}
 local MAX_UNFINISHED = 2
 
 function M.ended(reason)
+    King.map_done()
     local node = running
     running = nil
     if not node or King.active() then return end
@@ -1699,7 +1700,7 @@ function M.run(ctx)
     if st.step == "waystone" and Trip.on() then
         local over = King.over(ctx.now)
         if over == "wait" then return "running", "reading the path of the Head of the King" end
-        if over then
+        if over and not King.resting() then
             Trip.begin()
             step("head")
         end

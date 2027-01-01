@@ -2450,6 +2450,7 @@ function on_tick(stage)
     combat_key.on = combat_key.user == true or combat_key.forced
     flask_key.on = flask_key.user == true or flask_key.forced
     bot_call("rite", require("bot.rite").tick, now)
+    bot_call("rite scan", require("bot.ritescan").tick, now, Bot.running)
     bot_call("rite view", require("bot.riteview").tick, now)
     bot_call("profiles", Profiles.tick, now)
     if in_game and not Bot.running then bot_call("pickup", Picker.tick, now, focused) end

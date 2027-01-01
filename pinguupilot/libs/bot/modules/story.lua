@@ -117,8 +117,6 @@ local WAIT_NEAR = 10
 local MARKER_MS = 2000
 local FOOT_MS = 1000
 local DROP_NEAR = 20
-local HOP_GAIN, HOP_NEAR, HOP_ENTITY, HOP_DONE = 250, 90, 15, 40
-local HOP_READ_MS, HOP_TRY_MS, HOP_PAUSE_MS, HOP_GIVE_UP_MS = 2000, 25000, 15000, 300000
 local STATUE_CELLS = 18
 local PASSED_CELLS = 10
 local ARENA_CELLS = 200
@@ -2060,82 +2058,6 @@ local function note_people(ctx)
     core.log(string.format("Bot: story: at %.0f,%.0f, people and ways here: %s", ctx.pos.x, ctx.pos.y, #rows > 0 and table.concat(rows, " | ") or "none"))
 end
 
-local function checkpoints(ctx)
-    if not st.checkpoints or ctx.now - st.checkpoints.at > HOP_READ_MS then
-        st.checkpoints = { at = ctx.now, rows = core.checkpoints.get_known() or {} }
-    end
-    return st.checkpoints.rows
-end
-
-local function closest_checkpoint(ctx, p, except)
-    local best, bd = nil, math.huge
-    for _, c in ipairs(checkpoints(ctx)) do
-        local d = Move.dist(c, p)
-        if c ~= except and d < bd then best, bd = c, d end
-    end
-    return best, bd
-end
-
-local function checkpoint_at(p)
-    for _, e in ipairs(listed("checkpoints", { has_type = "checkpoint" })) do
-        local at = e:get_position()
-        if at and Move.dist(at, p) <= HOP_ENTITY and e:is_targetable() == true then return e end
-    end
-    return nil
-end
-
-local function hop(ctx, out, first)
-    if ctx.now < (st.no_hop or 0) then return end
-    local task = nil
-    for i = first, #out do
-        if out[i].cell and (not task or out[i].score > task.score) then task = out[i] end
-    end
-    local far = task and Move.dist(ctx.pos, task.cell) or 0
-    if far < HOP_GAIN then return end
-    local from, walk = closest_checkpoint(ctx, ctx.pos)
-    if not from or walk > HOP_NEAR then return end
-    local to, rest = closest_checkpoint(ctx, task.cell, from)
-    if not to or far - walk - rest < HOP_GAIN or not spot(from, 15) then return end
-    local e = checkpoint_at(from)
-    if not e then return end
-    add(ctx, out, {
-        key = "hop:" .. to.id, kind = "hop", label = "Travel by checkpoint", entity_id = e:get_id(), cell = { x = from.x, y = from.y },
-        data = { id = to.id, x = to.x, y = to.y, saves = math.floor(far - walk - rest) }, score = task.score * 1.5,
-    })
-end
-
-local function run_hop(task, ctx)
-    local d = task.data
-    if Move.dist(ctx.pos, d) <= HOP_DONE then
-        ctx.event("travelled by checkpoint, saved about " .. d.saves .. " cells")
-        st.hop_since, st.no_hop = nil, ctx.now + HOP_PAUSE_MS
-        return "done"
-    end
-    st.hop_since = st.hop_since or ctx.now
-    if ctx.now - st.hop_since > HOP_TRY_MS then
-        core.log("Bot: story: the checkpoint does not take me anywhere, walking")
-        st.hop_since, st.no_hop = nil, ctx.now + HOP_GIVE_UP_MS
-        ctx.act.close_panels(ctx.now)
-        return "done"
-    end
-    travel.panel_until = ctx.now + 3000
-    if core.checkpoints.is_panel_open() == true then
-        if ctx.act.every("story_hop", 1200, ctx.now) then
-            local r, why = core.checkpoints.travel(d.id, { require_panel = true })
-            core.log("Bot: story: checkpoint travel to " .. math.floor(d.x) .. "," .. math.floor(d.y) .. ": " .. (r and "sent" or tostring(why)))
-        end
-        return "running", "choosing the checkpoint"
-    end
-    local e = core.object_manager.get_entity(task.entity_id)
-    if not e then return "done", "gone" end
-    local res, why = ctx.act.interact(ctx, e, task.key, { retry_ms = 2500 })
-    if res == "fail" then
-        st.hop_since, st.no_hop = nil, ctx.now + HOP_GIVE_UP_MS
-        return "fail", why
-    end
-    return "running", "using the checkpoint"
-end
-
 local function pocket_used(ctx, p)
     for _, u in ipairs(st.pocket_used or {}) do
         if ctx.now < u.till and (Move.dist(p, u.from) <= POCKET_JUMP or Move.dist(p, u.to) <= POCKET_JUMP) then return u end
@@ -2218,7 +2140,6 @@ function M.propose(ctx, out)
         found = run_list(ctx, out, step, does_of(step)) or when_lost(ctx, out, step)
     end
     found = hold(ctx, out, step, found)
-    if found then hop(ctx, out, first) end
     st.explore = not found or no_way_yet(ctx, out, first)
     if not found and ctx.bot.by_id.clear.explore_exhausted() and ctx.now - st.reset_at > RESET_EXPLORE_MS then
         st.reset_at, st.lost = ctx.now, step
@@ -2373,7 +2294,6 @@ function M.run(task, ctx)
         return "running", note
     end
     if task.kind == "portal" then return open_portal(ctx, task) end
-    if task.kind == "hop" then return run_hop(task, ctx) end
     if task.kind == "waypoint" then return use_way(ctx, task) end
     if task.kind == "caravan" then return use_caravan(ctx, task) end
     if task.kind == "strike" then return strike(ctx, task) end

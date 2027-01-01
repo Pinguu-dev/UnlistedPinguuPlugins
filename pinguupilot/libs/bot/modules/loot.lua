@@ -1,6 +1,7 @@
 local Rules = require("bot.rules")
 local Items = require("bot.items")
 local Move = require("bot.move")
+local Tasks = require("bot.tasks")
 
 local R = Rules.rule
 
@@ -39,6 +40,7 @@ local M = {
 M.keep_on_resume = true
 
 local SCAN_MS = 300
+local DROP_SCAN_MS = 60
 local REWARD_RANGE = 40
 local BOSS_SCAN_MS = 1000
 local MAX_TRIES = 8
@@ -292,6 +294,12 @@ local function scan(ctx, mc)
     for id, g in pairs(st.gold) do
         if not seen[id] and Move.dist(ctx.pos, g) < 25 then st.gold_used[id] = true end
     end
+end
+
+function M.on_entity_added(e)
+    if e:get_kind() ~= "item" then return end
+    st.at = math.min(st.at, core.get_update_time() - SCAN_MS + DROP_SCAN_MS)
+    Tasks.refresh(M)
 end
 
 local function restore_memory(ctx)

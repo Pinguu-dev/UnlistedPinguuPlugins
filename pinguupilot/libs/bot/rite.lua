@@ -89,6 +89,7 @@ function R.stop(why)
 end
 
 function R.asked()
+    if King.by_value() then return true end
     for _, w in ipairs(R.WANTED) do
         if King.settings()[w.key] == true then return true end
     end
@@ -106,7 +107,7 @@ end
 R.heads = heads
 
 function R.start(auto)
-    if R.active then return end
+    if R.active or require("bot.ritescan").active then return end
     R.auto, R.result = auto == true, false
     local area = core.object_manager.get_current_area()
     if not area or area:get_id() ~= AREA then return say("Go to Caer Tarth first and stand next to the statue") end
@@ -119,6 +120,31 @@ function R.start(auto)
     say("Starting")
     go("attach", core.get_update_time())
     return true
+end
+
+function R.take(result, auto)
+    if R.active or require("bot.ritescan").active then return false end
+    R.auto, R.result, R.changed = auto == true, false, false
+    local area = core.object_manager.get_current_area()
+    if not area or area:get_id() ~= AREA then
+        say("Go to Caer Tarth first and stand next to the statue")
+        return false
+    end
+    if heads() == 0 then
+        say("There is no Head of the King in your bag")
+        return false
+    end
+    R.active, R.rounds, R.route, R.placed = true, 0, nil, nil
+    st = { at = -math.huge, tried = {}, seen = {}, best = {}, follow = result, again_left = 3 }
+    say(string.format("Taking the path worth about %.2f Divine", result.value))
+    go("attach", core.get_update_time())
+    return true
+end
+
+local function changed(why)
+    R.changed = true
+    R.stop("That path is not there any more: " .. why)
+    core.game_ui.close_panels()
 end
 
 local function selection()
@@ -141,6 +167,8 @@ local function press_statue()
     local r, err = core.world_labels.press(e, index)
     return r ~= nil and r ~= false, tostring(err)
 end
+
+R.press_statue = press_statue
 
 local function signature(nodes)
     local out = {}
@@ -227,6 +255,23 @@ function PHASES.start(now)
     local limit = R.auto and AUTO_ROUNDS or MAX_ROUNDS
     if R.rounds >= limit then return give_up("Nothing found in " .. limit .. " tries") end
     if loading(sel, now) then return end
+    if st.follow then
+        st.again_left -= 1
+        if st.again_left < 0 then return changed("the selection closes again and again") end
+        local key = st.follow.cells[1]
+        for _, p in ipairs(sel.possible) do
+            if p.id and p.x .. "," .. p.y == key then
+                st.texts, st.route = {}, { { x = p.x, y = p.y } }
+                if pick(p.id, sel, now) then
+                    R.route = st.route
+                elseif R.active then
+                    changed("its first map was refused: " .. tostring(st.refused))
+                end
+                return
+            end
+        end
+        return changed("its first map cannot be picked")
+    end
     local node = next_start(sel)
     if not node then
         if next(st.tried) == nil then return R.stop("No map can be picked") end
@@ -276,6 +321,27 @@ function PHASES.walk(now)
     if read < #options or #options == 0 then
         if now - st.since < LABEL_MS then return end
         if #options > 0 and read == 0 then core.log("Rite: no bonus text on " .. #options .. " maps") end
+    end
+    if st.follow then
+        local part, hit = st.follow.parts[st.count], nil
+        for _, p in ipairs(options) do
+            if part and p.x .. "," .. p.y == part.key then hit = p end
+        end
+        if not hit then return changed("map " .. st.count + 1 .. " cannot be picked") end
+        if R.plain(hit.foretold_text or "") ~= part.raw then return changed("map " .. st.count + 1 .. " has another bonus now") end
+        local n = core.endgame.get_node(hit.id)
+        st.route = table.clone(st.route)
+        st.route[#st.route + 1] = { x = hit.x, y = hit.y, text = hit.foretold_text, name = n and (n.area_name or n.name) }
+        R.route = st.route
+        if sel.remaining == 1 then
+            if #st.follow.parts ~= st.count then return changed("it has another length now") end
+            st.last, st.have = hit.id, string.format("about %.2f Divine", st.follow.value)
+            core.endgame.center_camera(st.last)
+            say("Taking the path: " .. st.have)
+            return go("confirm", now)
+        end
+        if not pick(hit.id, sel, now) and R.active then changed("map " .. st.count + 1 .. " was refused: " .. tostring(st.refused)) end
+        return
     end
     local cfg = King.settings()
     local o = R.best(options, st.texts, cfg)
@@ -342,7 +408,7 @@ function PHASES.confirm(now)
         end
         King.reread()
         R.placed, R.result = not R.auto, true
-        return R.stop("Your path is set after " .. R.rounds .. " tries: " .. st.have)
+        return R.stop("Your path is set" .. (st.follow and "" or " after " .. R.rounds .. " tries") .. ": " .. st.have)
     end
     if now - st.since > WAIT_MS then
         if heads() < st.heads then
@@ -379,10 +445,12 @@ function R.tick(now)
 end
 
 function R.draw()
-    if not R.active then return end
+    local scan = require("bot.ritescan")
+    local note = R.active and R.note or scan.active and scan.note
+    if not note then return end
     local w = core.render.screen_size()
     if core.render.set_depth then core.render.set_depth("top") end
-    core.render.text(w / 2, 150, "Head of the King: " .. tostring(R.note), { size = 20, color = { 200, 170, 255 }, centered = true })
+    core.render.text(w / 2, 150, "Head of the King: " .. tostring(note), { size = 20, color = { 200, 170, 255 }, centered = true })
     if core.render.set_depth then core.render.set_depth() end
 end
 

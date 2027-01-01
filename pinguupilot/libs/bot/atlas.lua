@@ -803,7 +803,7 @@ local function king_blocked(line, here, tier, blacklist)
             break
         end
     end
-    return open and ("The path of the Head of the King cannot go on: " .. open) or KING_DONE, King.auto() and over and "attach" or nil
+    return open and ("The path of the Head of the King cannot go on: " .. open) or KING_DONE, King.attaches() and over and "attach" or nil
 end
 
 local function king_line(mc, nodes, tier, blacklist, now)
@@ -814,7 +814,7 @@ local function king_line(mc, nodes, tier, blacklist, now)
     tiles.king.seen = now
     local line, ready = King.line(now)
     if #line == 0 and not ready then return nil, "reading the path of the Head of the King", "wait" end
-    if #line == 0 then return nil, KING_DONE, King.auto() and King.known() and "attach" or nil end
+    if #line == 0 then return nil, KING_DONE, King.attaches() and King.known() and "attach" or nil end
     local place, here, at = {}, {}, {}
     for i, e in ipairs(line) do
         place[e.x] = place[e.x] or {}

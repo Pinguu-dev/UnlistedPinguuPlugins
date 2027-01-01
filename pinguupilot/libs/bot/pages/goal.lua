@@ -9,6 +9,7 @@ local Choices = require("bot.choices")
 local King = require("bot.king")
 local Rite = require("bot.rite")
 local RiteView = require("bot.riteview")
+local Scan = require("bot.ritescan")
 local InMap = require("bot.pages.inmap")
 local Nav = require("nav")
 local D = require("draw")
@@ -418,17 +419,104 @@ local function bonus_rows()
     end)
 end
 
+local function value_rows()
+    local s = King.settings()
+    W.number(s, "rite_min_value", "Path must be worth at least", { min = 0, max = 500, step = 0.5, decimals = 1, unit = "Divine" })
+    W.number(s, "rite_map_worth", "One Ritual map is worth", { min = 0, max = 50, step = 0.1, decimals = 1, unit = "Divine", detail = "Sets what bonuses like more Tribute count for. 0 = only loot counts" })
+    kit.reveal("rite_low_rows", s.rite_auto ~= false, function()
+        W.choice(s, "rite_low", "When no path is worth that", { King.LOW_MAPS, King.LOW_BEST, King.LOW_STOP }, "The head is only used when a path is taken")
+        kit.reveal("rite_low_count", s.rite_low == King.LOW_MAPS, function() W.number(s, "rite_low_maps", "Look again after", { min = 1, max = 50, unit = "maps" }) end)
+    end)
+    W.number(s, "rite_scan_tries", "Look at up to", { min = 5, max = 400, unit = "paths" })
+end
+
+local function choice_rows()
+    local s = King.settings()
+    W.segmented(s, "rite_choice", "Choose the path by", { King.VALUE, King.FIXED })
+    if King.by_value() then value_rows() else bonus_rows() end
+end
+
+local sure = nil
+
+local function confirmed(id, text)
+    if sure ~= id then return false end
+    kit.callout("warning", text)
+    local yes = kit.button("Yes, use the head", { kind = "danger" })
+    kit.same_line()
+    if kit.button("Cancel", { kind = "ghost" }) or yes then sure = nil end
+    return yes
+end
+
+local SCAN_SHOWN = 8
+local all_paths = false
+
+local function scan_rows()
+    local theme = core.ui.theme()
+    local free = not (Scan.active or Rite.active or Bot.running)
+    Scan.revalue()
+    for i, r in ipairs(Scan.results) do
+        if i > SCAN_SHOWN and not all_paths then break end
+        local maps = {}
+        for k, m in ipairs(Scan.route(r)) do maps[k] = tostring(m.name) end
+        kit.item("rite_scan_" .. i, string.format("%d. about %.2f Divine", i, r.value), { icon = W.icon("gem"), detail = table.concat(maps, " > "), dot = i == 1 and theme.success or nil })
+        local lines = {}
+        for _, kid in ipairs(r.parts) do
+            for _, l in ipairs(kid.lines) do lines[#lines + 1] = l.text .. (l.unknown and " (no price)" or string.format(" (%.2f)", l.value)) end
+        end
+        kit.text(table.concat(lines, ", "), { muted = true })
+        if kit.button("Show path " .. i .. " on the Atlas", { kind = "ghost", icon = W.icon("map") }) then
+            Rite.route = Scan.route(r)
+            RiteView.show()
+        end
+        if free and sure ~= r then
+            kit.same_line()
+            if kit.button("Take path " .. i, { kind = "ghost", icon = W.icon("check") }) then sure = r end
+        end
+        if free and confirmed(r, "This takes path " .. i .. " and uses up your Head of the King.") then Rite.take(r) end
+    end
+    if #Scan.results > SCAN_SHOWN and kit.button(all_paths and "Show less" or "Show all " .. #Scan.results, { kind = "ghost", icon = W.icon(all_paths and "chevron-up" or "chevron-down") }) then all_paths = not all_paths end
+end
+
+local function scan_card()
+    if kit.running() then return end
+    kit.card("Compare paths without using the head", function()
+        kit.text("Stand next to the statue in Caer Tarth with a Head of the King. This opens the map selection again and again, reads every bonus and lists the best paths. It never picks the last map, so the head stays in your bag.", { muted = true })
+        if not King.by_value() then
+            local s = King.settings()
+            W.number(s, "rite_scan_tries", "Look at up to", { min = 5, max = 400, unit = "paths" })
+            W.number(s, "rite_map_worth", "One Ritual map is worth", { min = 0, max = 50, step = 0.1, decimals = 1, unit = "Divine", detail = "Sets what bonuses like more Tribute count for. 0 = only loot counts" })
+        end
+        if Scan.active then
+            if kit.button("Stop comparing", { kind = "danger" }) then Scan.cancel() end
+        elseif Bot.running then
+            kit.text("Stop the bot to compare paths.", { muted = true })
+        elseif not Rite.active and kit.button("List the best paths (head is kept)", { kind = "primary", icon = W.icon("list") }) then
+            Scan.start()
+        end
+        if Scan.note then kit.kv("Status", Scan.note) end
+        scan_rows()
+    end)
+end
+
 local function find_path()
     local auto = King.settings().rite_auto ~= false
-    kit.text(auto and "No path yet. Start the bot, it takes a Head of the King to Caer Tarth and attaches it until the path has:"
-        or "No path yet. Stand next to the statue in Caer Tarth with a Head of the King in your bag. The bot attaches it again and again until the path has:", { muted = true })
-    bonus_rows()
+    local value = King.by_value()
+    if value then
+        kit.text(auto and "No path yet. Start the bot, it takes a Head of the King to Caer Tarth, compares the paths and takes the most valuable one."
+            or "No path yet. Compare the paths with the card above and take the one you like.", { muted = true })
+    else
+        kit.text(auto and "No path yet. Start the bot, it takes a Head of the King to Caer Tarth and attaches it until the path has:"
+            or "No path yet. Stand next to the statue in Caer Tarth with a Head of the King in your bag. The bot attaches it again and again until the path has:", { muted = true })
+    end
+    choice_rows()
     if Rite.active then
         if kit.button("Stop the search", { kind = "danger" }) then Rite.stop("Stopped") end
     elseif Bot.running then
         if not auto then kit.text("Stop the bot to search for a path.", { muted = true }) end
-    elseif kit.button("Find a good path", { kind = "primary", icon = W.icon("search") }) then
+    elseif confirmed("search", "This takes the first path that fits and uses up your Head of the King.") then
         Rite.start()
+    elseif not value and sure ~= "search" and not Scan.active and kit.button("Find a path and use the head", { kind = "secondary", icon = W.icon("search") }) then
+        sure = "search"
     end
     if Rite.note then kit.kv("Status", Rite.note) end
 end
@@ -443,7 +531,7 @@ local function path_list(now)
     end
     if kit.button("Show it on the Atlas", { kind = "secondary", icon = W.icon("map") }) then RiteView.show() end
     if RiteView.note then kit.text(RiteView.note, { muted = true }) end
-    if King.settings().rite_auto ~= false then Parts.more("rite_next", "Bonuses for the next path", bonus_rows) end
+    if King.settings().rite_auto ~= false then Parts.more("rite_next", "How the next path is chosen", choice_rows) end
 end
 
 local function path_card()
@@ -556,7 +644,10 @@ function P.areas()
                 name = P.LOOKS[name].title, part = name,
                 draw = function()
                     goal_card(Store.module("device"), name)
-                    if name == King.NAME then path_card() end
+                    if name == King.NAME then
+                        scan_card()
+                        path_card()
+                    end
                 end,
             }
         end
@@ -576,7 +667,10 @@ function P.draw()
         if col == 1 then
             if peek then peek_card(dm, peek) end
             if own then goal_card(dm, goal) end
-            if goal == King.NAME or peek == King.NAME then path_card() end
+            if goal == King.NAME or peek == King.NAME then
+                scan_card()
+                path_card()
+            end
             if goal ~= MANUAL and goal ~= QUESTS then picks_card(dm) end
         else
             if goal ~= MANUAL then allowed_card(dm, goal) end

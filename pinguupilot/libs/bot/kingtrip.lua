@@ -1,5 +1,6 @@
 local King = require("bot.king")
 local Rite = require("bot.rite")
+local Scan = require("bot.ritescan")
 local Move = require("bot.move")
 local Act = require("bot.act")
 
@@ -33,11 +34,13 @@ function T.reset()
 end
 
 function T.start()
+    King.rest(0)
     T.want, T.finished, fails, here, none = nil, false, 0, {}, nil
 end
 
 function T.stop()
     if Rite.auto then Rite.stop("Stopped") end
+    if Scan.auto then Scan.cancel() end
 end
 
 function T.begin()
@@ -136,7 +139,45 @@ local function failed(ctx, why)
     return "trying the head again"
 end
 
+local function poor(ctx, best)
+    local s = King.settings()
+    local found = best and string.format("the best path is only worth about %.2f Divine, you want %.2f", best.value, s.rite_min_value) or "no path was found"
+    T.want, fails = nil, 0
+    if s.rite_low == King.LOW_STOP then
+        T.finished = true
+        ctx.bot.stop("Head of the King: " .. found .. ", the head is kept", true)
+        return found
+    end
+    King.rest(math.max(1, tonumber(s.rite_low_maps) or 5))
+    ctx.event("Head of the King: " .. found .. ", running " .. select(2, King.resting()) .. " Ritual maps before looking again")
+    here = { leave = ctx.now }
+    return found
+end
+
+local function take_best(ctx)
+    local s = King.settings()
+    local r = here.list[here.at]
+    if not r or r.value < (tonumber(s.rite_min_value) or 0) and s.rite_low ~= King.LOW_BEST then return poor(ctx, r or here.list[1]) end
+    here.started = Rite.take(r, true)
+    if not here.started then return failed(ctx, tostring(Rite.note)) end
+    return Rite.note
+end
+
+local function compare(ctx)
+    if not here.scan then
+        here.scan = Scan.start(true)
+        if not here.scan then return failed(ctx, tostring(Scan.note)) end
+        return Scan.note
+    end
+    if Scan.active then return Scan.note end
+    here.scan = nil
+    if not Scan.done then return failed(ctx, tostring(Scan.note)) end
+    here.list, here.at = table.clone(Scan.results), 1
+    return take_best(ctx)
+end
+
 local function attach(ctx)
+    if here.scan then return compare(ctx) end
     if here.started then
         here.started = nil
         if Rite.result then
@@ -144,6 +185,10 @@ local function attach(ctx)
             here = { leave = ctx.now }
             ctx.event("Head of the King: " .. tostring(Rite.note))
             return "the path is set"
+        end
+        if Rite.changed and here.list and here.at < #here.list then
+            here.at += 1
+            return take_best(ctx)
         end
         return failed(ctx, tostring(Rite.note))
     end
@@ -155,6 +200,7 @@ local function attach(ctx)
         here.near = here.near or ctx.now
         if e then
             Move.reset()
+            if King.by_value() then return compare(ctx) end
             here.started = Rite.start(true)
             if not here.started then return failed(ctx, tostring(Rite.note)) end
             return Rite.note
@@ -196,7 +242,7 @@ end
 function T.tick(ctx)
     if here.leave then return leave(ctx) end
     if here.again and ctx.now < here.again then return "trying the head again" end
-    if here.started then return attach(ctx) end
+    if here.started or here.scan then return attach(ctx) end
     if Rite.heads() == 0 then
         here.none = here.none or ctx.now
         if ctx.now - here.none < BAG_MS then return "looking for a head in the bag" end
@@ -205,7 +251,7 @@ function T.tick(ctx)
     here.none = nil
     local over = T.want or King.over(ctx.now)
     if over == "wait" then return "reading the path of the Head of the King" end
-    if over then return attach(ctx) end
+    if over and not King.resting() then return attach(ctx) end
     return leave(ctx)
 end
 

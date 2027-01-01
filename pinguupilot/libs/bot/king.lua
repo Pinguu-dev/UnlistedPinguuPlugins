@@ -42,7 +42,16 @@ K.DEFAULTS = {
     rite_auto = true,
     rite_tabs = "",
     rite_best = true,
+    rite_scan_tries = 60,
+    rite_map_worth = 1,
+    rite_choice = "Fixed bonuses",
+    rite_min_value = 3,
+    rite_low = "Ritual maps, then look again",
+    rite_low_maps = 5,
 }
+
+K.VALUE, K.FIXED = "Most valuable", "Fixed bonuses"
+K.LOW_MAPS, K.LOW_BEST, K.LOW_STOP = "Ritual maps, then look again", "Take the best one anyway", "Stop the bot"
 
 Store.register("modules.king", K.DEFAULTS)
 
@@ -71,6 +80,28 @@ end
 
 function K.auto()
     return K.active() and K.settings().rite_auto ~= false
+end
+
+local rest = 0
+
+function K.by_value()
+    return K.settings().rite_choice == K.VALUE
+end
+
+function K.rest(maps)
+    rest = math.max(0, math.floor(tonumber(maps) or 0))
+end
+
+function K.resting()
+    return rest > 0, rest
+end
+
+function K.map_done()
+    rest = math.max(0, rest - 1)
+end
+
+function K.attaches()
+    return K.auto() and rest == 0
 end
 
 function K.keeps(row)

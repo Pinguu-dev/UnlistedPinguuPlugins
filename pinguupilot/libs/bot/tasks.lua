@@ -186,6 +186,12 @@ local PLAN_MS = 120
 local PLAN_CURRENT_MS = 60
 local PLAN_AT_LEAST = 4
 local PLAN_BUDGET_S = 0.002
+local REFRESH_MS = 60
+
+function Tasks.refresh(m)
+    local p = plans[m]
+    if p then p.at = math.min(p.at, core.get_update_time() - PLAN_MS + REFRESH_MS) end
+end
 
 local function plan(m, ctx)
     local out = {}
@@ -254,13 +260,17 @@ local function find(list, key)
 end
 
 local function take(task, now)
-    if task then task.state, task.chosen_at = nil, now end
+    if task then task.state, task.chosen_at, task.way_until = nil, now, nil end
     Tasks.current = task
     return task
 end
 
 local MIN_HOLD_MS = 4000
 local YIELDS = { cleanup = true, monster = true, chest = true, scout = true, prepare = true, standalone = true }
+
+local WAY_NEAR, WAY_EXTRA, WAY_MIN = 120, 60, 60
+local WAY_HOLD_MS = 20000
+local WAY_KINDS = { loot = true, altar = true, breach = true, chests = true, shrines = true, strongbox = true, essence = true, monoliths = true }
 
 local RETURN_MS = 60000
 local STAY_MS, STAY_MAX_MS = 15000, 60000
@@ -315,6 +325,34 @@ local function switch(cur, best, now)
     return take(best, now)
 end
 
+local function within_reach(t)
+    return t.collect and WAY_KINDS[t.kind] and not t.idle and not t.unreachable and t.cell and (t.path or math.huge) <= WAY_NEAR
+end
+
+local function on_way(goal, list)
+    if not goal or goal.interrupt or goal.grab or goal.idle or not goal.cell or (goal.path or 0) <= WAY_MIN then return goal end
+    if goal.module and goal.module.id == "expedition" then return goal end
+    local pick, least = goal, WAY_EXTRA
+    for _, t in ipairs(list) do
+        if t.key ~= goal.key and within_reach(t) then
+            local extra = t.path + straight(t.cell, goal.cell) - goal.straight
+            if extra < least then pick, least = t, extra end
+        end
+    end
+    return pick
+end
+
+local function set_off(goal, list, now)
+    local pick = on_way(goal, list)
+    take(pick, now)
+    if pick ~= goal then pick.way_until = now + WAY_HOLD_MS end
+    return pick
+end
+
+local function close_by(cur, best)
+    return within_reach(best) and (cur.path or 0) > math.max(WAY_MIN, best.path * 2)
+end
+
 function Tasks.choose(list)
     local now = core.get_update_time()
     local cur = Tasks.current
@@ -329,18 +367,32 @@ function Tasks.choose(list)
     end
     if cur then
         local fresh = find(list, cur.key)
-        if not fresh then return best and switch(cur, best, now) or take(best, now) end
+        if not fresh then
+            if not best then return take(nil, now) end
+            switch(cur, best, now)
+            return set_off(best, list, now)
+        end
         if fresh ~= cur then
             for k, v in pairs(fresh) do
                 if k ~= "state" and k ~= "chosen_at" then cur[k] = v end
             end
             cur.unreachable = fresh.unreachable
         end
-        local held = not cur.idle and now - (cur.chosen_at or 0) < MIN_HOLD_MS
-        if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt and not holding(cur, best, now)) or (not held and not holding(cur, best, now) and best.score > cur.score * SWITCH_MARGIN and not staying(cur, best, now))) then return switch(cur, best, now) end
-        return cur
+        local on_detour = cur.way_until ~= nil and now < cur.way_until and not cur.unreachable
+        local held = on_detour or not cur.idle and now - (cur.chosen_at or 0) < MIN_HOLD_MS and not (best and close_by(cur, best))
+        if best and best.key ~= cur.key and ((best.grab and not cur.grab) or (best.interrupt and not cur.interrupt and not holding(cur, best, now)) or (not held and not holding(cur, best, now) and best.score > cur.score * SWITCH_MARGIN and not staying(cur, best, now))) then
+            switch(cur, best, now)
+            return set_off(best, list, now)
+        end
+        if on_detour or holding(cur, cur, now) then return cur end
+        local pick = on_way(cur, list)
+        if pick ~= cur then
+            switch(cur, pick, now)
+            pick.way_until = now + WAY_HOLD_MS
+        end
+        return Tasks.current
     end
-    return take(best, now)
+    return set_off(best, list, now)
 end
 
 function Tasks.finish(task, status, note)
